@@ -62,69 +62,71 @@ requires = ["uv_build>=0.7.4,<0.8"]
 build-backend = "uv_build"
 
 
-[tool.pyright]
-reportArgumentType = "none"
-typeCheckingMode = "off"
-reportOptionalIterable = false
-reportAttributeAccessIssue = false
-reportPossiblyUnboundVariable = false
-reportOptionalMemberAccess = false
-reportGeneralTypeIssues = false
-reportOperatorIssue = false
-reportCallIssue = false
-reportOptionalOperand = false
-reportMissingImports = false
-reportUnusedExpression = false
-reportUnsupportedDunderAll = false
-venv = ".venv"
-exclude = [".venv"]
-
 [tool.ruff]
 line-length = 88
 target-version = "py312"
 extend-exclude = [".venv"]
 
 [tool.ruff.lint]
-preview = true
-select = ['I', 'F', 'E', 'W', 'PL', 'PT', 'C', 'B', 'ASYNC', "BLE", "S", "FAST"]
-ignore = [
-    'PLR0913',
-    'PLR0917',
-    'BLE001',
-    'E501',
-    'PLR1702',
-    'PLR0915',
-    'PLR0912',
-    'PLR0914',
-    'C901',
-    'PLR0911',
-    'PLC0415',
-    'S608',
-    'PLW0717'
+select = [
+    'I',
+    'F',
+    'E',
+    'W',
+    'UP',
+    'B',
+    'SIM',
+    'C90',
+    'PL',
+    'PT',
+    'RUF',
+    'ANN',
+    'TC',
+    'PERF',
+    'TRY',
+    'RET',
+    'PIE',
+    'FURB',
+    'ARG',
+    'ERA',
+    'DTZ',
+    'PTH',
+    'FBT',
+    'BLE',
+    'S',
+    'AIR',
+    'T20',
+    'SLOT',
 ]
+ignore = ['E501', 'COM812', 'ISC001', 'TRY003']
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-branches = 10
+max-statements = 45
+max-nested-blocks = 4
+max-args = 8
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = [
-    "S101",
-    "PLR6301",
-    "S608",
-    "PLR2004",
-    "PLC0415",
-    "PLC2701",
-    "B903",
-    "F841"
-]
 "tests/**/*.py" = [
     "S101",
-    "PLR6301",
-    "S608",
+    "ANN",
     "PLR2004",
-    "PLC0415",
+    "ARG",
+    "FBT",
+    "SLF001",
     "PLC2701",
-    "B903",
-    "F841"
+    "PLR0913",
+    "PLR0917",
+    "PT011",
+    "TRY004",
 ]
-"tests/conftest.py" = ["F821"]
+"src/airsql/operators.py" = ["PLR0913", "PLR0917", "FBT001", "FBT002"]
+"src/airsql/decorators.py" = ["PLR0913", "PLR0917", "FBT001", "FBT002"]
+"src/airsql/transfers/*.py" = ["PLR0913", "PLR0917", "FBT001", "FBT002"]
+"src/airsql/modes.py" = ["FBT001", "FBT002"]
 
 [tool.ruff.format]
 preview = true

@@ -1,179 +1,165 @@
-"""
-Table reference class for airsql framework.
-"""
+"""Table reference model for the AirSQL framework."""
 
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+import re
+from typing import Any, Literal
 
-from airflow.sdk import Asset, get_current_context
+from airflow.sdk import Asset
 from airflow.sdk.bases.hook import BaseHook
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+from airsql.enums import PartitionType, PostgresPartitionType
+
+try:
+    from airflow.sdk.exceptions import AirflowException
+except ImportError:
+    _CONN_ERRORS: tuple[type[Exception], ...] = (RuntimeError, OSError, LookupError)
+else:
+    _CONN_ERRORS = (AirflowException, RuntimeError, OSError, LookupError)
+
+_logger = logging.getLogger(__name__)
+_BIGQUERY_CONN_TYPES = frozenset({'google_cloud_platform', 'gcpbigquery', 'bigquery'})
+_POSTGRES_CONN_TYPES = frozenset({'postgres', 'postgresql'})
+_BIGQUERY_TOKENS = frozenset({'bigquery', 'bq', 'gcp'})
+_POSTGRES_TOKENS = frozenset({'postgres', 'postgresql', 'pg'})
+_BQ_THREE_PART = 3
+_BQ_TWO_PART = 2
 
 
 class Table(BaseModel):
-    """Represents a database table reference with connection and configuration.
+    """Immutable database table reference with connection and layout metadata."""
 
-    This class is JSON serializable for use with Airflow XCom and TaskFlow API.
-
-    Args:
-        conn_id: Airflow connection ID to use for operations.
-        table_name: Fully qualified table name (schema.table for Postgres,
-            dataset.table for BigQuery).
-        project: Optional BigQuery project override.
-        schema_fields: Optional explicit schema description for BigQuery writes.
-        partition_by: BigQuery partition column name.
-        cluster_by: BigQuery clustering columns.
-        location: BigQuery dataset location/region.
-        temporary: If True, operators will attempt to drop this table after use.
-        temp_schema: Optional schema for Postgres temporary tables.
-        date_range: Optional tuple for sharded table ranges.
-        table_type: BigQuery table type (e.g., EXTERNAL).
-        dataset: Optional dataset/schema override for certain databases.
-        extra_config: Any additional provider-specific configuration.
-    """
+    model_config = ConfigDict(extra='forbid', frozen=True)
 
     conn_id: str = Field(..., description='Airflow connection ID')
     table_name: str = Field(
         ...,
-        description='Table name (schema.table, dataset.table for BigQuery)',
+        description='Qualified table name (schema.table or dataset.table)',
     )
-    project: Optional[str] = Field(
+    project: str | None = Field(
         None,
-        description='BigQuery project (uses connection default if not specified)',
+        description='BigQuery project override',
     )
-    schema_fields: Optional[List[Dict[str, Any]]] = Field(
+    schema_fields: list[dict[str, Any]] | None = Field(
         None,
-        description='BigQuery table schema fields. '
-        'E.g. [{"name": "col1", "type": "STRING"}]',
+        description='Explicit BigQuery schema fields',
     )
-    partition_by: Optional[str] = Field(
-        None, description='BigQuery time partition column'
-    )
-    partition_type: Optional[str] = Field(
-        None, description='BigQuery time partition type: DAY, HOUR, MONTH, YEAR'
-    )
-    cluster_by: List[str] = Field(
-        default_factory=list, description='BigQuery clustering columns'
-    )
-    location: Optional[str] = Field(None, description='BigQuery location/region')
-    postgres_partition_by: Optional[str] = Field(
+    partition_by: str | None = Field(
         None,
-        description='PostgreSQL partition column(s). Supports single column or tuple for composite keys',
+        description='BigQuery time partition column',
     )
-    postgres_partition_type: Optional[str] = Field(
-        None, description='PostgreSQL partition type: RANGE, LIST, or HASH'
-    )
-    postgres_partition_expression: Optional[str] = Field(
+    partition_type: PartitionType | None = Field(
         None,
-        description="PostgreSQL partition expression for RANGE partitioning (e.g., 'date_trunc(month, created_at)')",
+        description='BigQuery time partition granularity',
     )
-    temporary: bool = Field(False, description='Whether this is a temporary table')
-    temp_schema: Optional[str] = Field(
+    cluster_by: list[str] = Field(
+        default_factory=list,
+        description='BigQuery clustering columns',
+    )
+    location: str | None = Field(
         None,
-        description='Schema for temporary tables (Postgres). E.g., "temp" to create tables in temp schema',
+        description='BigQuery dataset location/region',
     )
-    date_range: Optional[Tuple[str, str]] = Field(
-        None, description='Date range for sharded tables (start, end)'
+    postgres_partition_by: str | None = Field(
+        None,
+        description='PostgreSQL partition column(s)',
     )
-    table_type: Optional[str] = Field(
-        None, description='BigQuery table type (e.g., EXTERNAL)'
+    postgres_partition_type: PostgresPartitionType | None = Field(
+        None,
+        description='PostgreSQL partition strategy',
     )
-    dataset: Optional[str] = Field(None, description='Postgres dataset override')
-    extra_config: Dict[str, Any] = Field(
-        default_factory=dict, description='Additional database-specific configuration'
+    postgres_partition_expression: str | None = Field(
+        None,
+        description='PostgreSQL partition expression for RANGE partitioning',
     )
-
-    class Config:
-        extra = 'allow'
-        json_schema_extra = {
-            'examples': [
-                {'conn_id': 'postgres_conn', 'table_name': 'analytics.users'},
-                {
-                    'conn_id': 'bigquery_conn',
-                    'table_name': 'analytics.events',
-                    'project': 'my-project',
-                    'partition_by': 'date',
-                    'cluster_by': ['user_id'],
-                },
-            ]
-        }
+    temporary: bool = Field(
+        default=False,
+        description='Whether this table is temporary',
+    )
+    temp_schema: str | None = Field(
+        None,
+        description='Schema for temporary PostgreSQL tables',
+    )
 
     def __str__(self) -> str:
-        """Return the fully qualified table name for SQL queries."""
-        if self.is_bigquery:
-            return f'`{self.table_name}`'
+        """Return pure SQL-formatted table reference without I/O."""
+        if self.project:
+            return f'`{self.project}.{self.table_name}`'
         return self.table_name
 
     def __repr__(self) -> str:
         return f"Table(conn_id='{self.conn_id}', table_name='{self.table_name}')"
 
-    @property
-    def is_bigquery(self) -> bool:
-        """Check if the table uses a BigQuery connection."""
+    def split_postgres_name(self) -> tuple[str, str]:
+        """Return (schema, table), defaulting schema to 'public'."""
+        if '.' in self.table_name:
+            schema, table = self.table_name.split('.', 1)
+            return schema, table
+        return 'public', self.table_name
+
+    def bigquery_table_id(self, default_project: str | None = None) -> str:
+        """Resolve BigQuery table ID as project.dataset.table or dataset.table."""
+        parts = self.table_name.split('.')
+        if len(parts) == _BQ_THREE_PART and all(parts):
+            project = self.project or parts[0]
+            return f'{project}.{parts[1]}.{parts[2]}'
+        if len(parts) == _BQ_TWO_PART and all(parts):
+            project = self.project or default_project
+            if project:
+                return f'{project}.{parts[0]}.{parts[1]}'
+            return f'{parts[0]}.{parts[1]}'
+        raise ValueError(
+            f"Invalid BigQuery table name '{self.table_name}': "
+            "expected 'dataset.table' or 'project.dataset.table'"
+        )
+
+    def resolve_dialect(self) -> Literal['postgres', 'bigquery'] | None:
+        """Resolve dialect from Airflow connection type or deterministic conn_id tokens."""
         try:
             conn = BaseHook.get_connection(self.conn_id)
-            conn_type = conn.conn_type.lower() if conn.conn_type else 'unknown'
-            return conn_type in {'google_cloud_platform', 'gccpigquery', 'bigquery'}
-        except Exception as e:
-            logging.getLogger(__name__).warning(
-                f'Failed to check connection type for {self.conn_id}: {e}'
+        except _CONN_ERRORS as exc:
+            _logger.debug(
+                'Connection lookup failed for %s (%s); falling back to conn_id tokens',
+                self.conn_id,
+                exc,
             )
-            return False
+            return self._dialect_from_conn_id()
+
+        conn_type = (conn.conn_type or '').lower()
+        if conn_type in _BIGQUERY_CONN_TYPES:
+            return 'bigquery'
+        if conn_type in _POSTGRES_CONN_TYPES:
+            return 'postgres'
+        if conn_type:
+            return None
+        return self._dialect_from_conn_id()
+
+    def _dialect_from_conn_id(self) -> Literal['postgres', 'bigquery'] | None:
+        lower = self.conn_id.lower()
+        tokens = set(re.split(r'[^a-z0-9]+', lower))
+        if 'bigquery' in lower or bool(tokens & _BIGQUERY_TOKENS):
+            return 'bigquery'
+        if 'postgres' in lower or bool(tokens & _POSTGRES_TOKENS):
+            return 'postgres'
+        return None
+
+    @property
+    def is_bigquery(self) -> bool:
+        """Return True when the table resolves to BigQuery."""
+        return self.resolve_dialect() == 'bigquery'
 
     @property
     def is_postgres(self) -> bool:
-        """Check if the table uses a Postgres connection."""
-        try:
-            try:
-                get_current_context()
-            except (RuntimeError, ImportError):
-                conn_id_lower = self.conn_id.lower()
-                return any(
-                    keyword in conn_id_lower for keyword in ['sql', 'postgres', 'pg']
-                )
+        """Return True when the table resolves to PostgreSQL."""
+        return self.resolve_dialect() == 'postgres'
 
-            conn = BaseHook.get_connection(self.conn_id)
-            return (conn.conn_type or '').lower() in {'postgres', 'postgresql'}
-        except Exception as e:
-            logging.getLogger(__name__).warning(
-                f'Failed to check connection type for {self.conn_id}: {e}'
-            )
-            return False
-
-    def get_create_options(self) -> Dict[str, Any]:
-        """Get database-specific table creation options."""
-        options = {}
-
-        if self.is_bigquery:
-            if self.partition_by:
-                options['partition_by'] = self.partition_by
-            if self.cluster_by:
-                options['cluster_by'] = self.cluster_by
-            if self.location:
-                options['location'] = self.location
-            if self.table_type:
-                options['table_type'] = self.table_type
-
-        return options
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> 'Table':
-        """Create Table instance from dictionary (for XCom deserialization)."""
-        return cls(**data)
-
-    def to_dict(self) -> Dict[str, Any]:
-        """Convert to dictionary for XCom serialization."""
-        return self.model_dump()
-
-    def get_asset_uri(self) -> str:
-        """Get a unique URI for this table to be used in Airflow Assets."""
-        db_type = 'unknown'
-        if self.is_bigquery:
-            db_type = 'bigquery'
-        elif self.is_postgres:
-            db_type = 'postgres'
-        # Add more conditions here if you support other database types
-        return f'airsql://{db_type}/{self.table_name}'
+    def get_asset_uri(
+        self,
+        dialect: Literal['postgres', 'bigquery'] | None = None,
+    ) -> str:
+        """Build an Airflow Asset URI for this table."""
+        resolved = dialect or self.resolve_dialect() or 'database'
+        return f'airsql://{resolved}/{self.table_name}'
 
     def as_asset(self) -> Asset:
         """Return an Airflow Asset representation of this table."""

@@ -1,53 +1,54 @@
-"""
-AirSQL Framework
+"""AirSQL Framework.
 
-A decorator-based SQL execution framework for Airflow that provides:
-- Clean, Python-like syntax with decorators
-- Flexible table references with database-specific configurations
-- Cross-database query support via DataFusion
-- Support for SQL files with Jinja templating
-- Native Airflow connection integration
+A decorator-based SQL execution framework for Airflow providing:
+- Pythonic SQL decorators (`@sql.query`, `@sql.merge`, `@sql.check`, and more)
+- Typed table references with PostgreSQL and BigQuery support
+- SQL file resolution with single-pass Jinja templating
+- Native Airflow connection and Asset integration
 """
 
-# ruff: noqa: PLC2701
-# Workaround for Airflow bug: pandas 3.x uses 'pandas.DataFrame' but serializer
-# is registered with 'pandas.core.frame.DataFrame'. Add alias for compatibility.
-try:
-    from airflow.sdk.serde import (  # noqa: PLC0415
-        _deserializers,
-        _extra_allowed,
-        _serializers,
-    )
-    from airflow.sdk.serde.serializers import (  # noqa: PLC0415
-        pandas as pd_serializer,
-    )
-
-    _serializers['pandas.DataFrame'] = pd_serializer
-    _deserializers['pandas.DataFrame'] = pd_serializer
-    _extra_allowed.add('pandas.DataFrame')
-except ImportError:
-    pass
+import contextlib
+import sys
+from importlib.metadata import PackageNotFoundError, version
 
 from airsql.decorators import sql
 from airsql.enums import PostgresPartitionType
 from airsql.file import File
+from airsql.modes import (
+    LoadStrategy,
+    OperationSummary,
+    SourceSpec,
+    TableCreation,
+    WriteMode,
+)
 from airsql.table import Table
 
-try:
-    from importlib.metadata import version  # noqa: PLC0415
+with contextlib.suppress(ImportError):
+    import airflow.sdk.serde as _airflow_serde
+    from airflow.sdk.serde.serializers import pandas as _pd_serializer
 
+    _airflow_serde._serializers['pandas.DataFrame'] = _pd_serializer
+    _airflow_serde._deserializers['pandas.DataFrame'] = _pd_serializer
+    _airflow_serde._extra_allowed.add('pandas.DataFrame')
+
+try:
     __version__ = version('airsql')
-except Exception:
+except PackageNotFoundError:
     __version__ = 'unknown'
 
-# Core exports
 __all__ = [
-    'sql',
-    'Table',
     'File',
+    'LoadStrategy',
+    'OperationSummary',
     'PostgresPartitionType',
+    'SourceSpec',
+    'Table',
+    'TableCreation',
+    'WriteMode',
+    'sql',
 ]
 
 
 def main() -> None:
-    print('Hello from airsql!')
+    """CLI entrypoint for AirSQL."""
+    sys.stdout.write(f'airsql {__version__}\n')

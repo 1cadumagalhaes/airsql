@@ -1,6 +1,6 @@
-"""Utility modules for airsql."""
+"""Utility modules for AirSQL."""
 
-from airsql.utils.data_validator import DataValidator, ValidationResult
-from airsql.utils.operation_summary import OperationSummary
+from airsql.modes import OperationSummary
+from airsql.utils.validation import DataValidator, ValidationResult
 
-__all__ = ['OperationSummary', 'DataValidator', 'ValidationResult']
+__all__ = ['DataValidator', 'OperationSummary', 'ValidationResult']
