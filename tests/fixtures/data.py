@@ -1,3 +1,5 @@
+"""Shared test data helpers for AirSQL unit tests."""
+
 from typing import Any
 
 import numpy as np
@@ -14,8 +16,12 @@ SQL_MULTI_ROW = (
 )
 
 
-def make_table(conn_id: str = CONN_ID, table_name: str = 'public.test_table') -> Table:
-    return Table(conn_id=conn_id, table_name=table_name)
+def make_table(
+    conn_id: str = CONN_ID,
+    table_name: str = 'public.test_table',
+    **kwargs: Any,
+) -> Table:
+    return Table(conn_id=conn_id, table_name=table_name, **kwargs)
 
 
 def make_temp_table(
@@ -24,7 +30,7 @@ def make_temp_table(
     return Table(conn_id=conn_id, table_name=table_name, temporary=True)
 
 
-def make_dataframe(rows: int = 10, with_timestamp: bool = False) -> pd.DataFrame:
+def make_dataframe(rows: int = 10, *, with_timestamp: bool = False) -> pd.DataFrame:
     data: dict[str, Any] = {
         'id': list(range(1, rows + 1)),
         'value': [f'value_{i}' for i in range(1, rows + 1)],

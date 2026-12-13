@@ -1,1624 +1,662 @@
-from io import BytesIO
+"""PostgreSQL 16 integration tests for GCS-to-PostgreSQL imports."""
 
-import pandas as pd
+from __future__ import annotations
+
+import datetime
+import io
+import json
+from typing import TYPE_CHECKING
+
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
-from sqlalchemy import create_engine, text
-from testcontainers.postgres import PostgresContainer
+from sqlalchemy import text
+
+from airsql.transfers.gcs_postgres import GCSToPostgresOperator
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from sqlalchemy import Engine
+
+    from tests.integration.conftest import FakeGCSHook, FakeGCSStore
 
 pytestmark = pytest.mark.integration
 
 
-@pytest.fixture(scope='module')
-def postgres_container():
-    """Start a PostgreSQL container for integration tests."""
-    container = PostgresContainer('postgres:16')
-    container.start()
-    yield container
-    container.stop()
+def _patch_gcs(monkeypatch: pytest.MonkeyPatch, fake_gcs_hook: FakeGCSHook) -> None:
+    monkeypatch.setattr(
+        'airsql.transfers._pg_copy.GCSHook',
+        lambda *args, **kwargs: fake_gcs_hook,
+    )
 
 
-@pytest.fixture
-def pg_engine(postgres_container):
-    """Get SQLAlchemy engine for direct database operations."""
-    url = postgres_container.get_connection_url()
-    engine = create_engine(url)
-    yield engine
-    engine.dispose()
+def _parquet_bytes(table: pa.Table) -> bytes:
+    buf = io.BytesIO()
+    pq.write_table(table, buf)
+    return buf.getvalue()
 
 
-@pytest.fixture
-def real_postgres_hook(postgres_container, pg_engine):
-    """Create a real PostgresHook that uses the test container."""
+class TestCSVCopyModes:
+    """CSV direct byte-stream COPY for append, replace, delete-insert, and types."""
 
-    class RealPostgresHook:
-        def __init__(self, postgres_conn_id):
-            self.postgres_conn_id = postgres_conn_id
-            self._connection_url = postgres_container.get_connection_url().replace(
-                '+psycopg2', ''
-            )
+    def test_csv_append_replace_and_delete_insert(
+        self,
+        pg_engine: Engine,
+        pg_reset: Callable[[], None],
+        gcs_store: FakeGCSStore,
+        fake_gcs_hook: FakeGCSHook,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pg_reset()
+        _patch_gcs(monkeypatch, fake_gcs_hook)
 
-        def get_conn(self):
-            import psycopg
-
-            return psycopg.connect(self._connection_url)
-
-        def get_sqlalchemy_engine(self):
-            return pg_engine
-
-        def get_records(self, sql, parameters=None):
-            import psycopg
-
-            conn = psycopg.connect(self._connection_url)
-            try:
-                cursor = conn.cursor()
-                if parameters:
-                    cursor.execute(sql, parameters)
-                else:
-                    cursor.execute(sql)
-                results = cursor.fetchall()
-                cursor.close()
-                return results
-            finally:
-                conn.close()
-
-        def run(self, sql, parameters=None):
-            import psycopg
-
-            conn = psycopg.connect(self._connection_url)
-            try:
-                cursor = conn.cursor()
-                if parameters:
-                    cursor.execute(sql, parameters)
-                else:
-                    cursor.execute(sql)
-                conn.commit()
-                cursor.close()
-            finally:
-                conn.close()
-
-    return RealPostgresHook
-
-
-class TestImportCSV:
-    """Tests for importing CSV files into PostgreSQL."""
-
-    def test_import_integer_types(self, pg_engine, real_postgres_hook):
-        """Test importing INTEGER columns from CSV."""
-        with pg_engine.connect() as conn:
+        with pg_engine.begin() as conn:
             conn.execute(
                 text("""
-                DROP TABLE IF EXISTS import_integers;
-                CREATE TABLE import_integers (
+                CREATE TABLE public.orders (
                     id INTEGER PRIMARY KEY,
-                    small_val SMALLINT,
-                    int_val INTEGER,
-                    big_val BIGINT
-                );
-            """)
-            )
-            conn.commit()
-
-        try:
-            csv_data = b"""id,small_val,int_val,big_val
-1,100,100000,9223372036854775807
-2,-50,-50000,-9223372036854775808
-"""
-
-            from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-            op = GCSToPostgresOperator(
-                task_id='test_import',
-                target_table_name='import_integers',
-                bucket_name='test-bucket',
-                object_name='data.csv',
-                postgres_conn_id='postgres_default',
-                gcp_conn_id='NOT_USED',
-                replace=True,
-            )
-
-            from unittest.mock import MagicMock, patch
-
-            mock_gcs = MagicMock()
-            mock_gcs.download.return_value = csv_data
-
-            with (
-                patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-                patch(
-                    'airsql.transfers.gcs_postgres.PostgresHook',
-                    return_value=real_postgres_hook('postgres_default'),
-                ),
-            ):
-                op.execute({})
-
-            with pg_engine.connect() as conn:
-                result = conn.execute(text('SELECT * FROM import_integers ORDER BY id'))
-                rows = list(result)
-
-            assert len(rows) == 2
-            assert rows[0][1] == 100
-            assert rows[0][2] == 100000
-            assert rows[0][3] == 9223372036854775807
-
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP TABLE IF EXISTS import_integers'))
-                conn.commit()
-
-    def test_import_decimal_float_types(self, pg_engine, real_postgres_hook):
-        """Test importing DECIMAL and DOUBLE PRECISION from CSV."""
-        with pg_engine.connect() as conn:
-            conn.execute(
-                text("""
-                DROP TABLE IF EXISTS import_decimals;
-                CREATE TABLE import_decimals (
-                    id INTEGER PRIMARY KEY,
-                    decimal_val DECIMAL(10, 4),
-                    float_val DOUBLE PRECISION
-                );
-            """)
-            )
-            conn.commit()
-
-        try:
-            csv_data = b"""id,decimal_val,float_val
-1,12345.6789,3.14159265358979
-2,-999.9999,-2.71828
-"""
-
-            from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-            op = GCSToPostgresOperator(
-                task_id='test_import',
-                target_table_name='import_decimals',
-                bucket_name='test-bucket',
-                object_name='data.csv',
-                postgres_conn_id='postgres_default',
-                gcp_conn_id='NOT_USED',
-                replace=True,
-            )
-
-            from unittest.mock import MagicMock, patch
-
-            mock_gcs = MagicMock()
-            mock_gcs.download.return_value = csv_data
-
-            with (
-                patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-                patch(
-                    'airsql.transfers.gcs_postgres.PostgresHook',
-                    return_value=real_postgres_hook('postgres_default'),
-                ),
-            ):
-                op.execute({})
-
-            with pg_engine.connect() as conn:
-                result = conn.execute(text('SELECT * FROM import_decimals ORDER BY id'))
-                rows = list(result)
-
-            assert len(rows) == 2
-            assert float(rows[0][1]) == 12345.6789
-            assert abs(rows[0][2] - 3.14159265358979) < 0.0001
-
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP TABLE IF EXISTS import_decimals'))
-                conn.commit()
-
-    def test_import_text_types(self, pg_engine, real_postgres_hook):
-        """Test importing TEXT and VARCHAR from CSV."""
-        with pg_engine.connect() as conn:
-            conn.execute(
-                text("""
-                DROP TABLE IF EXISTS import_text;
-                CREATE TABLE import_text (
-                    id INTEGER PRIMARY KEY,
-                    text_val TEXT,
-                    varchar_val VARCHAR(50)
-                );
-            """)
-            )
-            conn.commit()
-
-        try:
-            csv_data = b"""id,text_val,varchar_val
-1,Hello World,varchar test
-2,Unicode: \xc3\xa9\xc3\xa0\xc3\xbc,special!@#
-"""
-
-            from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-            op = GCSToPostgresOperator(
-                task_id='test_import',
-                target_table_name='import_text',
-                bucket_name='test-bucket',
-                object_name='data.csv',
-                postgres_conn_id='postgres_default',
-                gcp_conn_id='NOT_USED',
-                replace=True,
-            )
-
-            from unittest.mock import MagicMock, patch
-
-            mock_gcs = MagicMock()
-            mock_gcs.download.return_value = csv_data
-
-            with (
-                patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-                patch(
-                    'airsql.transfers.gcs_postgres.PostgresHook',
-                    return_value=real_postgres_hook('postgres_default'),
-                ),
-            ):
-                op.execute({})
-
-            with pg_engine.connect() as conn:
-                result = conn.execute(text('SELECT * FROM import_text ORDER BY id'))
-                rows = list(result)
-
-            assert len(rows) == 2
-            assert rows[0][1] == 'Hello World'
-            assert 'Unicode' in rows[1][1]
-
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP TABLE IF EXISTS import_text'))
-                conn.commit()
-
-    def test_import_boolean_type(self, pg_engine, real_postgres_hook):
-        """Test importing BOOLEAN from CSV."""
-        with pg_engine.connect() as conn:
-            conn.execute(
-                text("""
-                DROP TABLE IF EXISTS import_boolean;
-                CREATE TABLE import_boolean (
-                    id INTEGER PRIMARY KEY,
-                    bool_val BOOLEAN
-                );
-            """)
-            )
-            conn.commit()
-
-        try:
-            csv_data = b"""id,bool_val
-1,True
-2,False
-"""
-
-            from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-            op = GCSToPostgresOperator(
-                task_id='test_import',
-                target_table_name='import_boolean',
-                bucket_name='test-bucket',
-                object_name='data.csv',
-                postgres_conn_id='postgres_default',
-                gcp_conn_id='NOT_USED',
-                replace=True,
-            )
-
-            from unittest.mock import MagicMock, patch
-
-            mock_gcs = MagicMock()
-            mock_gcs.download.return_value = csv_data
-
-            with (
-                patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-                patch(
-                    'airsql.transfers.gcs_postgres.PostgresHook',
-                    return_value=real_postgres_hook('postgres_default'),
-                ),
-            ):
-                op.execute({})
-
-            with pg_engine.connect() as conn:
-                result = conn.execute(text('SELECT * FROM import_boolean ORDER BY id'))
-                rows = list(result)
-
-            assert len(rows) == 2
-            assert rows[0][1] is True
-            assert rows[1][1] is False
-
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP TABLE IF EXISTS import_boolean'))
-                conn.commit()
-
-    def test_import_date_types(self, pg_engine, real_postgres_hook):
-        """Test importing DATE and TIMESTAMP from CSV."""
-        with pg_engine.connect() as conn:
-            conn.execute(
-                text("""
-                DROP TABLE IF EXISTS import_dates;
-                CREATE TABLE import_dates (
-                    id INTEGER PRIMARY KEY,
-                    date_val DATE,
-                    timestamp_val TIMESTAMP
-                );
-            """)
-            )
-            conn.commit()
-
-        try:
-            csv_data = b"""id,date_val,timestamp_val
-1,2024-01-15,2024-01-15 10:30:45
-2,2024-12-31,2024-12-31 23:59:59
-"""
-
-            from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-            op = GCSToPostgresOperator(
-                task_id='test_import',
-                target_table_name='import_dates',
-                bucket_name='test-bucket',
-                object_name='data.csv',
-                postgres_conn_id='postgres_default',
-                gcp_conn_id='NOT_USED',
-                replace=True,
-            )
-
-            from unittest.mock import MagicMock, patch
-
-            mock_gcs = MagicMock()
-            mock_gcs.download.return_value = csv_data
-
-            with (
-                patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-                patch(
-                    'airsql.transfers.gcs_postgres.PostgresHook',
-                    return_value=real_postgres_hook('postgres_default'),
-                ),
-            ):
-                op.execute({})
-
-            with pg_engine.connect() as conn:
-                result = conn.execute(text('SELECT * FROM import_dates ORDER BY id'))
-                rows = list(result)
-
-            assert len(rows) == 2
-            assert '2024-01-15' in str(rows[0][1])
-            assert '2024-01-15' in str(rows[0][2])
-
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP TABLE IF EXISTS import_dates'))
-                conn.commit()
-
-    def test_import_uuid_type(self, pg_engine, real_postgres_hook):
-        """Test importing UUID from CSV."""
-        with pg_engine.connect() as conn:
-            conn.execute(
-                text("""
-                DROP TABLE IF EXISTS import_uuid;
-                CREATE TABLE import_uuid (
-                    id INTEGER PRIMARY KEY,
-                    uuid_val UUID
-                );
-            """)
-            )
-            conn.commit()
-
-        try:
-            csv_data = b"""id,uuid_val
-1,550e8400-e29b-41d4-a716-446655440000
-2,00000000-0000-0000-0000-000000000000
-"""
-
-            from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-            op = GCSToPostgresOperator(
-                task_id='test_import',
-                target_table_name='import_uuid',
-                bucket_name='test-bucket',
-                object_name='data.csv',
-                postgres_conn_id='postgres_default',
-                gcp_conn_id='NOT_USED',
-                replace=True,
-            )
-
-            from unittest.mock import MagicMock, patch
-
-            mock_gcs = MagicMock()
-            mock_gcs.download.return_value = csv_data
-
-            with (
-                patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-                patch(
-                    'airsql.transfers.gcs_postgres.PostgresHook',
-                    return_value=real_postgres_hook('postgres_default'),
-                ),
-            ):
-                op.execute({})
-
-            with pg_engine.connect() as conn:
-                result = conn.execute(text('SELECT * FROM import_uuid ORDER BY id'))
-                rows = list(result)
-
-            assert len(rows) == 2
-            assert '550e8400' in str(rows[0][1])
-
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP TABLE IF EXISTS import_uuid'))
-                conn.commit()
-
-    def test_import_with_nulls(self, pg_engine, real_postgres_hook):
-        """Test importing CSV with NULL values."""
-        with pg_engine.connect() as conn:
-            conn.execute(
-                text("""
-                DROP TABLE IF EXISTS import_nulls;
-                CREATE TABLE import_nulls (
-                    id INTEGER PRIMARY KEY,
-                    name TEXT,
-                    value INTEGER
-                );
-            """)
-            )
-            conn.commit()
-
-        try:
-            csv_data = b"""id,name,value
-1,Alice,100
-2,,
-3,Charlie,300
-"""
-
-            from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-            op = GCSToPostgresOperator(
-                task_id='test_import',
-                target_table_name='import_nulls',
-                bucket_name='test-bucket',
-                object_name='data.csv',
-                postgres_conn_id='postgres_default',
-                gcp_conn_id='NOT_USED',
-                replace=True,
-            )
-
-            from unittest.mock import MagicMock, patch
-
-            mock_gcs = MagicMock()
-            mock_gcs.download.return_value = csv_data
-
-            with (
-                patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-                patch(
-                    'airsql.transfers.gcs_postgres.PostgresHook',
-                    return_value=real_postgres_hook('postgres_default'),
-                ),
-            ):
-                op.execute({})
-
-            with pg_engine.connect() as conn:
-                result = conn.execute(text('SELECT * FROM import_nulls ORDER BY id'))
-                rows = list(result)
-
-            assert len(rows) == 3
-            assert rows[0][1] == 'Alice'
-            assert rows[1][1] is None
-            assert rows[1][2] is None
-
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP TABLE IF EXISTS import_nulls'))
-                conn.commit()
-
-
-class TestImportJSONL:
-    """Tests for importing JSONL files into PostgreSQL."""
-
-    def test_import_basic_jsonl(self, pg_engine, real_postgres_hook):
-        """Test importing a basic JSONL file."""
-        with pg_engine.connect() as conn:
-            conn.execute(
-                text("""
-                DROP TABLE IF EXISTS import_jsonl_basic;
-                CREATE TABLE import_jsonl_basic (
-                    id INTEGER PRIMARY KEY,
-                    name TEXT,
-                    value DOUBLE PRECISION
-                );
-            """)
-            )
-            conn.commit()
-
-        try:
-            jsonl_data = b"""{"id": 1, "name": "Alice", "value": 100.5}
-{"id": 2, "name": "Bob", "value": 200.75}
-{"id": 3, "name": "Charlie", "value": 300.0}
-"""
-
-            from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-            op = GCSToPostgresOperator(
-                task_id='test_import',
-                target_table_name='import_jsonl_basic',
-                bucket_name='test-bucket',
-                object_name='data.jsonl',
-                postgres_conn_id='postgres_default',
-                gcp_conn_id='NOT_USED',
-                replace=True,
-            )
-
-            from unittest.mock import MagicMock, patch
-
-            mock_gcs = MagicMock()
-            mock_gcs.download.return_value = jsonl_data
-
-            with (
-                patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-                patch(
-                    'airsql.transfers.gcs_postgres.PostgresHook',
-                    return_value=real_postgres_hook('postgres_default'),
-                ),
-            ):
-                op.execute({})
-
-            with pg_engine.connect() as conn:
-                result = conn.execute(
-                    text('SELECT * FROM import_jsonl_basic ORDER BY id')
+                    region TEXT NOT NULL,
+                    amount DOUBLE PRECISION,
+                    active BOOLEAN,
+                    order_date DATE
                 )
-                rows = list(result)
-
-            assert len(rows) == 3
-            assert rows[0][1] == 'Alice'
-            assert rows[1][1] == 'Bob'
-
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP TABLE IF EXISTS import_jsonl_basic'))
-                conn.commit()
-
-    def test_import_jsonl_with_json_column(self, pg_engine, real_postgres_hook):
-        """Test importing JSONL with JSON/JSONB columns."""
-        with pg_engine.connect() as conn:
-            conn.execute(
-                text("""
-                DROP TABLE IF EXISTS import_jsonl_json;
-                CREATE TABLE import_jsonl_json (
-                    id INTEGER PRIMARY KEY,
-                    name TEXT,
-                    metadata JSONB
-                );
             """)
             )
-            conn.commit()
 
-        try:
-            jsonl_data = b"""{"id": 1, "name": "item1", "metadata": {"key": "value", "count": 42}}
-{"id": 2, "name": "item2", "metadata": {"nested": {"deep": true}}}
-"""
-
-            from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-            op = GCSToPostgresOperator(
-                task_id='test_import',
-                target_table_name='import_jsonl_json',
-                bucket_name='test-bucket',
-                object_name='data.jsonl',
-                postgres_conn_id='postgres_default',
-                gcp_conn_id='NOT_USED',
-                replace=True,
-            )
-
-            from unittest.mock import MagicMock, patch
-
-            mock_gcs = MagicMock()
-            mock_gcs.download.return_value = jsonl_data
-
-            with (
-                patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-                patch(
-                    'airsql.transfers.gcs_postgres.PostgresHook',
-                    return_value=real_postgres_hook('postgres_default'),
-                ),
-            ):
-                op.execute({})
-
-            with pg_engine.connect() as conn:
-                result = conn.execute(
-                    text('SELECT * FROM import_jsonl_json ORDER BY id')
-                )
-                rows = list(result)
-
-            assert len(rows) == 2
-            assert rows[0][1] == 'item1'
-            assert rows[0][2]['key'] == 'value'
-            assert rows[0][2]['count'] == 42
-
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP TABLE IF EXISTS import_jsonl_json'))
-                conn.commit()
-
-    def test_import_jsonl_with_json_array(self, pg_engine, real_postgres_hook):
-        """Test importing JSONL with JSON arrays."""
-        with pg_engine.connect() as conn:
-            conn.execute(
-                text("""
-                DROP TABLE IF EXISTS import_jsonl_array;
-                CREATE TABLE import_jsonl_array (
-                    id INTEGER PRIMARY KEY,
-                    name TEXT,
-                    tags JSONB
-                );
-            """)
-            )
-            conn.commit()
-
-        try:
-            jsonl_data = b"""{"id": 1, "name": "item1", "tags": ["tag1", "tag2", "tag3"]}
-{"id": 2, "name": "item2", "tags": [1, 2, 3]}
-"""
-
-            from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-            op = GCSToPostgresOperator(
-                task_id='test_import',
-                target_table_name='import_jsonl_array',
-                bucket_name='test-bucket',
-                object_name='data.jsonl',
-                postgres_conn_id='postgres_default',
-                gcp_conn_id='NOT_USED',
-                replace=True,
-            )
-
-            from unittest.mock import MagicMock, patch
-
-            mock_gcs = MagicMock()
-            mock_gcs.download.return_value = jsonl_data
-
-            with (
-                patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-                patch(
-                    'airsql.transfers.gcs_postgres.PostgresHook',
-                    return_value=real_postgres_hook('postgres_default'),
-                ),
-            ):
-                op.execute({})
-
-            with pg_engine.connect() as conn:
-                result = conn.execute(
-                    text('SELECT * FROM import_jsonl_array ORDER BY id')
-                )
-                rows = list(result)
-
-            assert len(rows) == 2
-            assert rows[0][2] == ['tag1', 'tag2', 'tag3']
-            assert rows[1][2] == [1, 2, 3]
-
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP TABLE IF EXISTS import_jsonl_array'))
-                conn.commit()
-
-
-class TestImportParquet:
-    """Tests for importing Parquet files into PostgreSQL."""
-
-    def test_import_basic_parquet(self, pg_engine, real_postgres_hook):
-        """Test importing a basic Parquet file."""
-        with pg_engine.connect() as conn:
-            conn.execute(
-                text("""
-                DROP TABLE IF EXISTS import_parquet_basic;
-                CREATE TABLE import_parquet_basic (
-                    id INTEGER PRIMARY KEY,
-                    name TEXT,
-                    value DOUBLE PRECISION,
-                    active BOOLEAN
-                );
-            """)
-            )
-            conn.commit()
-
-        try:
-            df = pd.DataFrame({
-                'id': [1, 2, 3],
-                'name': ['Alice', 'Bob', 'Charlie'],
-                'value': [100.5, 200.75, 300.0],
-                'active': [True, False, True],
-            })
-
-            buffer = BytesIO()
-            df.to_parquet(buffer, index=False)
-            parquet_data = buffer.getvalue()
-
-            from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-            op = GCSToPostgresOperator(
-                task_id='test_import',
-                target_table_name='import_parquet_basic',
-                bucket_name='test-bucket',
-                object_name='data.parquet',
-                postgres_conn_id='postgres_default',
-                gcp_conn_id='NOT_USED',
-                replace=True,
-            )
-
-            from unittest.mock import MagicMock, patch
-
-            mock_gcs = MagicMock()
-            mock_gcs.download.return_value = parquet_data
-
-            with (
-                patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-                patch(
-                    'airsql.transfers.gcs_postgres.PostgresHook',
-                    return_value=real_postgres_hook('postgres_default'),
-                ),
-            ):
-                op.execute({})
-
-            with pg_engine.connect() as conn:
-                result = conn.execute(
-                    text('SELECT * FROM import_parquet_basic ORDER BY id')
-                )
-                rows = list(result)
-
-            assert len(rows) == 3
-            assert rows[0][1] == 'Alice'
-            assert rows[0][3] is True
-
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP TABLE IF EXISTS import_parquet_basic'))
-                conn.commit()
-
-    def test_import_parquet_with_nulls(self, pg_engine, real_postgres_hook):
-        """Test importing Parquet with NULL values."""
-        with pg_engine.connect() as conn:
-            conn.execute(
-                text("""
-                DROP TABLE IF EXISTS import_parquet_nulls;
-                CREATE TABLE import_parquet_nulls (
-                    id INTEGER PRIMARY KEY,
-                    name TEXT,
-                    value DOUBLE PRECISION
-                );
-            """)
-            )
-            conn.commit()
-
-        try:
-            df = pd.DataFrame({
-                'id': [1, 2, 3],
-                'name': ['Alice', None, 'Charlie'],
-                'value': [100.5, 200.75, None],
-            })
-
-            buffer = BytesIO()
-            df.to_parquet(buffer, index=False)
-            parquet_data = buffer.getvalue()
-
-            from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-            op = GCSToPostgresOperator(
-                task_id='test_import',
-                target_table_name='import_parquet_nulls',
-                bucket_name='test-bucket',
-                object_name='data.parquet',
-                postgres_conn_id='postgres_default',
-                gcp_conn_id='NOT_USED',
-                replace=True,
-            )
-
-            from unittest.mock import MagicMock, patch
-
-            mock_gcs = MagicMock()
-            mock_gcs.download.return_value = parquet_data
-
-            with (
-                patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-                patch(
-                    'airsql.transfers.gcs_postgres.PostgresHook',
-                    return_value=real_postgres_hook('postgres_default'),
-                ),
-            ):
-                op.execute({})
-
-            with pg_engine.connect() as conn:
-                result = conn.execute(
-                    text('SELECT * FROM import_parquet_nulls ORDER BY id')
-                )
-                rows = list(result)
-
-            assert len(rows) == 3
-            assert rows[0][1] == 'Alice'
-            assert rows[1][1] is None
-            assert rows[2][2] is None
-
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP TABLE IF EXISTS import_parquet_nulls'))
-                conn.commit()
-
-
-class TestImportUpsert:
-    """Tests for upsert operations."""
-
-    @pytest.fixture(autouse=True)
-    def setup_table(self, pg_engine):
-        with pg_engine.connect() as conn:
-            conn.execute(
-                text("""
-                DROP TABLE IF EXISTS upsert_test;
-                CREATE TABLE upsert_test (
-                    id INTEGER PRIMARY KEY,
-                    name TEXT,
-                    value INTEGER
-                );
-            """)
-            )
-            conn.commit()
-        yield
-        with pg_engine.connect() as conn:
-            conn.execute(text('DROP TABLE IF EXISTS upsert_test'))
-            conn.commit()
-
-    def test_upsert_inserts_new_rows(self, pg_engine, real_postgres_hook):
-        """Test upsert inserts rows that don't exist."""
-        csv_data = b"""id,name,value
-1,Alice,100
-2,Bob,200
-"""
-
-        from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-        op = GCSToPostgresOperator(
-            task_id='test_upsert',
-            target_table_name='upsert_test',
-            bucket_name='test-bucket',
-            object_name='data.csv',
-            postgres_conn_id='postgres_default',
-            gcp_conn_id='NOT_USED',
-            conflict_columns=['id'],
-            replace=False,
+        gcs_store.put(
+            'bkt',
+            'init.csv',
+            b'id,region,amount,active,order_date\n1,US,10.5,true,2026-01-01\n2,EU,20.0,false,2026-01-02\n',
         )
+        op_append = GCSToPostgresOperator(
+            task_id='load_init',
+            target_table_name='public.orders',
+            bucket_name='bkt',
+            object_name='init.csv',
+            postgres_conn_id='postgres_default',
+        )
+        op_append.execute({})
+        assert op_append.last_summary is not None
+        assert op_append.last_summary.rows_loaded == 2
 
-        from unittest.mock import MagicMock, patch
-
-        mock_gcs = MagicMock()
-        mock_gcs.download.return_value = csv_data
-
-        with (
-            patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-            patch(
-                'airsql.transfers.gcs_postgres.PostgresHook',
-                return_value=real_postgres_hook('postgres_default'),
-            ),
-        ):
-            op.execute({})
+        # Append a third row
+        gcs_store.put(
+            'bkt',
+            'more.csv',
+            b'id,region,amount,active,order_date\n3,US,30.25,true,2026-01-03\n',
+        )
+        GCSToPostgresOperator(
+            task_id='load_more',
+            target_table_name='public.orders',
+            bucket_name='bkt',
+            object_name='more.csv',
+            postgres_conn_id='postgres_default',
+        ).execute({})
 
         with pg_engine.connect() as conn:
-            result = conn.execute(text('SELECT COUNT(*) FROM upsert_test'))
-            count = result.scalar()
-
-        assert count == 2
-
-    def test_upsert_updates_existing_rows(self, pg_engine, real_postgres_hook):
-        """Test upsert updates rows that already exist."""
-        with pg_engine.connect() as conn:
-            conn.execute(
+            rows = conn.execute(
                 text(
-                    "INSERT INTO upsert_test (id, name, value) VALUES (1, 'Old Name', 50)"
+                    'SELECT id, region, amount, active, order_date FROM public.orders ORDER BY id'
                 )
-            )
-            conn.commit()
+            ).fetchall()
+        assert [(r[0], r[1], r[2], r[3], r[4]) for r in rows] == [
+            (1, 'US', 10.5, True, datetime.date(2026, 1, 1)),
+            (2, 'EU', 20.0, False, datetime.date(2026, 1, 2)),
+            (3, 'US', 30.25, True, datetime.date(2026, 1, 3)),
+        ]
 
-        csv_data = b"""id,name,value
-1,New Name,100
-2,Bob,200
-"""
-
-        from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-        op = GCSToPostgresOperator(
-            task_id='test_upsert',
-            target_table_name='upsert_test',
-            bucket_name='test-bucket',
-            object_name='data.csv',
-            postgres_conn_id='postgres_default',
-            gcp_conn_id='NOT_USED',
-            conflict_columns=['id'],
-            replace=False,
+        # Delete-insert for region = 'US'
+        gcs_store.put(
+            'bkt',
+            'us_refresh.csv',
+            b'id,region,amount,active,order_date\n4,US,99.0,true,2026-01-04\n',
         )
-
-        from unittest.mock import MagicMock, patch
-
-        mock_gcs = MagicMock()
-        mock_gcs.download.return_value = csv_data
-
-        with (
-            patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-            patch(
-                'airsql.transfers.gcs_postgres.PostgresHook',
-                return_value=real_postgres_hook('postgres_default'),
-            ),
-        ):
-            op.execute({})
-
-        with pg_engine.connect() as conn:
-            result = conn.execute(
-                text('SELECT name, value FROM upsert_test WHERE id = 1')
-            )
-            row = result.fetchone()
-
-        assert row[0] == 'New Name'
-        assert row[1] == 100
-
-
-class TestImportReplace:
-    """Tests for replace (truncate + insert) operations."""
-
-    @pytest.fixture(autouse=True)
-    def setup_table(self, pg_engine):
-        with pg_engine.connect() as conn:
-            conn.execute(
-                text("""
-                DROP TABLE IF EXISTS replace_test;
-                CREATE TABLE replace_test (
-                    id INTEGER,
-                    name TEXT
-                );
-            """)
-            )
-            conn.commit()
-        yield
-        with pg_engine.connect() as conn:
-            conn.execute(text('DROP TABLE IF EXISTS replace_test'))
-            conn.commit()
-
-    def test_replace_truncates_before_insert(self, pg_engine, real_postgres_hook):
-        """Test replace mode truncates existing data."""
-        with pg_engine.connect() as conn:
-            conn.execute(text("INSERT INTO replace_test VALUES (999, 'old data')"))
-            conn.commit()
-
-        csv_data = b"""id,name
-1,Alice
-2,Bob
-"""
-
-        from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-        op = GCSToPostgresOperator(
-            task_id='test_replace',
-            target_table_name='replace_test',
-            bucket_name='test-bucket',
-            object_name='data.csv',
+        GCSToPostgresOperator(
+            task_id='load_delete_insert',
+            target_table_name='public.orders',
+            bucket_name='bkt',
+            object_name='us_refresh.csv',
             postgres_conn_id='postgres_default',
-            gcp_conn_id='NOT_USED',
+            delete_where="region = 'US'",
+        ).execute({})
+
+        with pg_engine.connect() as conn:
+            rows = conn.execute(
+                text('SELECT id, region FROM public.orders ORDER BY id')
+            ).fetchall()
+        assert rows == [(2, 'EU'), (4, 'US')]
+
+        # Replace truncates existing rows and loads new ones
+        gcs_store.put(
+            'bkt',
+            'replace.csv',
+            b'id,region,amount,active,order_date\n10,APAC,5.0,false,2026-02-01\n',
+        )
+        GCSToPostgresOperator(
+            task_id='load_replace',
+            target_table_name='public.orders',
+            bucket_name='bkt',
+            object_name='replace.csv',
+            postgres_conn_id='postgres_default',
             replace=True,
-        )
-
-        from unittest.mock import MagicMock, patch
-
-        mock_gcs = MagicMock()
-        mock_gcs.download.return_value = csv_data
-
-        with (
-            patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-            patch(
-                'airsql.transfers.gcs_postgres.PostgresHook',
-                return_value=real_postgres_hook('postgres_default'),
-            ),
-        ):
-            op.execute({})
+        ).execute({})
 
         with pg_engine.connect() as conn:
-            result = conn.execute(text('SELECT COUNT(*) FROM replace_test'))
-            count = result.scalar()
-            result2 = conn.execute(
-                text("SELECT id FROM replace_test WHERE name = 'old data'")
-            )
-            old_data = result2.fetchone()
-
-        assert count == 2
-        assert old_data is None
-
-
-class TestFileFormatDetection:
-    """Tests for automatic file format detection."""
-
-    def test_detect_parquet(self):
-        from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-        assert GCSToPostgresOperator._detect_file_format('data.parquet') == 'parquet'
-
-    def test_detect_jsonl(self):
-        from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-        assert GCSToPostgresOperator._detect_file_format('data.jsonl') == 'jsonl'
-
-    def test_detect_csv(self):
-        from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-        assert GCSToPostgresOperator._detect_file_format('data.csv') == 'csv'
-
-    def test_detect_avro(self):
-        from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-        assert GCSToPostgresOperator._detect_file_format('data.avro') == 'avro'
-
-    def test_default_to_csv(self):
-        from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-        assert GCSToPostgresOperator._detect_file_format('data.unknown') == 'csv'
-        assert GCSToPostgresOperator._detect_file_format('data') == 'csv'
-
-
-class TestCreateIfMissing:
-    """Tests for create_if_missing parameter."""
-
-    def test_create_if_missing_creates_table(self, pg_engine, real_postgres_hook):
-        """Test that create_if_missing creates table when it doesn't exist."""
-        with pg_engine.connect() as conn:
-            conn.execute(text('DROP TABLE IF EXISTS auto_created_table'))
-            conn.commit()
-
-        try:
-            csv_data = b"""id,name,value
-1,Alice,100.5
-2,Bob,200.75
-"""
-
-            from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-            op = GCSToPostgresOperator(
-                task_id='test_create',
-                target_table_name='auto_created_table',
-                bucket_name='test-bucket',
-                object_name='data.csv',
-                postgres_conn_id='postgres_default',
-                gcp_conn_id='NOT_USED',
-                create_if_missing=True,
-            )
-
-            from unittest.mock import MagicMock, patch
-
-            mock_gcs = MagicMock()
-            mock_gcs.download.return_value = csv_data
-
-            with (
-                patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-                patch(
-                    'airsql.transfers.gcs_postgres.PostgresHook',
-                    return_value=real_postgres_hook('postgres_default'),
-                ),
-            ):
-                op.execute({})
-
-            with pg_engine.connect() as conn:
-                result = conn.execute(
-                    text('SELECT * FROM auto_created_table ORDER BY id')
-                )
-                rows = list(result)
-
-            assert len(rows) == 2
-            assert rows[0][1] == 'Alice'
-
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP TABLE IF EXISTS auto_created_table'))
-                conn.commit()
-
-    def test_create_if_missing_false_raises_error(self, pg_engine, real_postgres_hook):
-        """Test that missing table raises error when create_if_missing=False."""
-        with pg_engine.connect() as conn:
-            conn.execute(text('DROP TABLE IF EXISTS nonexistent_table'))
-            conn.commit()
-
-        try:
-            csv_data = b"""id,name
-1,test
-"""
-
-            from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-            op = GCSToPostgresOperator(
-                task_id='test_create',
-                target_table_name='nonexistent_table',
-                bucket_name='test-bucket',
-                object_name='data.csv',
-                postgres_conn_id='postgres_default',
-                gcp_conn_id='NOT_USED',
-                create_if_missing=False,
-            )
-
-            from unittest.mock import MagicMock, patch
-
-            mock_gcs = MagicMock()
-            mock_gcs.download.return_value = csv_data
-
-            with (
-                patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-                patch(
-                    'airsql.transfers.gcs_postgres.PostgresHook',
-                    return_value=real_postgres_hook('postgres_default'),
-                ),
-            ):
-                import pytest
-
-                with pytest.raises(ValueError, match='does not exist'):
-                    op.execute({})
-
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP TABLE IF EXISTS nonexistent_table'))
-                conn.commit()
-
-
-class TestRoundTrip:
-    """Tests for round-trip: Postgres -> Export -> Import -> Postgres."""
-
-    def test_roundtrip_csv_basic_types(
-        self, pg_engine, real_postgres_hook, postgres_container
-    ):
-        """Test round-trip with basic types via CSV."""
-        from unittest.mock import MagicMock, patch
-
-        from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-        from airsql.transfers.postgres_gcs import PostgresToGCSOperator
-
-        with pg_engine.connect() as conn:
-            conn.execute(
-                text("""
-                DROP TABLE IF EXISTS source_table;
-                DROP TABLE IF EXISTS dest_table;
-                CREATE TABLE source_table (
-                    id SERIAL PRIMARY KEY,
-                    name TEXT,
-                    int_val INTEGER,
-                    float_val DOUBLE PRECISION,
-                    bool_val BOOLEAN,
-                    created_at TIMESTAMP
-                );
-                INSERT INTO source_table (name, int_val, float_val, bool_val, created_at)
-                VALUES
-                    ('Alice', 100, 100.5, true, '2024-01-15 10:30:00'),
-                    ('Bob', 200, 200.75, false, '2024-01-16 11:45:00'),
-                    ('Charlie', 300, 300.0, true, '2024-01-17 09:00:00');
-            """)
-            )
-            conn.commit()
-
-        try:
-            import tempfile
-
-            csv_data = b''
-
-            with tempfile.NamedTemporaryFile(suffix='.csv', delete=False) as tmp:
-                tmp_path = tmp.name
-
-            def make_fake_upload(path):
-                def fake_upload(
-                    bucket_name, object_name, data=None, filename=None, **kwargs
-                ):
-                    if data:
-                        nonlocal csv_data
-                        csv_data = data
-
-                return fake_upload
-
-            mock_gcs_export = MagicMock()
-            mock_gcs_export.upload = make_fake_upload(tmp_path)
-
-            import psycopg
-
-            user = postgres_container.username
-            password = postgres_container.password
-            host = postgres_container.get_container_host_ip()
-            port = postgres_container.get_exposed_port(5432)
-            database = postgres_container.dbname
-            psycopg_str = f'host={host} port={port} dbname={database} user={user} password={password}'
-
-            def get_conn():
-                return psycopg.connect(psycopg_str)
-
-            with (
-                patch('airsql.transfers.postgres_gcs.PostgresHook') as mock_pg,
-                patch(
-                    'airsql.transfers.postgres_gcs.GCSHook',
-                    return_value=mock_gcs_export,
-                ),
-            ):
-                mock_pg.return_value.get_sqlalchemy_engine.return_value = pg_engine
-                mock_pg.return_value.get_conn = get_conn
-
-                export_op = PostgresToGCSOperator(
-                    task_id='export',
-                    postgres_conn_id='NOT_USED',
-                    sql='SELECT name, int_val, float_val, bool_val, created_at FROM source_table ORDER BY id',
-                    bucket='',
-                    filename='test.csv',
-                    export_format='csv',
-                    use_copy=False,
-                )
-                export_op.execute({})
-
-            mock_gcs_import = MagicMock()
-            mock_gcs_import.download.return_value = csv_data
-
-            with (
-                patch(
-                    'airsql.transfers.gcs_postgres.GCSHook',
-                    return_value=mock_gcs_import,
-                ),
-                patch(
-                    'airsql.transfers.gcs_postgres.PostgresHook',
-                    return_value=real_postgres_hook('postgres_default'),
-                ),
-            ):
-                import_op = GCSToPostgresOperator(
-                    task_id='import',
-                    target_table_name='dest_table',
-                    bucket_name='test-bucket',
-                    object_name='test.csv',
-                    postgres_conn_id='postgres_default',
-                    gcp_conn_id='NOT_USED',
-                    create_if_missing=True,
-                )
-                import_op.execute({})
-
-            with pg_engine.connect() as conn:
-                result = conn.execute(text('SELECT * FROM dest_table ORDER BY name'))
-                rows = list(result)
-
-            assert len(rows) == 3
-            assert rows[0][0] == 'Alice'
-            assert int(rows[0][1]) == 100
-            assert abs(float(rows[0][2]) - 100.5) < 0.01
-
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP TABLE IF EXISTS source_table'))
-                conn.execute(text('DROP TABLE IF EXISTS dest_table'))
-                conn.commit()
-
-    def test_roundtrip_jsonl_with_json_columns(
-        self, pg_engine, real_postgres_hook, postgres_container
-    ):
-        """Test round-trip with JSON columns via JSONL."""
-        from unittest.mock import MagicMock, patch
-
-        from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-        from airsql.transfers.postgres_gcs import PostgresToGCSOperator
-
-        with pg_engine.connect() as conn:
-            conn.execute(
-                text("""
-                DROP TABLE IF EXISTS source_json;
-                DROP TABLE IF EXISTS dest_json;
-                CREATE TABLE source_json (
-                    id SERIAL PRIMARY KEY,
-                    name TEXT,
-                    metadata JSONB,
-                    tags JSONB
-                );
-                INSERT INTO source_json (name, metadata, tags) VALUES
-                    ('item1', '{"role": "admin", "level": 5}', '["tag1", "tag2"]'),
-                    ('item2', '{"role": "user"}', '[1, 2, 3]'),
-                    ('item3', '{}', '[]');
-            """)
-            )
-            conn.commit()
-
-        try:
-            import tempfile
-
-            jsonl_data = b''
-
-            with tempfile.NamedTemporaryFile(suffix='.jsonl', delete=False) as tmp:
-                tmp_path = tmp.name
-
-            def make_fake_upload(path):
-                def fake_upload(
-                    bucket_name, object_name, data=None, filename=None, **kwargs
-                ):
-                    if data:
-                        nonlocal jsonl_data
-                        jsonl_data = data
-
-                return fake_upload
-
-            mock_gcs_export = MagicMock()
-            mock_gcs_export.upload = make_fake_upload(tmp_path)
-
-            import psycopg
-
-            user = postgres_container.username
-            password = postgres_container.password
-            host = postgres_container.get_container_host_ip()
-            port = postgres_container.get_exposed_port(5432)
-            database = postgres_container.dbname
-            psycopg_str = f'host={host} port={port} dbname={database} user={user} password={password}'
-
-            def get_conn():
-                return psycopg.connect(psycopg_str)
-
-            with (
-                patch('airsql.transfers.postgres_gcs.PostgresHook') as mock_pg,
-                patch(
-                    'airsql.transfers.postgres_gcs.GCSHook',
-                    return_value=mock_gcs_export,
-                ),
-            ):
-                mock_pg.return_value.get_sqlalchemy_engine.return_value = pg_engine
-                mock_pg.return_value.get_conn = get_conn
-
-                export_op = PostgresToGCSOperator(
-                    task_id='export',
-                    postgres_conn_id='NOT_USED',
-                    sql='SELECT name, metadata, tags FROM source_json ORDER BY id',
-                    bucket='',
-                    filename='test.jsonl',
-                    export_format='jsonl',
-                    use_copy=False,
-                )
-                export_op.execute({})
-
-            mock_gcs_import = MagicMock()
-            mock_gcs_import.download.return_value = jsonl_data
-
-            with (
-                patch(
-                    'airsql.transfers.gcs_postgres.GCSHook',
-                    return_value=mock_gcs_import,
-                ),
-                patch(
-                    'airsql.transfers.gcs_postgres.PostgresHook',
-                    return_value=real_postgres_hook('postgres_default'),
-                ),
-            ):
-                import_op = GCSToPostgresOperator(
-                    task_id='import',
-                    target_table_name='dest_json',
-                    bucket_name='test-bucket',
-                    object_name='test.jsonl',
-                    postgres_conn_id='postgres_default',
-                    gcp_conn_id='NOT_USED',
-                    create_if_missing=True,
-                )
-                import_op.execute({})
-
-            with pg_engine.connect() as conn:
-                result = conn.execute(
-                    text('SELECT name, metadata, tags FROM dest_json ORDER BY name')
-                )
-                rows = list(result)
-
-            assert len(rows) == 3
-            assert rows[0][0] == 'item1'
-            assert rows[0][1]['role'] == 'admin'
-            assert rows[0][2] == ['tag1', 'tag2']
-
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP TABLE IF EXISTS source_json'))
-                conn.execute(text('DROP TABLE IF EXISTS dest_json'))
-                conn.commit()
-
-
-class TestBatchPartitionExchange:
-    @pytest.mark.parametrize('batch_size', [2, None])
-    def test_partition_exchange_stages_multiple_batches(
-        self, pg_engine, real_postgres_hook, batch_size
-    ):
-        from unittest.mock import MagicMock, patch
-
-        from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-        csv_data = b"""partition_date,name
-2024-01-01,Alice
-2024-01-01,Bob
-2024-01-02,Carol
-"""
-        with pg_engine.connect() as conn:
-            conn.execute(text('DROP SCHEMA IF EXISTS partitioned_schema CASCADE'))
-            conn.execute(
-                text('DROP TABLE IF EXISTS public.partitioned_import_20240101')
-            )
-            conn.execute(
-                text('DROP TABLE IF EXISTS public.partitioned_import_20240102')
-            )
-            conn.execute(text('CREATE SCHEMA partitioned_schema'))
-            conn.commit()
+            rows = conn.execute(text('SELECT id, region FROM public.orders')).fetchall()
+        assert rows == [(10, 'APAC')]
+
+
+class TestParquetAndJsonlStreaming:
+    """Parquet and JSONL Arrow RecordBatch -> COPY streaming loads."""
+
+    def test_parquet_streaming_load(
+        self,
+        pg_engine: Engine,
+        pg_reset: Callable[[], None],
+        gcs_store: FakeGCSStore,
+        fake_gcs_hook: FakeGCSHook,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pg_reset()
+        _patch_gcs(monkeypatch, fake_gcs_hook)
+
+        arrow_tbl = pa.table({
+            'id': pa.array([1, 2, 3], type=pa.int64()),
+            'label': pa.array(['alpha', 'beta', 'gamma'], type=pa.string()),
+            'score': pa.array([1.5, 2.5, None], type=pa.float64()),
+            'meta': pa.array([{'k': 'v1'}, {'k': 'v2'}, None]),
+        })
+        gcs_store.put('bkt', 'events.parquet', _parquet_bytes(arrow_tbl))
 
         op = GCSToPostgresOperator(
-            task_id='test_partition_batch',
-            target_table_name='partitioned_schema.partitioned_import',
-            bucket_name='test-bucket',
-            object_name='data.csv',
+            task_id='parquet_load',
+            target_table_name='public.parquet_events',
+            bucket_name='bkt',
+            object_name='events.parquet',
             postgres_conn_id='postgres_default',
-            gcp_conn_id='NOT_USED',
             create_if_missing=True,
-            partition_column='partition_date',
-            source_schema={'partition_date': 'DATE'},
-            batch_size=batch_size,
+            primary_key=['id'],
+            batch_size=2,
         )
-        mock_gcs = MagicMock()
-        mock_gcs.download.return_value = csv_data
-
-        with (
-            patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-            patch(
-                'airsql.transfers.gcs_postgres.PostgresHook',
-                return_value=real_postgres_hook('postgres_default'),
-            ),
-        ):
-            op.execute({})
-            op.execute({})
-
-        try:
-            with pg_engine.connect() as conn:
-                result = conn.execute(
-                    text(
-                        'SELECT partition_date, name FROM partitioned_schema.partitioned_import '
-                        'ORDER BY partition_date, name'
-                    )
-                ).fetchall()
-                target_partition = conn.execute(
-                    text(
-                        "SELECT to_regclass('partitioned_schema.partitioned_import_20240101')"
-                    )
-                ).scalar()
-                public_partition = conn.execute(
-                    text("SELECT to_regclass('public.partitioned_import_20240101')")
-                ).scalar()
-            assert [(str(row[0]), row[1]) for row in result] == [
-                ('2024-01-01', 'Alice'),
-                ('2024-01-01', 'Bob'),
-                ('2024-01-02', 'Carol'),
-            ]
-            assert target_partition == 'partitioned_schema.partitioned_import_20240101'
-            assert public_partition is None
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP SCHEMA IF EXISTS partitioned_schema CASCADE'))
-                conn.execute(
-                    text('DROP TABLE IF EXISTS public.partitioned_import_20240101')
-                )
-                conn.execute(
-                    text('DROP TABLE IF EXISTS public.partitioned_import_20240102')
-                )
-                conn.commit()
-
-    @pytest.mark.parametrize('batch_size', [2, None])
-    def test_repairs_partition_created_in_public(
-        self, pg_engine, real_postgres_hook, batch_size
-    ):
-        from unittest.mock import MagicMock, patch
-
-        from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-
-        csv_data = b"""partition_date,name
-2024-01-01,Alice
-2024-01-01,Bob
-"""
-        with pg_engine.connect() as conn:
-            conn.execute(text('DROP SCHEMA IF EXISTS partitioned_schema CASCADE'))
-            conn.execute(
-                text('DROP TABLE IF EXISTS public.partitioned_import_20240101')
-            )
-            conn.execute(text('CREATE SCHEMA partitioned_schema'))
-            conn.execute(
-                text(
-                    'CREATE TABLE partitioned_schema.partitioned_import '
-                    '(partition_date DATE, name TEXT) '
-                    'PARTITION BY RANGE (partition_date)'
-                )
-            )
-            conn.execute(
-                text(
-                    'CREATE TABLE public.partitioned_import_20240101 '
-                    'PARTITION OF partitioned_schema.partitioned_import '
-                    "FOR VALUES FROM ('2024-01-01') TO ('2024-01-02')"
-                )
-            )
-            conn.commit()
-
-        mock_gcs = MagicMock()
-        mock_gcs.download.return_value = csv_data
-        operator = GCSToPostgresOperator(
-            task_id='repair_partition',
-            target_table_name='partitioned_schema.partitioned_import',
-            bucket_name='test-bucket',
-            object_name='data.csv',
-            postgres_conn_id='postgres_default',
-            gcp_conn_id='NOT_USED',
-            partition_column='partition_date',
-            source_schema={'partition_date': 'DATE'},
-            batch_size=batch_size,
-        )
-
-        try:
-            with (
-                patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-                patch(
-                    'airsql.transfers.gcs_postgres.PostgresHook',
-                    return_value=real_postgres_hook('postgres_default'),
-                ),
-            ):
-                operator.execute({})
-                operator.execute({})
-
-            with pg_engine.connect() as conn:
-                rows = conn.execute(
-                    text(
-                        'SELECT partition_date, name '
-                        'FROM partitioned_schema.partitioned_import'
-                    )
-                ).fetchall()
-                target_partition = conn.execute(
-                    text(
-                        "SELECT to_regclass('partitioned_schema.partitioned_import_20240101')"
-                    )
-                ).scalar()
-                public_partition = conn.execute(
-                    text("SELECT to_regclass('public.partitioned_import_20240101')")
-                ).scalar()
-
-            assert len(rows) == 2
-            assert target_partition == 'partitioned_schema.partitioned_import_20240101'
-            assert public_partition is None
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP SCHEMA IF EXISTS partitioned_schema CASCADE'))
-                conn.execute(
-                    text('DROP TABLE IF EXISTS public.partitioned_import_20240101')
-                )
-                conn.commit()
-
-
-class TestBatchSchemaValidation:
-    def test_rejects_columns_missing_from_later_batch(
-        self, pg_engine, real_postgres_hook
-    ):
-        from unittest.mock import MagicMock, patch
-
-        from airsql.transfers.gcs_postgres import GCSToPostgresOperator
+        op.execute({})
+        assert op.last_summary is not None
+        assert op.last_summary.rows_loaded == 3
 
         with pg_engine.connect() as conn:
-            conn.execute(text('DROP TABLE IF EXISTS batch_schema_test'))
-            conn.execute(text('CREATE TABLE batch_schema_test (id INTEGER, name TEXT)'))
-            conn.commit()
+            rows = conn.execute(
+                text(
+                    'SELECT id, label, score, meta FROM public.parquet_events ORDER BY id'
+                )
+            ).fetchall()
+        assert rows == [
+            (1, 'alpha', 1.5, {'k': 'v1'}),
+            (2, 'beta', 2.5, {'k': 'v2'}),
+            (3, 'gamma', None, None),
+        ]
 
-        payloads = {
-            'data-1.csv': b'id,name\n1,Alice\n',
-            'data-2.csv': b'id\n2\n',
-        }
-        mock_gcs = MagicMock()
-        mock_gcs.list.return_value = list(payloads)
+    def test_jsonl_nested_jsonb_load(
+        self,
+        pg_engine: Engine,
+        pg_reset: Callable[[], None],
+        gcs_store: FakeGCSStore,
+        fake_gcs_hook: FakeGCSHook,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pg_reset()
+        _patch_gcs(monkeypatch, fake_gcs_hook)
 
-        def download(bucket_name, object_name, filename):
-            with open(filename, 'wb') as file_obj:
-                file_obj.write(payloads[object_name])
+        with pg_engine.begin() as conn:
+            conn.execute(
+                text("""
+                CREATE TABLE public.jsonl_docs (
+                    id INTEGER PRIMARY KEY,
+                    payload JSONB,
+                    tags JSONB
+                )
+            """)
+            )
 
-        mock_gcs.download.side_effect = download
+        lines = [
+            json.dumps({'id': 1, 'payload': {'nested': {'a': 1}}, 'tags': ['x', 'y']}),
+            json.dumps({'id': 2, 'payload': {'nested': {'b': 2}}, 'tags': []}),
+        ]
+        gcs_store.put('bkt', 'docs.jsonl', ('\n'.join(lines) + '\n').encode('utf-8'))
 
-        operator = GCSToPostgresOperator(
-            task_id='batch_schema_test',
-            target_table_name='batch_schema_test',
-            bucket_name='test-bucket',
-            object_name='data-*.csv',
+        op = GCSToPostgresOperator(
+            task_id='jsonl_load',
+            target_table_name='public.jsonl_docs',
+            bucket_name='bkt',
+            object_name='docs.jsonl',
             postgres_conn_id='postgres_default',
-            gcp_conn_id='NOT_USED',
-            replace=True,
             batch_size=1,
         )
+        op.execute({})
 
-        try:
-            with (
-                patch('airsql.transfers.gcs_postgres.GCSHook', return_value=mock_gcs),
-                patch(
-                    'airsql.transfers.gcs_postgres.PostgresHook',
-                    return_value=real_postgres_hook('postgres_default'),
-                ),
-            ):
-                with pytest.raises(ValueError, match='missing from a later batch'):
-                    operator.execute({})
-        finally:
-            with pg_engine.connect() as conn:
-                conn.execute(text('DROP TABLE IF EXISTS batch_schema_test'))
-                conn.commit()
+        with pg_engine.connect() as conn:
+            rows = conn.execute(
+                text('SELECT id, payload, tags FROM public.jsonl_docs ORDER BY id')
+            ).fetchall()
+        assert rows == [
+            (1, {'nested': {'a': 1}}, ['x', 'y']),
+            (2, {'nested': {'b': 2}}, []),
+        ]
+
+
+class TestLoadUpsert:
+    """Upsert deduplication, audit exclusion, DO NOTHING, and update_where."""
+
+    def test_upsert_batch_dedup_and_audit_exclude(
+        self,
+        pg_engine: Engine,
+        pg_reset: Callable[[], None],
+        gcs_store: FakeGCSStore,
+        fake_gcs_hook: FakeGCSHook,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pg_reset()
+        _patch_gcs(monkeypatch, fake_gcs_hook)
+
+        with pg_engine.begin() as conn:
+            conn.execute(
+                text("""
+                CREATE TABLE public.users (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO public.users (id, name, created_at, updated_at)
+                VALUES (1, 'old-name', '2026-01-01', '2026-01-01');
+            """)
+            )
+
+        # 4 rows across batch_size=2; id=1 appears twice (last row wins via _airsql_seq)
+        csv_data = (
+            b'id,name,created_at,updated_at\n'
+            b'1,mid-name,2026-02-01,2026-02-01\n'
+            b'2,bob,2026-02-01,2026-02-01\n'
+            b'1,final-name,2026-03-01,2026-03-01\n'
+            b'3,carol,2026-03-01,2026-03-01\n'
+        )
+        gcs_store.put('bkt', 'users.csv', csv_data)
+
+        GCSToPostgresOperator(
+            task_id='upsert_users',
+            target_table_name='public.users',
+            bucket_name='bkt',
+            object_name='users.csv',
+            postgres_conn_id='postgres_default',
+            conflict_columns=['id'],
+            batch_size=2,
+        ).execute({})
+
+        with pg_engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    'SELECT id, name, created_at, updated_at FROM public.users ORDER BY id'
+                )
+            ).fetchall()
+
+        # id=1 updated to 'final-name' (last-row-wins), audit cols preserved from original row
+        assert rows == [
+            (1, 'final-name', '2026-01-01', '2026-01-01'),
+            (2, 'bob', '2026-02-01', '2026-02-01'),
+            (3, 'carol', '2026-03-01', '2026-03-01'),
+        ]
+
+    def test_upsert_do_nothing_when_no_updatable_columns(
+        self,
+        pg_engine: Engine,
+        pg_reset: Callable[[], None],
+        gcs_store: FakeGCSStore,
+        fake_gcs_hook: FakeGCSHook,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pg_reset()
+        _patch_gcs(monkeypatch, fake_gcs_hook)
+
+        with pg_engine.begin() as conn:
+            conn.execute(
+                text("""
+                CREATE TABLE public.id_only (
+                    id INTEGER PRIMARY KEY,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO public.id_only (id, created_at) VALUES (1, 'orig');
+            """)
+            )
+
+        gcs_store.put('bkt', 'ids.csv', b'id,created_at\n1,new\n2,new\n')
+        GCSToPostgresOperator(
+            task_id='upsert_nothing',
+            target_table_name='public.id_only',
+            bucket_name='bkt',
+            object_name='ids.csv',
+            postgres_conn_id='postgres_default',
+            conflict_columns=['id'],
+        ).execute({})
+
+        with pg_engine.connect() as conn:
+            rows = conn.execute(
+                text('SELECT id, created_at FROM public.id_only ORDER BY id')
+            ).fetchall()
+        assert rows == [(1, 'orig'), (2, 'new')]
+
+    def test_upsert_conditional_update_where(
+        self,
+        pg_engine: Engine,
+        pg_reset: Callable[[], None],
+        gcs_store: FakeGCSStore,
+        fake_gcs_hook: FakeGCSHook,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pg_reset()
+        _patch_gcs(monkeypatch, fake_gcs_hook)
+
+        with pg_engine.begin() as conn:
+            conn.execute(
+                text("""
+                CREATE TABLE public.versioned (
+                    id INTEGER PRIMARY KEY,
+                    version INTEGER NOT NULL,
+                    val TEXT NOT NULL
+                );
+                INSERT INTO public.versioned (id, version, val) VALUES
+                    (1, 5, 'v5'),
+                    (2, 2, 'v2');
+            """)
+            )
+
+        gcs_store.put(
+            'bkt',
+            'ver.csv',
+            b'id,version,val\n1,3,stale\n2,4,newer\n3,1,fresh\n',
+        )
+        GCSToPostgresOperator(
+            task_id='upsert_where',
+            target_table_name='public.versioned',
+            bucket_name='bkt',
+            object_name='ver.csv',
+            postgres_conn_id='postgres_default',
+            conflict_columns=['id'],
+            update_where='EXCLUDED.version > target.version',
+        ).execute({})
+
+        with pg_engine.connect() as conn:
+            rows = conn.execute(
+                text('SELECT id, version, val FROM public.versioned ORDER BY id')
+            ).fetchall()
+        assert rows == [(1, 5, 'v5'), (2, 4, 'newer'), (3, 1, 'fresh')]
+
+
+class TestPartitionSwap:
+    """LoadPartitionSwap via unattached ATTACH PARTITION swap."""
+
+    def test_partition_swap_date_replaces_existing_partition(
+        self,
+        pg_engine: Engine,
+        pg_reset: Callable[[], None],
+        gcs_store: FakeGCSStore,
+        fake_gcs_hook: FakeGCSHook,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pg_reset()
+        _patch_gcs(monkeypatch, fake_gcs_hook)
+
+        gcs_store.put(
+            'bkt',
+            'p1.csv',
+            b'id,dt,val\n1,2026-05-01,a\n2,2026-05-02,b\n',
+        )
+        GCSToPostgresOperator(
+            task_id='part_init',
+            target_table_name='public.daily_metrics',
+            bucket_name='bkt',
+            object_name='p1.csv',
+            postgres_conn_id='postgres_default',
+            partition_column='dt',
+            create_if_missing=True,
+            source_schema={'id': 'INT64', 'dt': 'DATE', 'val': 'STRING'},
+        ).execute({})
+
+        # Swap in new data for 2026-05-01 while leaving 2026-05-02 intact
+        gcs_store.put(
+            'bkt',
+            'p2.csv',
+            b'id,dt,val\n10,2026-05-01,replaced\n',
+        )
+        GCSToPostgresOperator(
+            task_id='part_swap',
+            target_table_name='public.daily_metrics',
+            bucket_name='bkt',
+            object_name='p2.csv',
+            postgres_conn_id='postgres_default',
+            partition_column='dt',
+            source_schema={'id': 'INT64', 'dt': 'DATE', 'val': 'STRING'},
+        ).execute({})
+
+        with pg_engine.connect() as conn:
+            rows = conn.execute(
+                text('SELECT id, dt, val FROM public.daily_metrics ORDER BY id')
+            ).fetchall()
+        assert rows == [
+            (2, datetime.date(2026, 5, 2), 'b'),
+            (10, datetime.date(2026, 5, 1), 'replaced'),
+        ]
+
+    def test_partition_swap_timestamptz_and_int(
+        self,
+        pg_engine: Engine,
+        pg_reset: Callable[[], None],
+        gcs_store: FakeGCSStore,
+        fake_gcs_hook: FakeGCSHook,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pg_reset()
+        _patch_gcs(monkeypatch, fake_gcs_hook)
+
+        # TIMESTAMPTZ partition
+        with pg_engine.begin() as conn:
+            conn.execute(
+                text("""
+                CREATE TABLE public.ts_events (
+                    id INTEGER,
+                    ts TIMESTAMPTZ NOT NULL
+                ) PARTITION BY RANGE (ts)
+            """)
+            )
+        gcs_store.put('bkt', 'ts.csv', b'id,ts\n1,2026-06-01T00:00:00+00:00\n')
+        GCSToPostgresOperator(
+            task_id='part_ts',
+            target_table_name='public.ts_events',
+            bucket_name='bkt',
+            object_name='ts.csv',
+            postgres_conn_id='postgres_default',
+            partition_column='ts',
+            source_schema={'ts': 'TIMESTAMP'},
+        ).execute({})
+
+        # INT partition
+        with pg_engine.begin() as conn:
+            conn.execute(
+                text("""
+                CREATE TABLE public.int_buckets (
+                    bucket_id INTEGER NOT NULL,
+                    name TEXT
+                ) PARTITION BY RANGE (bucket_id)
+            """)
+            )
+        gcs_store.put('bkt', 'buckets.csv', b'bucket_id,name\n7,lucky\n')
+        GCSToPostgresOperator(
+            task_id='part_int',
+            target_table_name='public.int_buckets',
+            bucket_name='bkt',
+            object_name='buckets.csv',
+            postgres_conn_id='postgres_default',
+            partition_column='bucket_id',
+            postgres_type_overrides={'bucket_id': 'INTEGER'},
+        ).execute({})
+
+        with pg_engine.connect() as conn:
+            ts_rows = conn.execute(text('SELECT id FROM public.ts_events')).fetchall()
+            int_rows = conn.execute(
+                text('SELECT bucket_id, name FROM public.int_buckets')
+            ).fetchall()
+        assert ts_rows == [(1,)]
+        assert int_rows == [(7, 'lucky')]
+
+
+class TestSchemaAndPrivileges:
+    """INT64->BIGINT, primary_key, evolve_schema, privileges, dry_run, and validation."""
+
+    def test_int64_bigint_primary_key_and_evolve_schema(
+        self,
+        pg_engine: Engine,
+        pg_reset: Callable[[], None],
+        gcs_store: FakeGCSStore,
+        fake_gcs_hook: FakeGCSHook,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pg_reset()
+        _patch_gcs(monkeypatch, fake_gcs_hook)
+
+        big_val = 5_000_000_000  # > 2^31 - 1
+        gcs_store.put('bkt', 'big1.csv', f'big_id,name\n{big_val},first\n'.encode())
+        GCSToPostgresOperator(
+            task_id='create_big',
+            target_table_name='public.big_items',
+            bucket_name='bkt',
+            object_name='big1.csv',
+            postgres_conn_id='postgres_default',
+            create_if_missing=True,
+            primary_key=['big_id'],
+            source_schema={'big_id': 'INT64', 'name': 'STRING'},
+        ).execute({})
+
+        with pg_engine.connect() as conn:
+            dtype = conn.execute(
+                text("""
+                SELECT data_type FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = 'big_items' AND column_name = 'big_id'
+            """)
+            ).scalar_one()
+            pk_cols = (
+                conn
+                .execute(
+                    text("""
+                SELECT a.attname
+                FROM pg_index i
+                JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+                WHERE i.indrelid = 'public.big_items'::regclass AND i.indisprimary
+            """)
+                )
+                .scalars()
+                .all()
+            )
+        assert dtype == 'bigint'
+        assert pk_cols == ['big_id']
+
+        # Evolve schema with an additional column
+        gcs_store.put(
+            'bkt',
+            'big2.csv',
+            f'big_id,name,extra_note\n{big_val + 1},second,added\n'.encode(),
+        )
+        GCSToPostgresOperator(
+            task_id='evolve_big',
+            target_table_name='public.big_items',
+            bucket_name='bkt',
+            object_name='big2.csv',
+            postgres_conn_id='postgres_default',
+            evolve_schema=True,
+        ).execute({})
+
+        with pg_engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    'SELECT big_id, name, extra_note FROM public.big_items ORDER BY big_id'
+                )
+            ).fetchall()
+        assert rows == [(big_val, 'first', None), (big_val + 1, 'second', 'added')]
+
+    def test_grant_table_privileges_false_vs_true(
+        self,
+        pg_engine: Engine,
+        pg_reset: Callable[[], None],
+        gcs_store: FakeGCSStore,
+        fake_gcs_hook: FakeGCSHook,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pg_reset()
+        _patch_gcs(monkeypatch, fake_gcs_hook)
+
+        gcs_store.put('bkt', 'priv.csv', b'id\n1\n')
+        GCSToPostgresOperator(
+            task_id='no_grant',
+            target_table_name='public.priv_false',
+            bucket_name='bkt',
+            object_name='priv.csv',
+            postgres_conn_id='postgres_default',
+            create_if_missing=True,
+            grant_table_privileges=False,
+        ).execute({})
+
+        GCSToPostgresOperator(
+            task_id='with_grant',
+            target_table_name='public.priv_true',
+            bucket_name='bkt',
+            object_name='priv.csv',
+            postgres_conn_id='postgres_default',
+            create_if_missing=True,
+            grant_table_privileges=True,
+        ).execute({})
+
+        q = text("""
+            SELECT privilege_type
+            FROM information_schema.role_table_grants
+            WHERE grantee = 'PUBLIC' AND table_schema = 'public' AND table_name = :tbl
+        """)
+        with pg_engine.connect() as conn:
+            false_privs = conn.execute(q, {'tbl': 'priv_false'}).scalars().all()
+            true_privs = conn.execute(q, {'tbl': 'priv_true'}).scalars().all()
+
+        assert false_privs == []
+        assert {'SELECT', 'INSERT', 'UPDATE', 'DELETE'}.issubset(set(true_privs))
+
+    def test_dry_run_and_avro_rejection(
+        self,
+        pg_engine: Engine,
+        pg_reset: Callable[[], None],
+        gcs_store: FakeGCSStore,
+        fake_gcs_hook: FakeGCSHook,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pg_reset()
+        _patch_gcs(monkeypatch, fake_gcs_hook)
+
+        gcs_store.put('bkt', 'dry.csv', b'id\n1\n')
+        GCSToPostgresOperator(
+            task_id='dry_load',
+            target_table_name='public.never_created',
+            bucket_name='bkt',
+            object_name='dry.csv',
+            postgres_conn_id='postgres_default',
+            create_if_missing=True,
+            dry_run=True,
+        ).execute({})
+
+        with pg_engine.connect() as conn:
+            exists = conn.execute(
+                text("SELECT to_regclass('public.never_created') IS NOT NULL")
+            ).scalar_one()
+        assert exists is False
+
+        with pytest.raises(ValueError, match='Unsupported format'):
+            GCSToPostgresOperator(
+                task_id='avro_fail',
+                target_table_name='public.never_created',
+                bucket_name='bkt',
+                object_name='data.avro',
+                postgres_conn_id='postgres_default',
+            ).execute({})
