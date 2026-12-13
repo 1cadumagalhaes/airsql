@@ -14,7 +14,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import IO, TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any, assert_never
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -245,6 +245,11 @@ def _normalize_arrow_column(arr: pa.Array[Any], pg_type: str) -> pa.Array[Any]:
     return _cast_int64(arr) if pg_lower in _INT_PG else arr
 
 
+def _rows_to_batch(rows: list[dict[str, Any]]) -> pa.RecordBatch:
+    keys = list(dict.fromkeys(k for r in rows for k in r))
+    return pa.RecordBatch.from_pydict({k: [r.get(k) for r in rows] for k in keys})
+
+
 def _jsonl_batches(stream: IO[bytes], bsz: int) -> Iterator[pa.RecordBatch]:
     rows, j = [], json.dumps
     for line in stream:
@@ -254,10 +259,10 @@ def _jsonl_batches(stream: IO[bytes], bsz: int) -> Iterator[pa.RecordBatch]:
                 k: j(v) if isinstance(v, (dict, list)) else v for k, v in d.items()
             })
             if len(rows) >= bsz:
-                yield pa.RecordBatch.from_pylist(rows)
+                yield _rows_to_batch(rows)
                 rows = []
     if rows:
-        yield pa.RecordBatch.from_pylist(rows)
+        yield _rows_to_batch(rows)
 
 
 def _arrow_batches(
@@ -267,7 +272,12 @@ def _arrow_batches(
         pf = pq.ParquetFile(stream)
         return pf.schema_arrow, pf.iter_batches(batch_size=bsz)
     if fmt == 'csv':
-        r = pacsv.open_csv(stream)
+        if not (hdr := stream.readline()):
+            return pa.schema([]), iter(())
+        cols = next(csv.reader([hdr.decode('utf-8-sig')]))
+        stream.seek(0)
+        opts = pacsv.ConvertOptions(column_types={c: pa.string() for c in cols})
+        r = pacsv.open_csv(stream, convert_options=opts)
         return r.schema, r
     gen = _jsonl_batches(stream, bsz)
     if (first := next(gen, None)) is None:
@@ -442,24 +452,40 @@ def _swap_parts(
 
 
 def _prepare_dest(ld: _Load, pg_cols: _Map) -> Identifier:
-    if isinstance(ld.st, modes.LoadAppend):
-        return ld.tgt
-    if isinstance(ld.st, modes.LoadReplace):
-        _exec(ld.cur, 'TRUNCATE TABLE {}', ld.tgt)
-        return ld.tgt
-    if isinstance(ld.st, modes.LoadDeleteInsert):
-        _exec(ld.cur, 'DELETE FROM {} WHERE {}', ld.tgt, _RW(ld.st.where))
-        return ld.tgt
-    is_up = isinstance(ld.st, modes.LoadUpsert)
-    if is_up and '_airsql_seq' in pg_cols:
-        raise ValueError('Target table cannot contain reserved column _airsql_seq')
-    stg = Identifier(_temp_name('_stg', ld.t))
-    q1 = 'CREATE TEMP TABLE {} (LIKE {} INCLUDING DEFAULTS) ON COMMIT DROP'
-    q2 = 'CREATE TEMP TABLE {} (LIKE {} INCLUDING DEFAULTS INCLUDING CONSTRAINTS) ON COMMIT DROP'
-    _exec(ld.cur, q1 if is_up else q2, stg, ld.tgt)
-    if is_up:
-        _exec(ld.cur, 'ALTER TABLE {} ADD COLUMN _airsql_seq BIGSERIAL', stg)
-    return stg
+    match ld.st:
+        case modes.LoadAppend():
+            return ld.tgt
+        case modes.LoadReplace():
+            _exec(ld.cur, 'TRUNCATE TABLE {}', ld.tgt)
+            return ld.tgt
+        case modes.LoadDeleteInsert(where=where):
+            _exec(ld.cur, 'DELETE FROM {} WHERE {}', ld.tgt, _RW(where))
+            return ld.tgt
+        case modes.LoadUpsert():
+            if '_airsql_seq' in pg_cols:
+                raise ValueError(
+                    'Target table cannot contain reserved column _airsql_seq'
+                )
+            stg = Identifier(_temp_name('_stg', ld.t))
+            _exec(
+                ld.cur,
+                'CREATE TEMP TABLE {} (LIKE {} INCLUDING DEFAULTS) ON COMMIT DROP',
+                stg,
+                ld.tgt,
+            )
+            _exec(ld.cur, 'ALTER TABLE {} ADD COLUMN _airsql_seq BIGSERIAL', stg)
+            return stg
+        case modes.LoadPartitionSwap():
+            stg = Identifier(_temp_name('_stg', ld.t))
+            _exec(
+                ld.cur,
+                'CREATE TEMP TABLE {} (LIKE {} INCLUDING DEFAULTS INCLUDING CONSTRAINTS) ON COMMIT DROP',
+                stg,
+                ld.tgt,
+            )
+            return stg
+        case _:
+            assert_never(ld.st)
 
 
 def _sm(
@@ -567,12 +593,28 @@ def _flush_shard(d: _Gcs, nm: str, hdr: bytes, body: bytes) -> int:
     return len(hdr) + len(body)
 
 
-def _next_slice(buf: bytearray, lim: int, hlen: int) -> tuple[bytes, bytearray] | None:
+def _safe_nl(buf: bytearray, cap: int, *, is_csv: bool) -> int:
+    pos = buf.rfind(b'\n', 0, cap)
+    if not is_csv:
+        return pos if pos != -1 else buf.find(b'\n')
+    while pos != -1:
+        if buf.count(b'"', 0, pos) % 2 == 0:
+            return pos
+        pos = buf.rfind(b'\n', 0, pos)
+    pos = buf.find(b'\n', cap)
+    while pos != -1:
+        if buf.count(b'"', 0, pos) % 2 == 0:
+            return pos
+        pos = buf.find(b'\n', pos + 1)
+    return -1
+
+
+def _next_slice(
+    buf: bytearray, lim: int, hlen: int, *, is_csv: bool
+) -> tuple[bytes, bytearray] | None:
     if len(buf) + hlen < lim:
         return None
-    if (nl := buf.rfind(b'\n', 0, max(1, lim - hlen))) == -1 and (
-        nl := buf.find(b'\n')
-    ) == -1:
+    if (nl := _safe_nl(buf, max(1, lim - hlen), is_csv=is_csv)) == -1:
         return None
     return bytes(buf[: nl + 1]), buf[nl + 1 :]
 
@@ -591,6 +633,7 @@ def _copy_sharded(
     hook, bkt, obj, fmt, _ = d
     px = PurePosixPath(obj)
     root, sfx = f'{px.with_suffix("")}-{uuid.uuid4().hex[:12]}', px.suffix or f'.{fmt}'
+    is_csv = fmt == PostgresExportFormat.CSV.value
     up: list[str] = []
     hdr, buf, tb, nl, idx = b'', bytearray(), 0, 0, 0
     try:
@@ -599,32 +642,37 @@ def _copy_sharded(
             hdr, buf, ready = _drain_hdr(buf, has_hdr, hdr)
             if not ready:
                 continue
-            while sl := _next_slice(buf, limit, len(hdr)):
+            while sl := _next_slice(buf, limit, len(hdr), is_csv=is_csv):
                 part, buf = sl
                 nm = f'{root}-{idx:05d}{sfx}'
                 tb += _flush_shard(d, nm, hdr, part)
                 nl, idx = nl + part.count(b'\n'), idx + 1
                 up.append(nm)
-        if buf:
+        if buf or not up:
             nm = f'{root}-{idx:05d}{sfx}'
             tb += _flush_shard(d, nm, hdr, bytes(buf))
             up.append(nm)
-            nl += buf.count(b'\n') + (0 if buf.endswith(b'\n') else 1)
+            if buf:
+                nl += buf.count(b'\n') + (0 if buf.endswith(b'\n') else 1)
     except Exception:
         if up:
             cmn.cleanup_gcs_prefix(hook, bkt, up)
         raise
-    return (f'{root}-*{sfx}' if up else obj), nl, tb
+    return f'{root}-*{sfx}', nl, tb
 
 
 def _copy_unsharded(copy: Copy, d: _Gcs, *, has_hdr: bool) -> tuple[str, int, int]:
     hook, bkt, obj, fmt, vt = d
     tb, nl = 0, 0
-    with _open_gcs(hook, bkt, obj, 'wb', _MIME[fmt], vt=vt) as w:
-        while chunk := copy.read():
-            if raw := bytes(chunk):
-                tb, nl = tb + len(raw), nl + raw.count(b'\n')
-                w.write(raw)
+    try:
+        with _open_gcs(hook, bkt, obj, 'wb', _MIME[fmt], vt=vt) as w:
+            while chunk := copy.read():
+                if raw := bytes(chunk):
+                    tb, nl = tb + len(raw), nl + raw.count(b'\n')
+                    w.write(raw)
+    except Exception:
+        cmn.cleanup_gcs_prefix(hook, bkt, [obj])
+        raise
     return obj, max(0, nl - (1 if has_hdr and nl else 0)), tb
 
 

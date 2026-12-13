@@ -660,3 +660,35 @@ class TestSchemaAndPrivileges:
                 object_name='data.avro',
                 postgres_conn_id='postgres_default',
             ).execute({})
+
+    def test_csv_fallback_preserves_leading_zeros_in_postgres(
+        self,
+        pg_engine: Engine,
+        pg_reset: Callable[[], None],
+        gcs_store: FakeGCSStore,
+        fake_gcs_hook: FakeGCSHook,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pg_reset()
+        _patch_gcs(monkeypatch, fake_gcs_hook)
+
+        with pg_engine.begin() as conn:
+            conn.execute(text('CREATE TABLE public.zip_codes (code TEXT PRIMARY KEY)'))
+        gcs_store.put('bkt', 'zips.csv', b'code,extra_col\n007,x\n008,y\n')
+
+        GCSToPostgresOperator(
+            task_id='zip_load',
+            target_table_name='public.zip_codes',
+            bucket_name='bkt',
+            object_name='zips.csv',
+            postgres_conn_id='postgres_default',
+        ).execute({})
+
+        with pg_engine.connect() as conn:
+            codes = (
+                conn
+                .execute(text('SELECT code FROM public.zip_codes ORDER BY code'))
+                .scalars()
+                .all()
+            )
+        assert codes == ['007', '008']

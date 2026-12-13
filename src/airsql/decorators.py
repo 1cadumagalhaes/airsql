@@ -133,8 +133,8 @@ class SQLDecorators:
                     if issubclass(cls, _ops.SQLToTableOperator)
                     else {}
                 )
+                op_kw.setdefault('task_id', _fname(fn))
                 base = {
-                    'task_id': _fname(fn),
                     'sql': sql_q,
                     'template_vars': rvars,
                     'dynamic_params': clean,
@@ -159,8 +159,8 @@ class SQLDecorators:
             def wrap(*args: object, **kw: object) -> object:
                 op_kw, dyn, eff_dry = _prep_op(ekw, out, dry)
                 resolved = _resolve_df(fn, df, args, kw)
+                op_kw.setdefault('task_id', _fname(fn))
                 base = {
-                    'task_id': _fname(fn),
                     'dataframe': resolved,
                     'output_table': out,
                     'dry_run_flag': eff_dry,

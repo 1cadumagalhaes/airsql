@@ -1,5 +1,6 @@
 """BigQuery backend with server-side query jobs, dry-run, and native MERGE."""
 
+import datetime
 import re
 import string
 import time
@@ -36,7 +37,13 @@ def _qp(params: Mapping[str, Any] | None) -> list[bq.ScalarQueryParameter]:
     if not params:
         return []
     tm, sqp = (
-        ((bool, 'BOOL'), (int, 'INT64'), (float, 'FLOAT64')),
+        (
+            (bool, 'BOOL'),
+            (int, 'INT64'),
+            (float, 'FLOAT64'),
+            (datetime.datetime, 'TIMESTAMP'),
+            (datetime.date, 'DATE'),
+        ),
         bq.ScalarQueryParameter,
     )
     return [
@@ -179,7 +186,7 @@ class BigQueryBackend:
             sc = [f.name for f in pr.schema] if pr.schema else []
             nb = self._merge(cl, target, tid, mode, loc, f'({sql})', sc, qp)
         else:
-            kw = _jkw(target, self._disp(cl, tid, mode, loc))
+            kw = _jkw(target, self._disp(mode))
             cfg = bq.QueryJobConfig(
                 destination=tid, use_legacy_sql=False, query_parameters=qp, **kw
             )
@@ -211,16 +218,14 @@ class BigQueryBackend:
             finally:
                 cl.delete_table(tmp, not_found_ok=True)
         else:
-            self._load_df(cl, prep, target, tid, self._disp(cl, tid, mode, loc), loc)
+            self._load_df(cl, prep, target, tid, self._disp(mode), loc)
         return _sum(op, t0, 'dataframe', len(prep), len(prep))
 
-    def _disp(self, cl: bq.Client, tid: str, mode: modes.WriteMode, loc: str) -> str:
+    @staticmethod
+    def _disp(mode: modes.WriteMode) -> str:
         if isinstance(mode, (modes.Append, modes.FailIfExists)):
             return 'WRITE_APPEND' if isinstance(mode, modes.Append) else 'WRITE_EMPTY'
         if isinstance(mode, modes.Replace):
-            if mode.truncate and self._exists(cl, tid):
-                self._trunc(cl, tid, loc)
-                return 'WRITE_APPEND'
             return 'WRITE_TRUNCATE'
         if isinstance(mode, (modes.Merge, modes.ExecuteDDL)):
             raise TypeError(f'{type(mode).__name__} does not use write_disposition')

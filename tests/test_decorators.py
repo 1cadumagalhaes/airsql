@@ -246,3 +246,15 @@ class TestSQLDecorators:
         op_c = check_fn()
         assert isinstance(op_c, SQLCheckOperator)
         assert op_c.conn_id == 'postgres_conn'
+
+    def test_custom_task_id_kwarg_does_not_collide(
+        self, conn_registry: dict[str, str]
+    ) -> None:
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+
+        @sql.append(output_table=dst, source_conn='postgres_conn', task_id='custom_id')
+        def fn() -> str:
+            return 'SELECT 1'
+
+        op = fn()
+        assert op.task_id == 'custom_id'

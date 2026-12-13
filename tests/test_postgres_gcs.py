@@ -12,6 +12,52 @@ from airsql.transfers.postgres_gcs import PostgresToGCSOperator
 from tests.conftest import FakeGCSHook, FakePGConn, FakePostgresHook
 
 
+class _BoomCopy:
+    def __enter__(self) -> _BoomCopy:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        raise RuntimeError('stream boom')
+
+
+class _ExplodingCursor:
+    def __enter__(self) -> _ExplodingCursor:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def execute(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    def fetchall(self) -> list[Any]:
+        return [(23, 'int4', None, 'b')]
+
+    @property
+    def description(self) -> list[Any]:
+        return [('a', 23, None, None, None, None, None)]
+
+    def copy(self, *args: object) -> _BoomCopy:
+        return _BoomCopy()
+
+
+class _ExplodingConn:
+    def __enter__(self) -> _ExplodingConn:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def cursor(self) -> _ExplodingCursor:
+        return _ExplodingCursor()
+
+    def commit(self) -> None:
+        return None
+
+
 class TestPostgresToGCSContracts:
     """Verify format validation, keyword quoting, CopyStream GCS streaming, and dry_run."""
 
@@ -119,3 +165,50 @@ class TestPostgresToGCSContracts:
         assert '"user"' in copy_sql
         assert '"order"' in copy_sql
         assert '"date"' in copy_sql
+
+    def test_failed_unsharded_export_cleans_up_partial_gcs_object(self) -> None:
+        pg_conn = FakePGConn()
+        pg_hook = FakePostgresHook('postgres_conn', pg_conn)
+        gcs_hook = FakeGCSHook()
+        gcs_hook.store[('my-bucket', 'exports/fail.csv')] = b'partial'
+
+        cast('Any', pg_hook).get_conn = _ExplodingConn
+        with pytest.raises(RuntimeError, match='stream boom'):
+            export_postgres_to_gcs(
+                cast('Any', pg_hook),
+                cast('Any', gcs_hook),
+                modes.QuerySource('SELECT 1 AS a'),
+                'my-bucket',
+                'exports/fail.csv',
+                modes.CopyStream(),
+            )
+        assert ('my-bucket', 'exports/fail.csv') in gcs_hook.deleted
+
+    def test_empty_sharded_export_writes_header_shard(self) -> None:
+        pg_conn = FakePGConn(
+            query_handler=lambda sql_text, _: (
+                {'description': [('id', 23, None, None, None, None, None)], 'rows': []}
+                if 'LIMIT 0' in sql_text
+                else {'rows': [(23, 'int4', None, 'b')]}
+                if 'FROM pg_type' in sql_text
+                else {'rows': []}
+            )
+        )
+        pg_conn.copy_out_chunks = [b'id\n']
+        pg_conn.copy_out_rowcount = 0
+        pg_hook = FakePostgresHook('postgres_conn', pg_conn)
+        gcs_hook = FakeGCSHook()
+
+        res = export_postgres_to_gcs(
+            cast('Any', pg_hook),
+            cast('Any', gcs_hook),
+            modes.TableSource('public.empty_tbl'),
+            'my-bucket',
+            'exports/empty.csv',
+            modes.CopyStream(),
+            shard_size_mb=0.001,
+        )
+        matching = [k for (_, k) in gcs_hook.store if k.startswith('exports/empty-')]
+        assert len(matching) == 1
+        assert gcs_hook.store[('my-bucket', matching[0])] == b'id\n'
+        assert res.summary.rows_extracted == 0

@@ -87,12 +87,15 @@ class BigQueryToPostgresOperator(BaseOperator):
         c: dict[str, Any] = dict(locals())
         c.pop('self', None)
         vars(self).update(c)
-        self._c = c
+        self._keys: tuple[str, ...] = tuple(c)
         if emit_asset:
             self.outlets = [cmn.table_asset('postgres', destination_table)]
 
+    def _cfg(self) -> dict[str, Any]:
+        return {k: getattr(self, k) for k in self._keys}
+
     def _get_source_query(self) -> str:
-        c = self._c
+        c = self._cfg()
         if c['sql']:
             return c['sql']
         t, w = cmn.quote_bq_table(c['source_table']), c['where']
@@ -100,7 +103,7 @@ class BigQueryToPostgresOperator(BaseOperator):
         return q.format(t, *([cmn.raw_sql(w)] if w else ())).as_string(None)
 
     def _prep_export(self) -> tuple[dict[str, str], str, str, str]:
-        c = self._c
+        c = self._cfg()
         has_f = bool(c['sql'] or c['where'])
         st = None if has_f else c['source_table']
         sq = self._get_source_query() if has_f else None
@@ -111,10 +114,10 @@ class BigQueryToPostgresOperator(BaseOperator):
             fmt, path = 'jsonl', path.replace('.parquet', '.jsonl')
         b, d, e = path.rpartition('.')
         wp = f'{b}-*.{e}' if d else f'{path}-*.data'
-        return sch, fmt, path, (path if '*' in path or not has_f else wp)
+        return sch, fmt, path, (path if '*' in path else wp)
 
     def execute(self, context: Context) -> str:
-        c, tid = self._c, self.task_id
+        c, tid = self._cfg(), self.task_id
         bkt, cid, dst = c['gcs_bucket'], c['gcp_conn_id'], c['destination_table']
         if c['dry_run']:
             self.log.info('[DRY RUN] BQ -> %s', dst)
@@ -122,7 +125,7 @@ class BigQueryToPostgresOperator(BaseOperator):
         if c['check_source_exists']:
             q, ck = self._get_source_query(), c['source_table_check_sql']
             cmn.run_source_sensor('bigquery', context, tid, cid, q, ck)
-        bq_schema, fmt, path, out = self._prep_export()
+        bq_schema, fmt, _, out = self._prep_export()
         api, eid, st = _FMT[fmt], f'{tid}_extract', c['source_table']
         try:
             if c['sql'] or c['where']:
@@ -132,7 +135,7 @@ class BigQueryToPostgresOperator(BaseOperator):
                     task_id=eid, configuration=cfg, gcp_conn_id=cid
                 ).execute(context)
             else:
-                uris = [f'gs://{bkt}/{path}']
+                uris = [f'gs://{bkt}/{out}']
                 kw_b: dict[str, Any] = {
                     'task_id': eid,
                     'source_project_dataset_table': st,

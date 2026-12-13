@@ -121,3 +121,64 @@ class TestPostgresToBigQueryContracts:
         ]
         assert ('staging-bkt', 'tmp/empty.csv') in gcs_hook.deleted
         assert ('staging-bkt', 'tmp/empty.csv.schema.json') in gcs_hook.deleted
+
+    def test_rendered_template_fields_used_during_execute(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        captured_extract: list[dict[str, Any]] = []
+        captured_load: list[dict[str, Any]] = []
+        gcs_hook = FakeGCSHook()
+
+        class _FakeExt:
+            def __init__(self, **kw: Any) -> None:
+                captured_extract.append(kw)
+                self.schema_filename = kw.get('schema_filename')
+                self.actual_export_format = 'csv'
+                self.last_summary = modes.OperationSummary(
+                    'export', rows_extracted=3, rows_loaded=3, format_used='csv'
+                )
+
+            def execute(self, ctx: Any) -> str:
+                _ = ctx
+                return f'gs://staging-bkt/{captured_extract[-1]["object_name"]}'
+
+        class _FakeGcsBq:
+            def __init__(self, **kw: Any) -> None:
+                captured_load.append(kw)
+
+            def execute(self, ctx: Any) -> None:
+                _ = ctx
+
+        monkeypatch.setattr(cmn, 'run_source_sensor', lambda *a, **kw: None)
+        monkeypatch.setattr(cmn, 'ensure_bq_dataset', lambda *a, **kw: None)
+        monkeypatch.setattr(cmn, 'GCSHook', lambda gcp_conn_id: gcs_hook)
+        monkeypatch.setattr(
+            'airsql.transfers.postgres_bigquery.PostgresToGCSOperator', _FakeExt
+        )
+        monkeypatch.setattr(
+            'airsql.transfers.postgres_bigquery.gcs_to_bigquery.GCSToBigQueryOperator',
+            _FakeGcsBq,
+        )
+
+        op = PostgresToBigQueryOperator(
+            task_id='rendered_pg_bq',
+            postgres_conn_id='postgres_conn',
+            source_project_dataset_table='public.src',
+            where="ds = '{{ ds }}'",
+            destination_project_dataset_table='proj.ds.dst_{{ ts_nodash }}',
+            gcs_bucket='staging-bkt',
+            write_disposition='{{ params.disp }}',
+        )
+        op.render_template_fields({
+            'ds': '2026-01-15',
+            'ts_nodash': '20260115T000000',
+            'params': {'disp': 'WRITE_APPEND'},
+        })
+        assert op.execute({}) == 'proj.ds.dst_20260115T000000'
+        assert captured_extract[0]['where'] == "ds = '2026-01-15'"
+        assert '20260115T000000' in captured_extract[0]['object_name']
+        assert (
+            captured_load[0]['destination_project_dataset_table']
+            == 'proj.ds.dst_20260115T000000'
+        )
+        assert captured_load[0]['write_disposition'] == 'WRITE_APPEND'

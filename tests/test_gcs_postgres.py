@@ -151,3 +151,45 @@ class TestGCSToPostgresExecution:
         assert not any('GRANT ALL PRIVILEGES' in q for q in sqls)
         assert len(pg_conn.copy_statements) == 1
         assert b'1,"a"\n2,"b"\n' in pg_conn.copy_in_data[0]
+
+    def test_csv_fallback_preserves_leading_zeros_and_jsonl_union_keys(self) -> None:
+        gcs = FakeGCSHook()
+        gcs.store[('my-bucket', 'codes.csv')] = (
+            b'code,extra_col\n007,ignored\n008,ignored\n'
+        )
+        gcs.store[('my-bucket', 'events.jsonl')] = (
+            b'{"id": 1}\n{"id": 2, "extra": "hi"}\n'
+        )
+
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('code', 'text'), ('id', 'int8'), ('extra', 'text')]}
+            return {'rowcount': 2}
+
+        pg_conn = FakePGConn(query_handler=_handler)
+        pg_conn.copy_in_rowcount = 2
+        pg = FakePostgresHook('postgres_conn', pg_conn)
+
+        load_gcs_to_postgres(
+            cast('Any', pg),
+            cast('Any', gcs),
+            'public.dst',
+            'my-bucket',
+            'codes.csv',
+            modes.LoadAppend(),
+            modes.RequireExisting(),
+        )
+        assert b'"007"\n"008"\n' in pg_conn.copy_in_data[0]
+
+        load_gcs_to_postgres(
+            cast('Any', pg),
+            cast('Any', gcs),
+            'public.dst',
+            'my-bucket',
+            'events.jsonl',
+            modes.LoadAppend(),
+            modes.RequireExisting(),
+        )
+        assert b'1,\n2,"hi"\n' in pg_conn.copy_in_data[1]

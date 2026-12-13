@@ -80,12 +80,15 @@ class PostgresToBigQueryOperator(BaseOperator):
         c: dict[str, Any] = dict(locals())
         c.pop('self', None)
         vars(self).update(c)
-        self._c = c
+        self._keys: tuple[str, ...] = tuple(c)
         if emit_asset:
             self.outlets = [cmn.table_asset('bigquery', destination_table)]
 
+    def _cfg(self) -> dict[str, Any]:
+        return {k: getattr(self, k) for k in self._keys}
+
     def _load_bq(self, ctx: Context, obj: str, fmt: str, sch: str | None) -> None:
-        c = self._c
+        c = self._cfg()
         bkt, dst, cid = c['gcs_bucket'], c['destination_table'], c['gcp_conn_id']
         ad = False if sch else (fmt == 'jsonl')
         kw: dict[str, Any] = {'task_id': f'{self.task_id}_load', 'bucket': bkt}
@@ -105,7 +108,7 @@ class PostgresToBigQueryOperator(BaseOperator):
         gcs_to_bigquery.GCSToBigQueryOperator(**kw).execute(ctx)
 
     def execute(self, context: Context) -> str:
-        c, tid = self._c, self.task_id
+        c, tid = self._cfg(), self.task_id
         bkt, cid, dst = c['gcs_bucket'], c['gcp_conn_id'], c['destination_table']
         if c['dry_run']:
             self.log.info('[DRY RUN] PG -> BQ %s', dst)

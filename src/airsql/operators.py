@@ -190,7 +190,7 @@ class SQLToTableOperator(BaseSQLOperator):
             self.log.info(s.to_log_summary())
             return str(dst)
         finally:
-            if dst.temporary:
+            if dst.temporary and not dry:
                 dst_bk.drop_table(dst)
 
 
@@ -240,7 +240,7 @@ class DataFrameToTableOperator(BaseOperator):
             self.log.info(s.to_log_summary())
             return str(out)
         finally:
-            if out.temporary:
+            if out.temporary and not dry:
                 bk.drop_table(out)
 
 

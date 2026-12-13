@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -225,6 +226,27 @@ class TestPostgresBackend:
         assert conn.commits == 1
         sqls = [q for q, _ in conn.executed]
         assert any(expected_fragment in q for q in sqls)
+        assert not any('CASCADE' in q for q in sqls)
+
+    def test_replace_partitioned_table_omits_cascade(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        conn = FakePGConn()
+        bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', conn)
+        )
+        target = Table(
+            conn_id='postgres_conn',
+            table_name='public.part_dst',
+            postgres_partition_by='dt',
+        )
+        bk.execute_sql_to_table(
+            'SELECT CURRENT_DATE AS dt', target, modes.Replace(truncate=False)
+        )
+        sqls = [q for q, _ in conn.executed]
+        assert 'DROP TABLE IF EXISTS "public"."part_dst"' in sqls
+        assert not any('CASCADE' in q for q in sqls)
 
     def test_fail_if_exists_raises_when_table_present(
         self, monkeypatch: pytest.MonkeyPatch
@@ -397,8 +419,21 @@ class TestBigQueryBackend:
         assert hook.client.loads[-1][2].write_disposition == 'WRITE_EMPTY'
 
         bk.write_dataframe(sample_df, target, modes.Replace(truncate=True))
-        assert any(
-            'TRUNCATE TABLE `test-project.ds.tbl`' in q
-            for q, _, _ in hook.client.queries
+        assert hook.client.loads[-1][2].write_disposition == 'WRITE_TRUNCATE'
+
+    def test_query_parameters_handle_date_and_datetime(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        hook = FakeBigQueryHook()
+        bk = BigQueryBackend('bigquery_conn')
+        monkeypatch.setattr(bk, '_get_hook', lambda: hook)
+        bk.execute_ddl(
+            'SELECT @d, @ts',
+            params={
+                'd': datetime.date(2026, 1, 15),
+                'ts': datetime.datetime(2026, 1, 15, 12, 0, tzinfo=datetime.UTC),
+            },
         )
-        assert hook.client.loads[-1][2].write_disposition == 'WRITE_APPEND'
+        _, cfg, _ = hook.client.queries[0]
+        types = {p.name: p.type_ for p in cfg.query_parameters}
+        assert types == {'d': 'DATE', 'ts': 'TIMESTAMP'}

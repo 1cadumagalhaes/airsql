@@ -178,6 +178,52 @@ class TestShardedExport:
 
         assert sorted(collected_ids) == list(range(1, 31))
 
+    def test_sharded_csv_preserves_quoted_multiline_fields(
+        self,
+        pg_engine: Engine,
+        pg_reset: Callable[[], None],
+        gcs_store: FakeGCSStore,
+        fake_gcs_hook: FakeGCSHook,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pg_reset()
+        _patch_gcs(monkeypatch, fake_gcs_hook)
+
+        with pg_engine.begin() as conn:
+            conn.execute(
+                text("""
+                CREATE TABLE public.multiline_export (id INTEGER PRIMARY KEY, note TEXT);
+                INSERT INTO public.multiline_export VALUES
+                    (1, E'line1\\nline2\\nline3'),
+                    (2, E'alpha\\nbeta'),
+                    (3, 'plain');
+            """)
+            )
+
+        PostgresToGCSOperator(
+            task_id='export_multiline',
+            postgres_conn_id='postgres_default',
+            source_table='public.multiline_export',
+            bucket_name='bkt',
+            object_name='exports/multiline.csv',
+            export_format='csv',
+            shard_size_mb=0.00002,
+        ).execute({})
+
+        shards = gcs_store.list_objects('bkt', prefix='exports/multiline-')
+        assert len(shards) >= 2
+        collected: list[tuple[int, str]] = []
+        for shard_name in shards:
+            content = gcs_store.get('bkt', shard_name).decode('utf-8')
+            collected.extend(
+                (int(r['id']), r['note']) for r in csv.DictReader(io.StringIO(content))
+            )
+        assert sorted(collected) == [
+            (1, 'line1\nline2\nline3'),
+            (2, 'alpha\nbeta'),
+            (3, 'plain'),
+        ]
+
 
 class TestSpecialTypesAndSchema:
     """Reserved keyword columns, uuid/inet/jsonb/ENUM, BigQuery schema.json, and dry_run."""

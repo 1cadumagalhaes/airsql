@@ -245,12 +245,7 @@ class PostgresBackend:
                     cur.execute(SQL('TRUNCATE TABLE {} RESTART IDENTITY').format(tid))
                     return True
                 return False
-            s = (
-                'DROP TABLE IF EXISTS {} CASCADE'
-                if target.postgres_partition_by
-                else 'DROP TABLE IF EXISTS {}'
-            )
-            cur.execute(SQL(_lit(s)).format(tid))
+            cur.execute(SQL('DROP TABLE IF EXISTS {}').format(tid))
             return False
         if isinstance(mode, (modes.Merge, modes.ExecuteDDL)):
             raise TypeError(f'{type(mode).__name__} cannot be prepared')

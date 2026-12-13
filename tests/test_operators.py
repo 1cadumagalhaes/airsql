@@ -303,3 +303,36 @@ class TestCompatibilityAndDataFrameOperators:
         )
         op.execute({'ds': '2026-01-15'})
         assert len(called) == 1
+
+    def test_dry_run_does_not_drop_temporary_tables(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+        sample_df: pd.DataFrame,
+    ) -> None:
+        dropped: list[Any] = []
+        pg_conn = FakePGConn()
+        bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', pg_conn)
+        )
+        monkeypatch.setattr(bk, 'drop_table', dropped.append)
+        monkeypatch.setattr('airsql.operators.resolve_backend', lambda cid: bk)
+
+        tmp_tbl = Table(
+            conn_id='postgres_conn', table_name='public.tmp', temporary=True
+        )
+        SQLAppendOperator(
+            task_id='dry_sql_tmp',
+            sql='SELECT 1',
+            output_table=tmp_tbl,
+            source_conn='postgres_conn',
+            dry_run_flag=True,
+        ).execute({})
+        DataFrameLoadOperator(
+            task_id='dry_df_tmp',
+            dataframe=sample_df,
+            output_table=tmp_tbl,
+            dry_run_flag=True,
+        ).execute({})
+        assert dropped == []

@@ -88,7 +88,8 @@ class TestBigQueryToPostgresContracts:
     ) -> None:
         bq_hook = FakeBigQueryHook()
         gcs_hook = FakeGCSHook()
-        gcs_hook.store[('staging-bkt', 'tmp/data.parquet')] = b'dummy'
+        gcs_hook.store[('staging-bkt', 'tmp/data-000000000000.parquet')] = b'dummy'
+        captured_uris: list[str] = []
 
         monkeypatch.setattr(cmn, 'run_source_sensor', lambda *a, **kw: None)
         monkeypatch.setattr(
@@ -96,9 +97,14 @@ class TestBigQueryToPostgresContracts:
             'inspect_bigquery_schema',
             lambda *a, **kw: ({'id': 'INT64'}, set()),
         )
+
+        def _fake_bq_to_gcs(**kw: Any) -> Any:
+            captured_uris.extend(kw['destination_cloud_storage_uris'])
+            return type('Ext', (), {'execute': lambda self, ctx: None})()
+
         monkeypatch.setattr(
             'airsql.transfers.bigquery_postgres.bigquery_to_gcs.BigQueryToGCSOperator',
-            lambda **kw: type('Ext', (), {'execute': lambda self, ctx: None})(),
+            _fake_bq_to_gcs,
         )
         monkeypatch.setattr(
             'airsql.transfers.bigquery_postgres.GCSToPostgresOperator',
@@ -127,5 +133,57 @@ class TestBigQueryToPostgresContracts:
         with pytest.raises(RuntimeError, match='load boom'):
             op.execute({})
 
-        assert ('staging-bkt', 'tmp/data.parquet') in gcs_hook.deleted
-        assert ('staging-bkt', 'tmp/data.parquet') not in gcs_hook.store
+        assert captured_uris == ['gs://staging-bkt/tmp/data-*.parquet']
+        assert ('staging-bkt', 'tmp/data-000000000000.parquet') in gcs_hook.deleted
+        assert ('staging-bkt', 'tmp/data-000000000000.parquet') not in gcs_hook.store
+
+    def test_rendered_template_fields_used_during_execute(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        captured_sqls: list[str] = []
+        captured_load_args: list[tuple[str, str]] = []
+        gcs_hook = FakeGCSHook()
+
+        monkeypatch.setattr(cmn, 'run_source_sensor', lambda *a, **kw: None)
+        monkeypatch.setattr(
+            cmn,
+            'inspect_bigquery_schema',
+            lambda *a, **kw: ({'id': 'INT64'}, set()),
+        )
+
+        def _fake_insert_job(**kw: Any) -> Any:
+            captured_sqls.append(kw['configuration']['query']['query'])
+            return type('Job', (), {'execute': lambda self, ctx: None})()
+
+        def _fake_gcs_pg(*args: Any, **kw: Any) -> Any:
+            captured_load_args.append((args[0], args[2]))
+            return type('Ld', (), {'execute': lambda self, ctx: args[0]})()
+
+        monkeypatch.setattr(
+            'airsql.transfers.bigquery_postgres.BigQueryInsertJobOperator',
+            _fake_insert_job,
+        )
+        monkeypatch.setattr(
+            'airsql.transfers.bigquery_postgres.GCSToPostgresOperator',
+            _fake_gcs_pg,
+        )
+        monkeypatch.setattr(cmn, 'GCSHook', lambda gcp_conn_id: gcs_hook)
+
+        op = BigQueryToPostgresOperator(
+            task_id='rendered_bq_pg',
+            source_project_dataset_table='proj.ds.src',
+            where="dt = '{{ ds }}'",
+            postgres_conn_id='postgres_conn',
+            destination_table='public.dst_{{ ds_nodash }}',
+            gcs_bucket='staging-bkt',
+        )
+        op.render_template_fields({
+            'ds': '2026-01-15',
+            'ds_nodash': '20260115',
+            'run_id': 'manual__2026',
+        })
+        assert op.execute({}) == 'public.dst_20260115'
+        assert "dt = '2026-01-15'" in captured_sqls[0]
+        assert 'manual__2026' in captured_sqls[0]
+        assert captured_load_args[0][0] == 'public.dst_20260115'
+        assert 'manual__2026' in captured_load_args[0][1]
