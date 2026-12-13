@@ -382,7 +382,9 @@ def _upsert_merge(
     cs = SQL(', ').join(Identifier(c) for c in dcols)
     cfs = SQL(', ').join(Identifier(c) for c in strat.conflict_columns)
     q = 'INSERT INTO {} AS target ({}) SELECT {} FROM (SELECT DISTINCT ON ({}) {}, _airsql_seq FROM {} ORDER BY {}, _airsql_seq DESC) AS _src ON CONFLICT ({}) DO {}'
-    _exec(ld.cur, q, ld.tgt, cs, cs, cfs, cs, stg, cfs, _upsert_action(dcols, strat))
+    _exec(
+        ld.cur, q, ld.tgt, cs, cs, cfs, cs, stg, cfs, cfs, _upsert_action(dcols, strat)
+    )
 
 
 def _part_bounds(val: object, pg_t: str) -> tuple[str, str, str]:
