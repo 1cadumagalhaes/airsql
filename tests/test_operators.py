@@ -12,6 +12,7 @@ from airflow.providers.common.sql.operators.sql import (
     SQLCheckOperator as BaseSQLCheckOperator,
 )
 from airflow.sdk import DAG, BaseOperator, task
+from airflow.sdk.exceptions import AirflowException
 from google.cloud import bigquery as bq
 
 from airsql import modes
@@ -1196,3 +1197,192 @@ class TestCompatibilityAndDataFrameOperators:
         bk = bq_op._resolve_conn_backend('bigquery_conn')
         assert isinstance(bk, BigQueryBackend)
         assert bk.maximum_bytes_billed == 123456
+
+    @pytest.mark.parametrize('conn_id', ['gcp_conn', 'gcpbq_conn'])
+    def test_sql_check_operator_bigquery_dialects_and_location(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+        conn_id: str,
+    ) -> None:
+        bq_client = FakeBQClient()
+        bq_client.default_rows = [(1,)]
+        hook = FakeBigQueryHook(gcp_conn_id=conn_id, location='US', client=bq_client)
+        monkeypatch.setattr(BigQueryBackend, '_get_hook', lambda self: hook)
+
+        src_tbl = Table(conn_id=conn_id, table_name='ds.src', location='EU')
+
+        op_pass = SQLCheckOperator(
+            task_id='bq_check_pass',
+            sql='SELECT COUNT(*) FROM ds.src WHERE id = @id',
+            source_conn=conn_id,
+            source_table=src_tbl,
+            query_params={'id': 42},
+            maximum_bytes_billed=10_000,
+        )
+        op_pass.execute({})
+        assert op_pass.check_results[0].success is True
+        sql_ran, cfg, loc = bq_client.queries[-1]
+        assert sql_ran == 'SELECT COUNT(*) FROM ds.src WHERE id = @id'
+        assert loc == 'EU'
+        assert cfg.maximum_bytes_billed == 10_000
+        assert {p.name: p.value for p in cfg.query_parameters} == {'id': 42}
+
+        # hook_params['location'] overrides source_table.location, explicit location overrides both
+        op_hook_loc = SQLCheckOperator(
+            task_id='bq_check_hook_loc',
+            sql='SELECT 1',
+            conn_id=conn_id,
+            source_table=src_tbl,
+            hook_params={'location': 'asia-east1'},
+        )
+        op_hook_loc.execute({})
+        assert bq_client.queries[-1][2] == 'asia-east1'
+
+        op_explicit_loc = SQLCheckOperator(
+            task_id='bq_check_explicit_loc',
+            sql='SELECT 1',
+            conn_id=conn_id,
+            source_table=src_tbl,
+            hook_params={'location': 'asia-east1'},
+            location='southamerica-east1',
+        )
+        op_explicit_loc.execute({})
+        assert bq_client.queries[-1][2] == 'southamerica-east1'
+
+        # Zero rows failure
+        bq_client.default_rows = []
+        op_zero = SQLCheckOperator(
+            task_id='bq_check_zero', sql='SELECT 1', source_conn=conn_id
+        )
+        with pytest.raises(AirflowException, match='returned zero rows'):
+            op_zero.execute({})
+        assert op_zero.check_results[0].success is False
+
+        # Falsy cell failure
+        bq_client.default_rows = [(0,)]
+        op_falsy = SQLCheckOperator(
+            task_id='bq_check_falsy', sql='SELECT 0', source_conn=conn_id
+        )
+        with pytest.raises(AirflowException, match='Test failed'):
+            op_falsy.execute({})
+        assert op_falsy.check_results[0].success is False
+
+    def test_sql_check_operator_postgres_timeouts_and_super_fallback(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        pg_conn = FakePGConn(
+            query_handler=lambda sql, p: {
+                'description': [SimpleNamespace(name='ok')],
+                'rows': [(1,)],
+            }
+        )
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, pg_conn),
+        )
+
+        op_timeout = SQLCheckOperator(
+            task_id='pg_check_tmo',
+            sql='SELECT 1',
+            source_conn='postgres_conn',
+            lock_timeout=500,
+            statement_timeout='2s',
+        )
+        op_timeout.execute({})
+        assert op_timeout.check_results[0].success is True
+        assert any(
+            "set_config('statement_timeout'" in q and p == ('2s',)
+            for q, p in pg_conn.executed
+        )
+        assert any(
+            "set_config('lock_timeout'" in q and p == ('500',)
+            for q, p in pg_conn.executed
+        )
+
+        called: list[str] = []
+        monkeypatch.setattr(
+            BaseSQLCheckOperator,
+            'execute',
+            lambda self, ctx: called.append(self.task_id),
+        )
+        op_default = SQLCheckOperator(
+            task_id='pg_check_super', sql='SELECT 1', source_conn='postgres_conn'
+        )
+        op_default.execute({})
+        assert called == ['pg_check_super']
+
+    def test_base_sql_operators_forward_and_inherit_location(
+        self, conn_registry: dict[str, str]
+    ) -> None:
+        t_eu = Table(conn_id='bigquery_conn', table_name='ds.a', location='EU')
+        t_eu_2 = Table(conn_id='bigquery_conn', table_name='ds.b', location='EU')
+        t_us = Table(conn_id='bigquery_conn', table_name='ds.c', location='US')
+        t_none = Table(conn_id='bigquery_conn', table_name='ds.d')
+
+        rec_explicit = SQLRecordsOperator(
+            task_id='rec_exp',
+            sql='SELECT 1',
+            source_conn='bigquery_conn',
+            source_table=t_eu,
+            location='asia-east1',
+        )
+        bk_exp = rec_explicit._resolve_conn_backend('bigquery_conn')
+        assert isinstance(bk_exp, BigQueryBackend)
+        assert bk_exp.location == 'asia-east1'
+
+        sc_inherited = SQLScalarOperator(
+            task_id='sc_inh',
+            sql='SELECT 1',
+            source_conn='bigquery_conn',
+            source_table=[t_eu, t_eu_2, t_none],
+        )
+        bk_inh = sc_inherited._resolve_conn_backend('bigquery_conn')
+        assert isinstance(bk_inh, BigQueryBackend)
+        assert bk_inh.location == 'EU'
+
+        df_conflict = SQLDataFrameOperator(
+            task_id='df_conf',
+            sql='SELECT 1',
+            source_conn='bigquery_conn',
+            source_table=[t_eu, t_us],
+        )
+        bk_conf = df_conflict._resolve_conn_backend('bigquery_conn')
+        assert isinstance(bk_conf, BigQueryBackend)
+        assert bk_conf.location is None
+
+    def test_sql_check_backend_rejects_positional_parameters_and_logs_loc_conflict(
+        self, caplog: pytest.LogCaptureFixture, conn_registry: dict[str, str]
+    ) -> None:
+        op_bq = SQLCheckOperator(
+            task_id='bq_pos_params',
+            sql='SELECT 1 FROM t WHERE x = %s',
+            source_conn='bigquery_conn',
+            parameters=('a',),
+        )
+        with pytest.raises(TypeError, match='mapping parameters'):
+            op_bq.execute({})
+
+        op_pg = SQLCheckOperator(
+            task_id='pg_pos_params',
+            sql='SELECT 1 FROM t WHERE x = %s',
+            source_conn='postgres_conn',
+            statement_timeout='1s',
+            parameters=['a'],
+        )
+        with pytest.raises(TypeError, match='mapping parameters'):
+            op_pg.execute({})
+
+        t_eu = Table(conn_id='bigquery_conn', table_name='ds.a', location='EU')
+        t_us = Table(conn_id='bigquery_conn', table_name='ds.b', location='US')
+        with caplog.at_level('WARNING'):
+            conflict = SQLDataFrameOperator(
+                task_id='df_warn',
+                sql='SELECT 1',
+                source_conn='bigquery_conn',
+                source_table=[t_eu, t_us],
+            )._resolve_conn_backend('bigquery_conn')
+        assert isinstance(conflict, BigQueryBackend)
+        assert conflict.location is None
+        assert 'Conflicting source_table locations' in caplog.text
