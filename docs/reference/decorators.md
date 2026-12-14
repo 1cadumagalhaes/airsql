@@ -62,3 +62,35 @@ The `sql` object provides decorator methods for SQL operations.
       show_root_heading: false
       show_source: false
       members: false
+
+## sql.records
+
+::: airsql.decorators.SQLDecorators.records
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## sql.scalar
+
+::: airsql.decorators.SQLDecorators.scalar
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## sql.delete_insert
+
+::: airsql.decorators.SQLDecorators.delete_insert
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## sql.ddl
+
+::: airsql.decorators.SQLDecorators.ddl
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false

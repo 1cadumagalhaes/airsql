@@ -25,21 +25,37 @@ transfer = BigQueryToPostgresOperator(
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `source_project_dataset_table` | `str` | Yes | BigQuery table (project.dataset.table or dataset.table) |
-| `destination_table` | `str` | Yes | PostgreSQL table (schema.table) |
+| `source_project_dataset_table` | `str` | Yes* | BigQuery table (`project.dataset.table` or `dataset.table`) |
+| `sql` | `str` | Yes* | Custom BigQuery SQL query (alternative to `source_project_dataset_table`) |
+| `where` | `str` | No | Optional `WHERE` filter applied to `source_project_dataset_table` |
+| `destination_table` | `str` | Yes | PostgreSQL table (`schema.table`) |
 | `postgres_conn_id` | `str` | Yes | PostgreSQL connection ID |
-| `gcp_conn_id` | `str` | No | GCP connection ID (default: google_cloud_default) |
-| `gcs_bucket` | `str` | Yes | GCS bucket for temporary storage |
-| `gcs_temp_path` | `str` | No | GCS path for temp files (auto-generated) |
-| `export_format` | `str` | No | Format: parquet, csv, jsonl (default: parquet) |
-| `conflict_columns` | `List[str]` | No | Columns for upsert conflict resolution |
-| `replace` | `bool` | No | Replace table content (default: True) |
-| `check_source_exists` | `bool` | No | Validate source exists (default: True) |
-| `auto_detect_json_columns` | `bool` | No | Auto-detect JSON columns (default: True) |
-| `postgres_type_overrides` | `dict[str, str]` | No | Per-column PostgreSQL type hints used when creating destination tables |
-| `batch_size` | `int` | No | Rows read and loaded per batch by the delegated GCS import (default: 50000) |
-| `cleanup_temp_files` | `bool` | No | Clean up GCS temp files (default: True) |
-| `dry_run` | `bool` | No | Simulate without writing (default: False) |
+| `gcp_conn_id` | `str` | No | GCP connection ID (default: `'google_cloud_default'`) |
+| `gcs_bucket` | `str` | Yes | GCS bucket for temporary staging |
+| `gcs_temp_path` | `str` | No | GCS path for temp files (defaults to attempt-scoped `temp/bq_to_postgres/{dag_id}/{task_id}/{run_id}/map_{map_index}/try_{try_number}/run_{nonce}/data.<ext>`) |
+| `export_format` | `str` | No | Format: `parquet`, `csv`, `jsonl` (default: `'parquet'`; Avro is unsupported) |
+| `conflict_columns` | `Sequence[str]` | No | Columns for upsert conflict resolution |
+| `replace` | `bool` | No | Replace table content (default: `True`) |
+| `delete_where` | `str` | No | SQL `WHERE` predicate for delete-insert strategy |
+| `partition_column` | `str` | No | Column for day-bucket partition swap (`DATE`, `TIMESTAMP`, `TIMESTAMPTZ`) |
+| `create_if_empty` | `bool` | No | Create empty table if source empty (default: `False`) |
+| `create_if_missing` | `bool` | No | Create table if missing (default: `False`) |
+| `evolve_schema` | `bool` | No | Add missing columns to existing destination table (default: `False`) |
+| `primary_key` | `Sequence[str]` | No | Primary key columns when creating destination table |
+| `update_where` | `str` | No | Optional `WHERE` predicate on `ON CONFLICT DO UPDATE` |
+| `lock_timeout` | `int \| str` | No | PostgreSQL `lock_timeout` for the session |
+| `statement_timeout` | `int \| str` | No | PostgreSQL `statement_timeout` for the session |
+| `grant_table_privileges` | `bool` | No | Opt-in grant `ALL` privileges to `PUBLIC` (default: `False`) |
+| `check_source_exists` | `bool` | No | Validate source exists (default: `True`) |
+| `auto_detect_json_columns` | `bool` | No | Auto-detect JSON columns and switch Parquet to JSONL (default: `True`) |
+| `postgres_type_overrides` | `Mapping[str, str]` | No | Per-column PostgreSQL type hints used when creating destination tables |
+| `batch_size` | `int` | No | Rows read and loaded per batch by the delegated GCS import (default: `50000`) |
+| `maximum_bytes_billed` | `int` | No | Maximum bytes billed cap for `sql`/`where` BigQuery `EXPORT DATA` jobs |
+| `emit_asset` | `bool` | No | Emit Airflow Asset `inlets`/`outlets` (default: `True`) |
+| `cleanup_temp_files` | `bool` | No | Clean up GCS temp files (default: `True`) |
+| `dry_run` | `bool` | No | Simulate without writing (default: `False`) |
+
+*Provide either `source_project_dataset_table` or `sql`. Default type mapping preserves precision: `INT64`/`INTEGER` → `BIGINT`, `NUMERIC`/`BIGNUMERIC` → `NUMERIC`, `DATETIME` → `TIMESTAMP`, and `TIMESTAMP` → `TIMESTAMPTZ`.
 
 ## Examples
 
@@ -174,6 +190,8 @@ transfer = BigQueryToPostgresOperator(
 3. Exports BigQuery data to GCS (Parquet/CSV/JSONL)
 4. Downloads from GCS and loads into PostgreSQL
 5. Cleans up temporary GCS files
+
+Every execution is isolated under a unique `run_{nonce}` prefix and exported with `overwrite=false` — including when `gcs_temp_path` is explicitly provided — ensuring concurrent staging runs never share or overwrite each other.
 
 ## JSON Column Handling
 

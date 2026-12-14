@@ -1,33 +1,72 @@
-"""
-AirSQL Transfer Operators
+"""AirSQL transfer operators for moving data between PostgreSQL, GCS, and BigQuery."""
 
-Collection of transfer operators for moving data between different systems.
-"""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from airsql.transfers._predicates import lookback_where
+    from airsql.transfers.bigquery_ops import (
+        BigQueryCopyTableOperator,
+        BigQueryLoadRecordsOperator,
+    )
+    from airsql.transfers.bigquery_postgres import BigQueryToPostgresOperator
+    from airsql.transfers.gcs_postgres import GCSToPostgresOperator
+    from airsql.transfers.multi import MultiTransferOperator
+    from airsql.transfers.postgres_bigquery import PostgresToBigQueryOperator
+    from airsql.transfers.postgres_gcs import PostgresToGCSOperator
+
+_EXPORTS: dict[str, tuple[str, str]] = {
+    'BigQueryCopyTableOperator': (
+        'airsql.transfers.bigquery_ops',
+        'BigQueryCopyTableOperator',
+    ),
+    'BigQueryLoadRecordsOperator': (
+        'airsql.transfers.bigquery_ops',
+        'BigQueryLoadRecordsOperator',
+    ),
+    'BigQueryToPostgresOperator': (
+        'airsql.transfers.bigquery_postgres',
+        'BigQueryToPostgresOperator',
+    ),
+    'GCSToPostgresOperator': (
+        'airsql.transfers.gcs_postgres',
+        'GCSToPostgresOperator',
+    ),
+    'MultiTransferOperator': (
+        'airsql.transfers.multi',
+        'MultiTransferOperator',
+    ),
+    'PostgresToBigQueryOperator': (
+        'airsql.transfers.postgres_bigquery',
+        'PostgresToBigQueryOperator',
+    ),
+    'PostgresToGCSOperator': (
+        'airsql.transfers.postgres_gcs',
+        'PostgresToGCSOperator',
+    ),
+    'lookback_where': (
+        'airsql.transfers._predicates',
+        'lookback_where',
+    ),
+}
+
+__all__ = [
+    'BigQueryCopyTableOperator',
+    'BigQueryLoadRecordsOperator',
+    'BigQueryToPostgresOperator',
+    'GCSToPostgresOperator',
+    'MultiTransferOperator',
+    'PostgresToBigQueryOperator',
+    'PostgresToGCSOperator',
+    'lookback_where',
+]
 
 
-def __getattr__(name):
-    if name == 'BigQueryToPostgresOperator':
-        from airsql.transfers.bigquery_postgres import (  # noqa: PLC0415
-            BigQueryToPostgresOperator,  # noqa: PLC0415
-        )
-
-        return BigQueryToPostgresOperator
-    elif name == 'GCSToPostgresOperator':
-        from airsql.transfers.gcs_postgres import (  # noqa: PLC0415
-            GCSToPostgresOperator,  # noqa: PLC0415
-        )
-
-        return GCSToPostgresOperator
-    elif name == 'PostgresToBigQueryOperator':
-        from airsql.transfers.postgres_bigquery import (  # noqa: PLC0415
-            PostgresToBigQueryOperator,  # noqa: PLC0415
-        )
-
-        return PostgresToBigQueryOperator
-    elif name == 'PostgresToGCSOperator':
-        from airsql.transfers.postgres_gcs import (  # noqa: PLC0415
-            PostgresToGCSOperator,  # noqa: PLC0415
-        )
-
-        return PostgresToGCSOperator
-    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+def __getattr__(name: str) -> object:
+    target = _EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+    module_path, attr_name = target
+    module = __import__(module_path, fromlist=[attr_name])
+    return getattr(module, attr_name)

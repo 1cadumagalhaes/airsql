@@ -15,7 +15,7 @@ from airsql import Table
 replace_task = SQLReplaceOperator(
     task_id='refresh_daily_report',
     sql='SELECT DATE(created_at) as date, COUNT(*) as total FROM orders GROUP BY 1',
-    output_table=Table('postgres_conn', 'reports.daily_summary'),
+    output_table=Table(conn_id='postgres_conn', table_name='reports.daily_summary'),
     source_conn='postgres_conn',
 )
 
@@ -30,6 +30,7 @@ replace_task.execute(context)
 | `sql` | `str` | Yes | SQL query to execute |
 | `output_table` | `Table` | Yes | Destination table reference |
 | `source_conn` | `str` | Yes | Connection ID for the source database |
+| `method` | `str` | No | Decorator only: `'replace'` (default) or `'truncate'` |
 | `dry_run_flag` | `bool` | No | If True, simulate without writing |
 | `dynamic_params` | `dict` | No | Parameters for dynamic task mapping |
 
@@ -40,7 +41,7 @@ from airsql import sql, Table
 
 
 @sql.replace(
-    output_table=Table('postgres_conn', 'reports.daily_summary'),
+    output_table=Table(conn_id='postgres_conn', table_name='reports.daily_summary'),
     source_conn='postgres_conn',
 )
 def refresh_daily_report():
@@ -60,7 +61,7 @@ report_task = refresh_daily_report()
 
 ```python
 @sql.replace(
-    output_table=Table('postgres_conn', 'cache.active_users_cache'),
+    output_table=Table(conn_id='postgres_conn', table_name='cache.active_users_cache'),
     source_conn='postgres_conn',
 )
 def refresh_user_cache():
@@ -74,7 +75,12 @@ def refresh_user_cache():
 ### Materialized View Replacement
 
 ```python
-@sql.replace(output_table=Table('bigquery_conn', 'reporting.mart_user_metrics'))
+@sql.replace(
+    output_table=Table(
+        conn_id='bigquery_conn', table_name='reporting.mart_user_metrics'
+    ),
+    source_conn='bigquery_conn',
+)
 def rebuild_user_metrics():
     return """
     SELECT 
@@ -90,18 +96,28 @@ def rebuild_user_metrics():
 ### Cross-Database Replacement
 
 ```python
-@sql.replace(output_table=Table('postgres_conn', 'warehouse.external_data'))
+@sql.replace(
+    output_table=Table(conn_id='postgres_conn', table_name='warehouse.external_data'),
+    source_conn='bigquery_conn',
+)
 def sync_from_bigquery(source_table):
     return f'SELECT * FROM {{ source_table }}'
 
 
-task = sync_from_bigquery(source_table=Table('bigquery_conn', 'analytics.user_scores'))
+task = sync_from_bigquery(
+    source_table=Table(conn_id='bigquery_conn', table_name='analytics.user_scores')
+)
 ```
 
 ### Date-Partitioned Refresh
 
 ```python
-@sql.replace(output_table=Table('postgres_conn', 'reports.current_month_summary'))
+@sql.replace(
+    output_table=Table(
+        conn_id='postgres_conn', table_name='reports.current_month_summary'
+    ),
+    source_conn='postgres_conn',
+)
 def monthly_summary():
     return """
     SELECT 
@@ -118,7 +134,8 @@ def monthly_summary():
 
 ```python
 @sql.replace(
-    output_table=Table('postgres_conn', 'analytics.kpi_dashboard'),
+    output_table=Table(conn_id='postgres_conn', table_name='analytics.kpi_dashboard'),
+    source_conn='postgres_conn',
     sql_file='sql/kpi_dashboard.sql',
 )
 def refresh_kpis(report_date):

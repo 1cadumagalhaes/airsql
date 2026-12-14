@@ -1,10 +1,10 @@
 ---
-description: "Export a PostgreSQL query to Google Cloud Storage as CSV, JSONL or Parquet, chunked if you need it."
+description: "Export a PostgreSQL query to Google Cloud Storage as CSV or JSONL via PostgreSQL COPY, sharded if needed."
 ---
 
 # PostgreSQL to GCS
 
-Export data from PostgreSQL directly to Google Cloud Storage in CSV, JSONL, or Parquet format.
+Export data from PostgreSQL directly to Google Cloud Storage in CSV or JSONL format using PostgreSQL `COPY`.
 
 ## Operator Usage
 
@@ -15,8 +15,8 @@ export = PostgresToGCSOperator(
     task_id='pg_to_gcs_export',
     sql='SELECT * FROM reports.large_dataset',
     postgres_conn_id='postgres_default',
-    bucket='backup-bucket',
-    filename='exports/{{ ds_nodash }}/report.csv',
+    bucket_name='backup-bucket',
+    object_name='exports/{{ ds_nodash }}/report.csv',
     gcp_conn_id='google_cloud_default',
 )
 ```
@@ -25,21 +25,31 @@ export = PostgresToGCSOperator(
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `sql` | `str` | Yes | SQL query to extract data |
 | `postgres_conn_id` | `str` | Yes | PostgreSQL connection ID |
-| `bucket` | `str` | Yes | GCS bucket name |
-| `filename` | `str` | Yes | GCS object path |
-| `gcp_conn_id` | `str` | No | GCP connection ID |
-| `export_format` | `str` | No | csv, jsonl, parquet (default: csv) |
+| `bucket_name` | `str` | Yes | GCS bucket name (legacy alias: `bucket`) |
+| `object_name` | `str` | Yes | GCS object path (legacy alias: `filename`) |
+| `sql` | `str` | Yes* | SQL query to extract data |
+| `source_table` | `str` | Yes* | Source table name (alternative to `sql`) |
+| `where` | `str` | No | Optional `WHERE` filter when using `source_table` |
+| `gcp_conn_id` | `str` | No | GCP connection ID (default: `'google_cloud_default'`) |
+| `export_format` | `str` | No | `csv` or `jsonl` (default: `'csv'`; streamed via PostgreSQL `COPY`) |
 | `schema_filename` | `str` | No | Path for BigQuery schema JSON |
-| `pandas_chunksize` | `int` | No | Rows per chunk for large exports; omitted preserves the existing full-query path |
+| `schema_overrides` | `Mapping[str, str]` | No | Override inferred BigQuery types by column name |
+| `batch_size` | `int` | No | Rows per batch/chunk (default: `50000`) |
+| `pandas_chunksize` | `int` | No | Alias overriding `batch_size` when provided |
 | `shard_size_mb` | `float` | No | Maximum uploaded shard size when chunked extraction is enabled |
-| `use_copy` | `bool` | No | Use PostgreSQL COPY for streaming |
-| `use_temp_file` | `bool` | No | Use temp file instead of streaming |
-| `csv_kwargs` | `dict` | No | Additional pandas CSV options |
-| `parquet_kwargs` | `dict` | No | Additional pandas Parquet options |
-| `auto_switch_format` | `bool` | No | Auto-switch to JSONL for problematic data |
-| `dry_run` | `bool` | No | Simulate without writing |
+| `use_copy` | `bool` | No | Use PostgreSQL `COPY` for streaming (default: `True`) |
+| `use_temp_file` | `bool` | No | Use temp file instead of in-memory streaming (default: `False`) |
+| `include_header` | `bool` | No | Include CSV header row (default: `True`) |
+| `delimiter` | `str` | No | CSV delimiter character (default: `','`) |
+| `quote` | `str` | No | CSV quote character (default: `'"'`) |
+| `escape` | `str` | No | CSV escape character (default: `'"'`) |
+| `null` | `str` | No | CSV NULL representation (default: `''`) |
+| `normalize_types` | `bool` | No | Normalize `timestamp`, `numeric`, and `json`/`jsonb` types in generated schema (default: `False`) |
+| `emit_asset` | `bool` | No | Emit Airflow Asset `inlets`/`outlets` (default: `True`) |
+| `dry_run` | `bool` | No | Simulate without writing (default: `False`) |
+
+*Provide either `sql` or `source_table`.
 
 ## Examples
 
@@ -77,8 +87,8 @@ export = PostgresToGCSOperator(
     sql='SELECT * FROM huge_table',
     postgres_conn_id='postgres_default',
     bucket='data-lake',
-    filename='huge_table/export.parquet',
-    export_format='parquet',
+    filename='huge_table/export.jsonl',
+    export_format='jsonl',
     use_copy=True,
 )
 ```
@@ -105,8 +115,8 @@ export = PostgresToGCSOperator(
     sql='SELECT * FROM large_table',
     postgres_conn_id='postgres_default',
     bucket='data-lake',
-    filename='large_table/data.parquet',
-    export_format='parquet',
+    filename='large_table/data.csv',
+    export_format='csv',
     pandas_chunksize=50000,
 )
 ```
@@ -118,10 +128,11 @@ export = PostgresToGCSOperator(
     task_id='custom_csv',
     sql='SELECT * FROM products',
     postgres_conn_id='postgres_default',
-    bucket='exports',
-    filename='products.csv',
+    bucket_name='exports',
+    object_name='products.csv',
     export_format='csv',
-    csv_kwargs={'sep': '|', 'encoding': 'utf-8'},
+    delimiter='|',
+    include_header=True,
 )
 ```
 
@@ -141,33 +152,29 @@ export = PostgresToGCSOperator(
 ## How It Works
 
 1. Executes SQL query against PostgreSQL
-2. Streams results to GCS in chunks
-3. Automatically handles JSON columns (switches to JSONL)
-4. Generates BigQuery-compatible schema (optional)
-5. Cleans up temporary files
+2. Streams results to GCS in chunks via PostgreSQL `COPY` (`csv` or `jsonl`)
+3. Generates BigQuery-compatible schema (optional)
+4. Cleans up temporary files
 
 ## Format Selection
 
-| Format | Use Case | JSON Support | Compression |
-|--------|----------|--------------|-------------|
-| `csv` | Simple data, smaller files | No | No |
-| `jsonl` | JSON columns, nested data | Yes | No |
-| `parquet` | Columnar storage, analytics | Limited | Yes |
+| Format | Use Case | JSON Support |
+|--------|----------|--------------|
+| `csv` | Simple data, smaller files | No |
+| `jsonl` | JSON columns, nested data | Yes |
 
 ## JSON Columns
 
-JSON/JSONB columns are automatically detected:
+For tables with JSON/JSONB columns, set `export_format='jsonl'` explicitly:
 
 ```python
-# If table has JSON columns, format automatically switches to JSONL
 export = PostgresToGCSOperator(
     task_id='json_export',
     sql='SELECT id, data::jsonb as data FROM events',
     postgres_conn_id='postgres_default',
     bucket='data-lake',
     filename='events.jsonl',
-    export_format='csv',  # Will auto-switch to JSONL
-    auto_switch_format=True,
+    export_format='jsonl',
 )
 ```
 
@@ -198,7 +205,7 @@ export = PostgresToGCSOperator(
     """,
     postgres_conn_id='postgres_default',
     bucket='archive-bucket',
-    filename='historical/{{ ds_nodash }}.parquet',
-    export_format='parquet',
+    filename='historical/{{ ds_nodash }}.jsonl',
+    export_format='jsonl',
 )
 ```

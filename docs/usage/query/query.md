@@ -15,7 +15,7 @@ from airsql import Table
 query_task = SQLQueryOperator(
     task_id='create_daily_report',
     sql='SELECT DATE(created_at) as date, COUNT(*) as total FROM orders GROUP BY 1',
-    output_table=Table('postgres_conn', 'reports.daily_summary'),
+    output_table=Table(conn_id='postgres_conn', table_name='reports.daily_summary'),
     source_conn='postgres_conn',
     pre_truncate=False,
 )
@@ -42,7 +42,7 @@ from airsql import sql, Table
 
 
 @sql.query(
-    output_table=Table('postgres_conn', 'reports.daily_summary'),
+    output_table=Table(conn_id='postgres_conn', table_name='reports.daily_summary'),
     source_conn='postgres_conn',
 )
 def create_daily_report():
@@ -61,7 +61,7 @@ report_task = create_daily_report()
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `output_table` | `Table` | Yes | Destination table reference |
-| `source_conn` | `str` | No | Connection ID for simple queries |
+| `source_conn` | `str` | Yes | Connection ID for the source database |
 | `sql_file` | `str` | No | Path to SQL file |
 | `dry_run` | `bool` | No | If True, simulate without writing |
 | `pre_truncate` | `bool` | No | If True, truncate before writing |
@@ -76,7 +76,7 @@ from airsql import sql, Table
 
 
 @sql.query(
-    output_table=Table('postgres_conn', 'analytics.user_stats'),
+    output_table=Table(conn_id='postgres_conn', table_name='analytics.user_stats'),
     source_conn='postgres_conn',
 )
 def get_user_statistics():
@@ -95,7 +95,10 @@ def get_user_statistics():
 ### Query with Table References
 
 ```python
-@sql.query(output_table=Table('postgres_conn', 'reports.cross_db_analysis'))
+@sql.query(
+    output_table=Table(conn_id='postgres_conn', table_name='reports.cross_db_analysis'),
+    source_conn='postgres_conn',
+)
 def analyze_cross_source(users_table, orders_table):
     return """
     SELECT 
@@ -109,8 +112,8 @@ def analyze_cross_source(users_table, orders_table):
 
 
 task = analyze_cross_source(
-    users_table=Table('postgres_conn', 'public.users'),
-    orders_table=Table('bigquery_conn', 'analytics.orders'),
+    users_table=Table(conn_id='postgres_conn', table_name='public.users'),
+    orders_table=Table(conn_id='bigquery_conn', table_name='analytics.orders'),
 )
 ```
 
@@ -118,7 +121,7 @@ task = analyze_cross_source(
 
 ```python
 @sql.query(
-    output_table=Table('postgres_conn', 'reports.monthly_summary'),
+    output_table=Table(conn_id='postgres_conn', table_name='reports.monthly_summary'),
     source_conn='postgres_conn',
     sql_file='queries/monthly_report.sql',
 )
@@ -130,7 +133,7 @@ def monthly_report(start_date, end_date):
 
 ```python
 @sql.query(
-    output_table=Table('postgres_conn', 'cache.user_cache'),
+    output_table=Table(conn_id='postgres_conn', table_name='cache.user_cache'),
     source_conn='postgres_conn',
     pre_truncate=True,
 )
@@ -146,7 +149,7 @@ def refresh_user_cache():
 
 ```python
 @sql.query(
-    output_table=Table('postgres_conn', 'reports.test_report'),
+    output_table=Table(conn_id='postgres_conn', table_name='reports.test_report'),
     source_conn='postgres_conn',
     dry_run=True,
 )
@@ -158,7 +161,7 @@ def test_query():
 
 ```python
 @sql.query(
-    output_table=Table('postgres_conn', 'reports.custom_report'),
+    output_table=Table(conn_id='postgres_conn', table_name='reports.custom_report'),
     source_conn='postgres_conn',
     region='us-west',
 )

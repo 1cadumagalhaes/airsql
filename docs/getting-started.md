@@ -5,6 +5,8 @@ description: "Install AirSQL with uv or pip and write your first decorated query
 
 # Getting Started with AirSQL
 
+AirSQL requires **Apache Airflow 3** (`>= 3.0.0`) and **Python ≥ 3.12**. Airflow 2.x is unsupported.
+
 ## Installation
 
 Install AirSQL using uv:
@@ -17,6 +19,13 @@ Or with pip:
 
 ```bash
 pip install airsql
+```
+
+To enable OpenLineage facet emission (`get_openlineage_facets_on_start` / `get_openlineage_facets_on_complete`), install the optional `openlineage` extra:
+
+```bash
+uv add "airsql[openlineage]"
+# or: pip install "airsql[openlineage]"
 ```
 
 ## Basic Concepts

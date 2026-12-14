@@ -9,4 +9,4 @@ hide:
 
 O AirSQL é um framework de execução de SQL baseado em decorators para o Apache Airflow.
 
-Comece por [Getting Started](../getting-started.md), ou leia os [Core Concepts](../core-concepts.md).
+Comece por [Getting Started](getting-started.md), ou leia os [Core Concepts](core-concepts.md).

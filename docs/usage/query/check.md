@@ -136,7 +136,9 @@ def test_table_quality(table):
     """
 
 
-check = test_table_quality(table=Table('postgres_conn', 'public.orders'))
+check = test_table_quality(
+    table=Table(conn_id='postgres_conn', table_name='public.orders')
+)
 ```
 
 ### Using SQL Files

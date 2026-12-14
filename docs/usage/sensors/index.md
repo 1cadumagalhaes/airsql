@@ -15,8 +15,9 @@ Sensors wait for a condition to be met before proceeding. AirSQL sensors execute
 
 | Sensor | Database | Description |
 |--------|----------|-------------|
-| [`PostgresSqlSensor`](postgres.md) | PostgreSQL | SQL sensor with retry logic |
-| [`BigQuerySqlSensor`](bigquery.md) | BigQuery | SQL sensor for BigQuery tables |
+| [`PostgresSqlSensor`](postgres.md) | PostgreSQL | SQL sensor with retry-before-skip logic |
+| [`BigQuerySqlSensor`](bigquery.md) | BigQuery | SQL sensor with `maximum_bytes_billed` and deferrable support |
+| [`BigQueryTableExistenceSensor`](bigquery.md#table-existence-sensor) | BigQuery | Table existence sensor accepting `Table` or 3-part strings |
 
 ## Quick Example
 
@@ -51,7 +52,11 @@ SELECT COUNT(*) >= threshold FROM table
 
 ## Retry Logic
 
-Both sensors include built-in retry logic that can skip after exhausting retries:
+`PostgresSqlSensor` and `BigQuerySqlSensor` share `RetryingSqlSensor` retry-before-skip semantics:
+
+- `poke_retries` controls how many failed pokes are tolerated before raising `AirflowSkipException` (defaults to `retries` if set, otherwise `1`). Poke counts are stored in task-scoped XCom (`_airsql_poke_count:{task_id}`) so concurrent or repeated pokes remain isolated per task.
+- `retries` configures standard Airflow task retries.
+- `BigQuerySqlSensor` also supports `deferrable=True`, deferring query execution to `BigQueryInsertJobTrigger` and sleeping between failed pokes via `TimeDeltaTrigger` (`poke_interval`).
 
 ```python
 from datetime import timedelta
@@ -60,7 +65,8 @@ sensor = PostgresSqlSensor(
     task_id='wait_with_retries',
     sql='SELECT COUNT(*) > 0 FROM late_arriving_data',
     conn_id='postgres_default',
-    retries=3,
+    poke_retries=3,
+    retries=2,
     poke_interval=60,
     retry_delay=timedelta(minutes=5),
 )

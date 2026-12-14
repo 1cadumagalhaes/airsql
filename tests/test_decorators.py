@@ -1,818 +1,551 @@
-import pandas as pd
-import pytest
+"""Unit tests for @sql.* decorators with real Airflow 3 @task and BaseOperator."""
 
-from airsql.decorators import SQLDecorators, _sanitize_airflow_params
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
+
+import pytest
+from airflow.sdk import DAG, Asset, task
+from google.cloud import bigquery as bq
+
+from airsql import modes
+from airsql.backends.bigquery import BigQueryBackend
+from airsql.backends.postgres import PostgresBackend
+from airsql.decorators import sql
 from airsql.operators import (
     DataFrameLoadOperator,
     DataFrameMergeOperator,
     SQLAppendOperator,
     SQLCheckOperator,
+    SQLDeleteInsertOperator,
     SQLMergeOperator,
-    SQLQueryOperator,
     SQLReplaceOperator,
+    SQLToTableOperator,
     SQLTruncateOperator,
 )
-from tests.fixtures.data import (
-    CONN_ID,
-    DF_MERGE,
-    DF_SIMPLE,
-    TABLE_SIMPLE,
-)
+from airsql.table import Table
+from tests.conftest import FakeBigQueryHook, FakePGConn, FakePostgresHook
 
-sql = SQLDecorators()
+if TYPE_CHECKING:
+    from pathlib import Path
 
+    import pandas as pd
 
-def test_airflow_param_sanitizer_preserves_unhashable_values() -> None:
-    table = TABLE_SIMPLE
 
-    sanitized = _sanitize_airflow_params({'table': table, 'nested': [table]})
+class TestSQLDecorators:
+    """Verify @sql.* operator construction, execution, dry_run, and Airflow 3 @task outlets."""
 
-    assert sanitized == {'table': table, 'nested': [table]}
-
-
-def _render_op(op, context: dict | None = None):
-    op.render_template_fields(context or {'params': {}})
-    return op
-
-
-class TestQueryDecorator:  # noqa: PLR0904
-    def test_is_callable(self) -> None:
-        @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-        def my_query() -> str:
-            return 'SELECT 1'
-
-        assert callable(my_query)
-
-    def test_returns_operator(self) -> None:
-        @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-        def my_query() -> str:
-            return 'SELECT 1'
-
-        op = my_query()
-        assert isinstance(op, SQLQueryOperator)
-        assert op.task_id == 'my_query'
-        assert op.source_conn == CONN_ID
-        assert op.output_table == TABLE_SIMPLE
-
-    def test_pre_truncate(self) -> None:
-        @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID, pre_truncate=True)
-        def my_query() -> str:
-            return 'SELECT 1'
-
-        op = my_query()
-        assert op.pre_truncate is True
-
-    def test_dry_run(self) -> None:
-        @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID, dry_run=True)
-        def my_query() -> str:
-            return 'SELECT 1'
-
-        op = my_query()
-        assert op.is_dry_run is True
-
-    def test_missing_output_table_raises(self) -> None:
-        @sql.query(source_conn=CONN_ID)
-        def my_query() -> str:
-            return 'SELECT 1'
-
-        with pytest.raises(ValueError, match='output_table is required'):
-            my_query()
-
-    def test_jinja_template_rendering(self) -> None:
-        @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID, table_name='users')
-        def my_query() -> str:
-            return 'SELECT * FROM {{ table_name }}'
-
-        op = _render_op(my_query())
-        assert op.sql == 'SELECT * FROM users'
-
-    def test_jinja_template_from_func_args(self) -> None:
-        @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-        def my_query(table_name: str) -> str:
-            return 'SELECT * FROM {{ table_name }}'
-
-        op = _render_op(my_query(table_name='orders'))
-        assert op.sql == 'SELECT * FROM orders'
-
-    def test_template_vars_passed_to_operator(self) -> None:
-        @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID, region='us-east')
-        def my_query() -> str:
-            return 'SELECT 1'
-
-        op = my_query()
-        assert hasattr(op, 'region')
-        assert op.region == 'us-east'
-
-    def test_jinja_conditional_with_none_param(self) -> None:
-        @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-        def my_query(dominio: str | None) -> str:
-            return """
-                SELECT * FROM users
-                WHERE active = true
-                {% if dominio %}
-                AND dominio = '{{ dominio }}'
-                {% endif %}
-                ORDER BY id
-            """
-
-        op_no_filter = _render_op(my_query(dominio=None))
-        assert 'AND dominio' not in op_no_filter.sql
-        assert 'WHERE active = true' in op_no_filter.sql
-
-        op_with_filter = _render_op(my_query(dominio='instagram'))
-        assert "AND dominio = 'instagram'" in op_with_filter.sql
-
-    def test_jinja_conditional_with_empty_string(self) -> None:
-        @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-        def my_query(status: str | None) -> str:
-            return """
-                SELECT * FROM users
-                WHERE active = true
-                {% if status %}
-                AND status = '{{ status }}'
-                {% endif %}
-            """
-
-        op_no_filter = _render_op(my_query(status=None))
-        assert 'AND status' not in op_no_filter.sql
-
-        op_empty = _render_op(my_query(status=''))
-        assert 'AND status' not in op_empty.sql
-
-        op_with_filter = _render_op(my_query(status='pending'))
-        assert "status = 'pending'" in op_with_filter.sql
-
-    def test_airflow_params_template_rendering(self) -> None:
-        from unittest.mock import patch
-
-        mock_context = {'params': {'username': 'test_user', 'id_inventario': '123'}}
-
-        with patch('airsql.decorators.get_current_context', return_value=mock_context):
-
-            @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-            def my_query(username: str | None, id_inventario: str | None) -> str:
-                return """
-                    SELECT * FROM users
-                    WHERE active = true
-                    {% if username %}
-                    AND username = '{{ username }}'
-                    {% endif %}
-                    {% if id_inventario %}
-                    AND id = {{ id_inventario }}
-                    {% endif %}
-                """
-
-            op = my_query(
-                username='{{ params.username }}',
-                id_inventario='{{ params.id_inventario }}',
-            )
-            op = _render_op(op, mock_context)
-            assert "username = 'test_user'" in op.sql
-            assert 'AND id = 123' in op.sql
-
-    def test_airflow_params_with_none_value(self) -> None:
-        from unittest.mock import patch
-
-        mock_context = {'params': {'username': None, 'id_inventario': None}}
-
-        with patch('airsql.decorators.get_current_context', return_value=mock_context):
-
-            @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-            def my_query(username: str | None, id_inventario: str | None) -> str:
-                return """
-                    SELECT * FROM users
-                    WHERE active = true
-                    {% if username %}
-                    AND username = '{{ username }}'
-                    {% endif %}
-                    {% if id_inventario %}
-                    AND id = {{ id_inventario }}
-                    {% endif %}
-                """
-
-            op = my_query(
-                username='{{ params.username }}',
-                id_inventario='{{ params.id_inventario }}',
-            )
-            op = _render_op(op, mock_context)
-            assert 'AND username' not in op.sql
-            assert 'AND id' not in op.sql
-
-    def test_airflow_params_with_empty_string(self) -> None:
-        from unittest.mock import patch
-
-        mock_context = {'params': {'username': '', 'id_inventario': ''}}
-
-        with patch('airsql.decorators.get_current_context', return_value=mock_context):
-
-            @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-            def my_query(username: str | None, id_inventario: str | None) -> str:
-                return """
-                    SELECT * FROM users
-                    WHERE active = true
-                    {% if username %}
-                    AND username = '{{ username }}'
-                    {% endif %}
-                    {% if id_inventario %}
-                    AND id = {{ id_inventario }}
-                    {% endif %}
-                """
-
-            op = my_query(
-                username='{{ params.username }}',
-                id_inventario='{{ params.id_inventario }}',
-            )
-            op = _render_op(op, mock_context)
-            assert 'AND username' not in op.sql
-            assert 'AND id' not in op.sql
-
-    def test_airflow_params_mixed_values(self) -> None:
-        from unittest.mock import patch
-
-        mock_context = {'params': {'username': 'instagram', 'id_inventario': None}}
-
-        with patch('airsql.decorators.get_current_context', return_value=mock_context):
-
-            @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-            def my_query(username: str | None, id_inventario: str | None) -> str:
-                return """
-                    SELECT * FROM users
-                    WHERE active = true
-                    {% if username %}
-                    AND username = '{{ username }}'
-                    {% endif %}
-                    {% if id_inventario %}
-                    AND id = {{ id_inventario }}
-                    {% endif %}
-                """
-
-            op = my_query(
-                username='{{ params.username }}',
-                id_inventario='{{ params.id_inventario }}',
-            )
-            op = _render_op(op, mock_context)
-            assert "username = 'instagram'" in op.sql
-            assert 'AND id' not in op.sql
-
-    def test_airflow_ds_template(self) -> None:
-        from unittest.mock import patch
-
-        mock_context = {'ds': '2025-01-15', 'params': {}}
-
-        with patch('airsql.decorators.get_current_context', return_value=mock_context):
-
-            @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-            def my_query(execution_date: str) -> str:
-                return """
-                    SELECT * FROM events
-                    WHERE event_date = '{{ execution_date }}'
-                """
-
-            op = _render_op(my_query(execution_date='{{ ds }}'), mock_context)
-            assert "event_date = '2025-01-15'" in op.sql
-
-    def test_airflow_params_with_list_values(self) -> None:
-        from unittest.mock import patch
-
-        mock_context = {'params': {'canais': 'instagram,facebook,twitter'}}
-
-        with patch('airsql.decorators.get_current_context', return_value=mock_context):
-
-            @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-            def my_query(canais: str) -> str:
-                return """
-                    SELECT * FROM users
-                    WHERE canal IN ({{ canais }})
-                """
-
-            op = _render_op(my_query(canais='{{ params.canais }}'), mock_context)
-            assert 'canal IN (instagram,facebook,twitter)' in op.sql
-
-    def test_airflow_params_with_dict_values(self) -> None:
-        from unittest.mock import patch
-
-        mock_context = {
-            'params': {'filters': {'status': 'active', 'region': 'us-east'}}
-        }
-
-        with patch('airsql.decorators.get_current_context', return_value=mock_context):
-
-            @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-            def my_query(status: str, region: str) -> str:
-                return """
-                    SELECT * FROM users
-                    WHERE status = '{{ status }}'
-                    AND region = '{{ region }}'
-                """
-
-            op = my_query(
-                status='{{ params.filters.status }}',
-                region='{{ params.filters.region }}',
-            )
-            op = _render_op(op, mock_context)
-            assert "status = 'active'" in op.sql
-            assert "region = 'us-east'" in op.sql
-
-    def test_airflow_params_static_value_overrides_template(self) -> None:
-        from unittest.mock import patch
-
-        mock_context = {'params': {'username': 'from_params'}}
-
-        with patch('airsql.decorators.get_current_context', return_value=mock_context):
-
-            @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-            def my_query(username: str) -> str:
-                return """
-                    SELECT * FROM users
-                    WHERE username = '{{ username }}'
-                """
-
-            op = _render_op(my_query(username='static_value'), mock_context)
-            assert "username = 'static_value'" in op.sql
-
-    def test_airflow_params_missing_key_returns_empty_string(self) -> None:
-        from unittest.mock import patch
-
-        mock_context = {'params': {}}
-
-        with patch('airsql.decorators.get_current_context', return_value=mock_context):
-
-            @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-            def my_query(username: str | None) -> str:
-                return """
-                    SELECT * FROM users
-                    WHERE active = true
-                    {% if username %}
-                    AND username = '{{ username }}'
-                    {% endif %}
-                """
-
-            op = _render_op(my_query(username='{{ params.username }}'), mock_context)
-            assert 'AND username' not in op.sql
-
-    def test_airflow_params_direct_access_in_template(self) -> None:
-        from unittest.mock import patch
-
-        mock_context = {'params': {'username': 'instagram', 'id_inventario': '123'}}
-
-        with patch('airsql.decorators.get_current_context', return_value=mock_context):
-
-            @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-            def my_query() -> str:
-                return """
-                    SELECT * FROM users
-                    WHERE active = true
-                    {% if params.username %}
-                    AND username = '{{ params.username }}'
-                    {% endif %}
-                    {% if params.id_inventario %}
-                    AND id = {{ params.id_inventario }}
-                    {% endif %}
-                """
-
-            op = _render_op(my_query(), mock_context)
-            assert "username = 'instagram'" in op.sql
-            assert 'AND id = 123' in op.sql
-
-    def test_airflow_params_direct_access_with_none(self) -> None:
-        from unittest.mock import patch
-
-        mock_context = {'params': {'username': None, 'id_inventario': None}}
-
-        with patch('airsql.decorators.get_current_context', return_value=mock_context):
-
-            @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-            def my_query() -> str:
-                return """
-                    SELECT * FROM users
-                    WHERE active = true
-                    {% if params.username %}
-                    AND username = '{{ params.username }}'
-                    {% endif %}
-                    {% if params.id_inventario %}
-                    AND id = {{ params.id_inventario }}
-                    {% endif %}
-                """
-
-            op = _render_op(my_query(), mock_context)
-            assert 'AND username' not in op.sql
-            assert 'AND id' not in op.sql
-
-    def test_airflow_params_string_none_sanitized(self) -> None:
-        from unittest.mock import patch
-
-        mock_context = {'params': {'username': 'None', 'id_inventario': 'None'}}
-
-        with patch('airsql.decorators.get_current_context', return_value=mock_context):
-
-            @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-            def my_query() -> str:
-                return """
-                    SELECT * FROM users
-                    WHERE active = true
-                    {% if params.username %}
-                    AND username = '{{ params.username }}'
-                    {% endif %}
-                    {% if params.id_inventario %}
-                    AND id = {{ params.id_inventario }}
-                    {% endif %}
-                """
-
-            op = _render_op(my_query(), mock_context)
-            assert 'AND username' not in op.sql
-            assert 'AND id' not in op.sql
-
-    def test_airflow_params_via_args_string_none_sanitized(self) -> None:
-        from unittest.mock import patch
-
-        mock_context = {'params': {'username': 'None', 'id_inventario': 'None'}}
-
-        with patch('airsql.decorators.get_current_context', return_value=mock_context):
-
-            @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-            def my_query(username: str | None, id_inventario: str | None) -> str:
-                return """
-                    SELECT * FROM users
-                    WHERE active = true
-                    {% if username %}
-                    AND username = '{{ username }}'
-                    {% endif %}
-                    {% if id_inventario %}
-                    AND id = {{ id_inventario }}
-                    {% endif %}
-                """
-
-            op = my_query(
-                username='{{ params.username }}',
-                id_inventario='{{ params.id_inventario }}',
-            )
-            op = _render_op(op, mock_context)
-            assert 'AND username' not in op.sql
-            assert 'AND id' not in op.sql
-
-
-class TestAppendDecorator:
-    def test_is_callable(self) -> None:
-        @sql.append(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-        def my_append() -> str:
-            return 'SELECT 1'
-
-        assert callable(my_append)
-
-    def test_returns_operator(self) -> None:
-        @sql.append(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-        def my_append() -> str:
-            return 'SELECT 1'
-
-        op = my_append()
-        assert isinstance(op, SQLAppendOperator)
-        assert op.task_id == 'my_append'
-        assert op.output_table == TABLE_SIMPLE
-
-    def test_dry_run(self) -> None:
-        @sql.append(output_table=TABLE_SIMPLE, source_conn=CONN_ID, dry_run=True)
-        def my_append() -> str:
-            return 'SELECT 1'
-
-        op = my_append()
-        assert op.is_dry_run is True
-
-    def test_jinja_template_rendering(self) -> None:
-        @sql.append(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-        def my_append(status: str) -> str:
-            return "SELECT * FROM orders WHERE status = '{{ status }}'"
-
-        op = _render_op(my_append(status='completed'))
-        assert op.sql == "SELECT * FROM orders WHERE status = 'completed'"
-
-
-class TestReplaceDecorator:
-    def test_is_callable(self) -> None:
-        @sql.replace(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-        def my_replace() -> str:
-            return 'SELECT 1'
-
-        assert callable(my_replace)
-
-    def test_returns_operator(self) -> None:
-        @sql.replace(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-        def my_replace() -> str:
-            return 'SELECT 1'
-
-        op = my_replace()
-        assert isinstance(op, SQLReplaceOperator)
-        assert op.task_id == 'my_replace'
-        assert op.output_table == TABLE_SIMPLE
-
-    def test_method_truncate_returns_truncate_operator(self) -> None:
-        @sql.replace(output_table=TABLE_SIMPLE, source_conn=CONN_ID, method='truncate')
-        def my_replace() -> str:
-            return 'SELECT 1'
-
-        op = my_replace()
-        assert isinstance(op, SQLTruncateOperator)
-
-    def test_dry_run(self) -> None:
-        @sql.replace(output_table=TABLE_SIMPLE, source_conn=CONN_ID, dry_run=True)
-        def my_replace() -> str:
-            return 'SELECT 1'
-
-        op = my_replace()
-        assert op.is_dry_run is True
-
-
-class TestTruncateDecorator:
-    def test_is_callable(self) -> None:
-        @sql.truncate(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-        def my_truncate() -> str:
-            return 'SELECT 1'
-
-        assert callable(my_truncate)
-
-    def test_returns_operator(self) -> None:
-        @sql.truncate(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-        def my_truncate() -> str:
-            return 'SELECT 1'
-
-        op = my_truncate()
-        assert isinstance(op, SQLTruncateOperator)
-        assert op.task_id == 'my_truncate'
-        assert op.output_table == TABLE_SIMPLE
-
-
-class TestMergeDecorator:
-    def test_is_callable(self) -> None:
-        @sql.merge(
-            output_table=TABLE_SIMPLE, conflict_columns=['id'], source_conn=CONN_ID
-        )
-        def my_merge() -> str:
-            return 'SELECT 1'
-
-        assert callable(my_merge)
-
-    def test_returns_operator(self) -> None:
-        @sql.merge(
-            output_table=TABLE_SIMPLE, conflict_columns=['id'], source_conn=CONN_ID
-        )
-        def my_merge() -> str:
-            return 'SELECT 1'
-
-        op = my_merge()
-        assert isinstance(op, SQLMergeOperator)
-        assert op.task_id == 'my_merge'
-        assert op.conflict_columns == ['id']
-
-    def test_with_update_columns(self) -> None:
-        @sql.merge(
-            output_table=TABLE_SIMPLE,
-            conflict_columns=['id'],
-            update_columns=['name', 'value'],
-            source_conn=CONN_ID,
-        )
-        def my_merge() -> str:
-            return 'SELECT 1'
-
-        op = my_merge()
-        assert op.update_columns == ['name', 'value']
-
-    def test_pre_truncate(self) -> None:
-        @sql.merge(
-            output_table=TABLE_SIMPLE,
-            conflict_columns=['id'],
-            source_conn=CONN_ID,
-            pre_truncate=True,
-        )
-        def my_merge() -> str:
-            return 'SELECT 1'
-
-        op = my_merge()
-        assert op.pre_truncate is True
-
-
-class TestLoadDataframeDecorator:
-    def test_is_callable(self) -> None:
-        @sql.load_dataframe(output_table=TABLE_SIMPLE, dataframe=DF_SIMPLE)
-        def load_data() -> None:
-            pass
-
-        assert callable(load_data)
-
-    def test_returns_operator_with_provided_df(self) -> None:
-        @sql.load_dataframe(output_table=TABLE_SIMPLE, dataframe=DF_SIMPLE)
-        def load_data() -> None:
-            pass
-
-        op = load_data()
-        assert isinstance(op, DataFrameLoadOperator)
-        assert op.task_id == 'load_data'
-        assert op.output_table == TABLE_SIMPLE
-
-    def test_returns_operator_from_func(self) -> None:
-        @sql.load_dataframe(output_table=TABLE_SIMPLE)
-        def load_data() -> pd.DataFrame:
-            return DF_SIMPLE
-
-        op = load_data()
-        assert isinstance(op, DataFrameLoadOperator)
-        pd.testing.assert_frame_equal(op.dataframe, DF_SIMPLE)
-
-    def test_dry_run(self) -> None:
-        @sql.load_dataframe(
-            output_table=TABLE_SIMPLE, dataframe=DF_SIMPLE, dry_run=True
-        )
-        def load_data() -> None:
-            pass
-
-        op = load_data()
-        assert op.is_dry_run is True
-
-    def test_if_exists_parameter(self) -> None:
-        @sql.load_dataframe(
-            output_table=TABLE_SIMPLE, dataframe=DF_SIMPLE, if_exists='replace'
-        )
-        def load_data() -> None:
-            pass
-
-        op = load_data()
-        assert op.if_exists == 'replace'
-
-    def test_non_dataframe_raises(self) -> None:
-        @sql.load_dataframe(output_table=TABLE_SIMPLE)
-        def load_data() -> str:
-            return 'not a dataframe'
-
-        with pytest.raises(ValueError, match='must return a pandas DataFrame'):
-            load_data()
-
-
-class TestMergeDataframeDecorator:
-    def test_is_callable(self) -> None:
-        @sql.merge_dataframe(
-            output_table=TABLE_SIMPLE, conflict_columns=['id'], dataframe=DF_MERGE
-        )
-        def merge_data() -> None:
-            pass
-
-        assert callable(merge_data)
-
-    def test_returns_operator_with_provided_df(self) -> None:
-        @sql.merge_dataframe(
-            output_table=TABLE_SIMPLE, conflict_columns=['id'], dataframe=DF_MERGE
-        )
-        def merge_data() -> None:
-            pass
-
-        op = merge_data()
-        assert isinstance(op, DataFrameMergeOperator)
-        assert op.task_id == 'merge_data'
-        assert op.conflict_columns == ['id']
-
-    def test_returns_operator_from_func(self) -> None:
-        @sql.merge_dataframe(output_table=TABLE_SIMPLE, conflict_columns=['id'])
-        def merge_data() -> pd.DataFrame:
-            return DF_MERGE
-
-        op = merge_data()
-        assert isinstance(op, DataFrameMergeOperator)
-        pd.testing.assert_frame_equal(op.dataframe, DF_MERGE)
-
-    def test_with_update_columns(self) -> None:
-        @sql.merge_dataframe(
-            output_table=TABLE_SIMPLE,
-            conflict_columns=['id'],
-            update_columns=['name'],
-            dataframe=DF_MERGE,
-        )
-        def merge_data() -> None:
-            pass
-
-        op = merge_data()
-        assert op.update_columns == ['name']
-
-
-class TestCheckDecorator:
-    def test_is_callable(self) -> None:
-        @sql.check(source_conn=CONN_ID)
-        def my_check() -> str:
-            return 'SELECT COUNT(*) FROM public.test WHERE id IS NULL'
-
-        assert callable(my_check)
-
-    def test_returns_operator(self) -> None:
-        @sql.check(source_conn=CONN_ID)
-        def my_check() -> str:
-            return 'SELECT COUNT(*) FROM public.test WHERE id IS NULL'
-
-        op = my_check()
-        assert isinstance(op, SQLCheckOperator)
-        assert op.task_id == 'my_check'
-        assert op.conn_id == CONN_ID
-
-    def test_conn_id_parameter(self) -> None:
-        @sql.check(conn_id='my_bigquery_conn')
-        def my_check() -> str:
-            return 'SELECT 1'
-
-        op = my_check()
-        assert op.conn_id == 'my_bigquery_conn'
-
-    def test_jinja_template_rendering(self) -> None:
-        @sql.check(source_conn=CONN_ID)
-        def my_check(table_name: str) -> str:
-            return 'SELECT COUNT(*) FROM {{ table_name }} WHERE id IS NULL'
-
-        op = _render_op(my_check(table_name='users'))
-        assert op.sql == 'SELECT COUNT(*) FROM users WHERE id IS NULL'
-
-
-class TestDdlDecorator:
-    def test_is_callable(self) -> None:
-        @sql.ddl(source_conn=CONN_ID)
-        def my_ddl() -> str:
-            return 'CREATE OR REPLACE VIEW my_view AS SELECT 1'
-
-        assert callable(my_ddl)
-
-    def test_returns_operator(self) -> None:
-        @sql.ddl(source_conn=CONN_ID)
-        def my_ddl() -> str:
-            return 'CREATE OR REPLACE VIEW my_view AS SELECT 1'
-
-        op = my_ddl()
-        assert isinstance(op, SQLQueryOperator)
-        assert op.task_id == 'my_ddl'
-        assert op.source_conn == CONN_ID
-
-    def test_with_output_table(self) -> None:
-        @sql.ddl(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-        def my_ddl() -> str:
-            return 'CREATE OR REPLACE VIEW my_view AS SELECT 1'
-
-        op = my_ddl()
-        assert op.output_table is None
-
-
-class TestPlaceholderContext:
-    def test_dag_run_template_preserved_before_runtime_context(self) -> None:
-        from unittest.mock import patch
-
-        with patch('airsql.decorators.get_current_context', side_effect=Exception):
-
-            @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-            def my_query() -> str:
-                return "SELECT '{{ dag_run.run_id }}' AS dag_run_id, '{{ dag.dag_id }}' AS dag_id"
-
-            op = my_query()
-            assert (
-                op.sql
-                == "SELECT '{{ dag_run.run_id }}' AS dag_run_id, '{{ dag.dag_id }}' AS dag_id"
-            )
-
-    def test_dag_run_template_preserved_when_context_empty_at_construction(
-        self,
+    def test_ddl_decorator_executes_and_honors_dry_run(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
     ) -> None:
-        from unittest.mock import patch
-
-        with patch('airsql.decorators.get_current_context', return_value={}):
-
-            @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-            def my_query() -> str:
-                return "SELECT '{{ dag_run.run_id }}' AS dag_run_id, '{{ dag.dag_id }}' AS dag_id"
-
-            op = my_query()
-            assert (
-                op.sql
-                == "SELECT '{{ dag_run.run_id }}' AS dag_run_id, '{{ dag.dag_id }}' AS dag_id"
-            )
-
-    def test_dag_run_renders_at_runtime(self) -> None:
-        from unittest.mock import patch
-
-        mock_context = {
-            'dag_run': type('FakeDagRun', (), {'run_id': 'manual__2025-01-01'})(),
-            'dag': type('FakeDag', (), {'dag_id': 'my_dag'})(),
-        }
-
-        with patch('airsql.decorators.get_current_context', return_value=mock_context):
-
-            @sql.query(output_table=TABLE_SIMPLE, source_conn=CONN_ID)
-            def my_query() -> str:
-                return "SELECT '{{ dag_run.run_id }}' AS dag_run_id, '{{ dag.dag_id }}' AS dag_id"
-
-            op = _render_op(my_query(), mock_context)
-            assert (
-                op.sql
-                == "SELECT 'manual__2025-01-01' AS dag_run_id, 'my_dag' AS dag_id"
-            )
-
-
-class TestSqlFileParameter:
-    def test_missing_sql_file_raises(self) -> None:
-        @sql.query(
-            output_table=TABLE_SIMPLE, source_conn=CONN_ID, sql_file='nonexistent.sql'
+        pg_conn = FakePGConn()
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, pg_conn),
         )
-        def my_query() -> str:
+
+        @sql.ddl(source_conn='postgres_conn')
+        def create_idx() -> str:
+            return 'CREATE INDEX idx_a ON public.t (id)'
+
+        op = create_idx()
+        assert isinstance(op, SQLToTableOperator)
+        assert isinstance(op.mode, modes.ExecuteDDL)
+        assert op.execute({}) == 'ddl'
+        assert pg_conn.executed == [('CREATE INDEX idx_a ON public.t (id)', None)]
+
+        bq_hook = FakeBigQueryHook()
+        monkeypatch.setattr(
+            BigQueryBackend,
+            '_get_hook',
+            lambda self: bq_hook,
+        )
+
+        @sql.ddl(source_conn='bigquery_conn', dry_run=True)
+        def create_bq_tbl() -> str:
+            return 'CREATE TABLE ds.t (id INT64)'
+
+        dry_op = create_bq_tbl()
+        assert dry_op.is_dry_run is True
+        assert dry_op.execute({}) == 'ddl'
+        assert len(bq_hook.client.queries) == 1
+        assert bq_hook.client.queries[0][1].dry_run is True
+
+    def test_replace_method_validation_and_variants(self) -> None:
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        with pytest.raises(ValueError, match="Invalid replace method 'invalid'"):
+            sql.replace(output_table=dst, source_conn='postgres_conn', method='invalid')
+
+        @sql.replace(output_table=dst, source_conn='postgres_conn', method='replace')
+        def rep() -> str:
             return 'SELECT 1'
 
-        with pytest.raises(FileNotFoundError):
-            my_query()
+        @sql.replace(output_table=dst, source_conn='postgres_conn', method='truncate')
+        def trunc() -> str:
+            return 'SELECT 1'
+
+        assert isinstance(rep(), SQLReplaceOperator)
+        assert isinstance(trunc(), SQLTruncateOperator)
+
+    def test_extract_and_load_carries_outlets_and_honors_dry_run(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        monkeypatch.setattr(
+            'airsql.decorators.get_current_context',
+            lambda: {'ds': '2026-01-15', 'params': {}},
+        )
+        pg_conn = FakePGConn()
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, pg_conn),
+        )
+
+        @sql.extract_and_load(
+            output_table=dst, source_conn='postgres_conn', dry_run=True
+        )
+        def etl_load() -> str:
+            return "SELECT '{{ ds }}' AS ds"
+
+        etl_load_task = cast('Any', etl_load)
+        outlets = etl_load_task.kwargs['outlets']
+        assert outlets == [Asset(uri='airsql://postgres/postgres_conn/public.dst')]
+
+        res = etl_load_task.function()
+        assert res == 'public.dst'
+        assert pg_conn.commits == 0
+        assert pg_conn.rollbacks == 1
+        assert pg_conn.executed == [
+            ('SET LOCAL TRANSACTION READ ONLY', None),
+            ("EXPLAIN SELECT '2026-01-15' AS ds", None),
+        ]
+
+    def test_extract_and_merge_carries_outlets_and_honors_dry_run(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        dst = Table(conn_id='bigquery_conn', table_name='ds.dst')
+        src_tbl = Table(conn_id='bigquery_conn', table_name='ds.src')
+        monkeypatch.setattr(
+            'airsql.decorators.get_current_context',
+            lambda: {'ds': '2026-01-15', 'params': {}},
+        )
+        bq_hook = FakeBigQueryHook()
+        monkeypatch.setattr(
+            BigQueryBackend,
+            '_get_hook',
+            lambda self: bq_hook,
+        )
+
+        @sql.extract_and_merge(
+            output_table=dst,
+            conflict_columns=['id'],
+            source_conn='bigquery_conn',
+            source_table=src_tbl,
+            update_where='target.val <> source.val',
+            dry_run=True,
+        )
+        def etl_merge() -> str:
+            return 'SELECT 1 AS id'
+
+        etl_merge_task = cast('Any', etl_merge)
+        assert etl_merge_task.kwargs['outlets'] == [
+            Asset(uri='airsql://bigquery/bigquery_conn/ds.dst')
+        ]
+        assert etl_merge_task.kwargs['inlets'] == [
+            Asset(uri='airsql://bigquery/bigquery_conn/ds.src')
+        ]
+        res = etl_merge_task.function()
+        assert res == 'ds.dst'
+        assert len(bq_hook.client.queries) == 1
+        assert bq_hook.client.queries[0][1].dry_run is True
+
+    def test_dynamic_task_mapping_kwargs_and_dry_run_on_decorators(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        pg_conn = FakePGConn()
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, pg_conn),
+        )
+
+        @sql.append(
+            output_table=dst,
+            source_conn='postgres_conn',
+            dry_run=True,
+            entidade='clientes',
+            map_index_template='{{ task.entidade }}',
+        )
+        def mapped_op() -> str:
+            return 'SELECT 1'
+
+        op = mapped_op()
+        assert isinstance(op, SQLAppendOperator)
+        assert op.entidade == 'clientes'
+        assert op.dynamic_params == {'entidade': 'clientes'}
+        assert op.map_index_template == '{{ task.entidade }}'
+        assert op.is_dry_run is True
+        op.execute({})
+        assert pg_conn.commits == 0
+
+    def test_load_and_merge_dataframe_decorators_and_dry_run(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+        sample_df: pd.DataFrame,
+    ) -> None:
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        pg_conn = FakePGConn()
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, pg_conn),
+        )
+
+        @sql.load_dataframe(output_table=dst, dry_run=True)
+        def load_fn() -> pd.DataFrame:
+            return sample_df
+
+        op_load = load_fn()
+        assert isinstance(op_load, DataFrameLoadOperator)
+        assert op_load.is_dry_run is True
+        op_load.execute({})
+        assert pg_conn.executed == []
+        assert pg_conn.copy_statements == []
+
+        @sql.merge_dataframe(
+            output_table=dst,
+            conflict_columns=['id'],
+            dataframe=sample_df,
+            dry_run=True,
+        )
+        def merge_fn() -> None:
+            return None
+
+        op_merge = merge_fn()
+        assert isinstance(op_merge, DataFrameMergeOperator)
+        assert op_merge.is_dry_run is True
+        op_merge.execute({})
+        assert pg_conn.executed == []
+
+    def test_sql_file_and_check_and_merge_decorators(
+        self, tmp_path: Path, conn_registry: dict[str, str]
+    ) -> None:
+        sql_file = tmp_path / 'sample.sql'
+        sql_file.write_text('SELECT 1 AS id', encoding='utf-8')
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+
+        @sql.merge(
+            output_table=dst,
+            conflict_columns=['id'],
+            source_conn='postgres_conn',
+            sql_file=str(sql_file),
+        )
+        def merge_from_file() -> None:
+            return None
+
+        op_m = merge_from_file()
+        assert isinstance(op_m, SQLMergeOperator)
+        assert op_m.sql == 'SELECT 1 AS id'
+
+        @sql.check(conn_id='postgres_conn')
+        def check_fn() -> str:
+            return 'SELECT COUNT(*) FROM public.dst'
+
+        op_c = check_fn()
+        assert isinstance(op_c, SQLCheckOperator)
+        assert op_c.conn_id == 'postgres_conn'
+
+    def test_custom_task_id_kwarg_does_not_collide(
+        self, conn_registry: dict[str, str]
+    ) -> None:
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+
+        @sql.append(output_table=dst, source_conn='postgres_conn', task_id='custom_id')
+        def fn() -> str:
+            return 'SELECT 1'
+
+        op = fn()
+        assert op.task_id == 'custom_id'
+
+    def test_delete_insert_update_where_inlets_records_and_scalar_decorators(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+        sample_df: pd.DataFrame,
+    ) -> None:
+        src = Table(conn_id='postgres_conn', table_name='public.src')
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+
+        @sql.delete_insert(
+            output_table=dst,
+            delete_where="dt = '2026-01-15'",
+            source_conn='postgres_conn',
+            source_table=src,
+            query_params={'dt': '2026-01-15'},
+            lock_timeout=1500,
+        )
+        def di_fn() -> str:
+            return 'SELECT * FROM {{ source_table }} WHERE dt = %(dt)s'
+
+        op_di = di_fn()
+        assert isinstance(op_di, SQLDeleteInsertOperator)
+        assert op_di.mode == modes.DeleteInsert(where="dt = '2026-01-15'")
+        assert op_di.inlets == [src.as_asset()]
+        assert op_di.query_params == {'dt': '2026-01-15'}
+        assert op_di.lock_timeout == 1500
+
+        @sql.merge(
+            output_table=dst,
+            conflict_columns=['id'],
+            source_conn='postgres_conn',
+            update_where='target.v <> EXCLUDED.v',
+        )
+        def m_fn() -> str:
+            return 'SELECT 1 AS id, 2 AS v'
+
+        op_m = m_fn()
+        assert isinstance(op_m, SQLMergeOperator)
+        assert op_m.mode == modes.Merge(('id',), None, False, 'target.v <> EXCLUDED.v')
+
+        @sql.merge_dataframe(
+            output_table=dst,
+            conflict_columns=['id'],
+            dataframe=sample_df,
+            update_where='target.name <> EXCLUDED.name',
+        )
+        def mdf_fn() -> None:
+            return None
+
+        op_mdf = mdf_fn()
+        assert isinstance(op_mdf, DataFrameMergeOperator)
+        assert op_mdf.pre_truncate is False
+        assert op_mdf.mode == modes.Merge(
+            ('id',), None, False, 'target.name <> EXCLUDED.name'
+        )
+
+        @sql.merge_dataframe(
+            output_table=dst,
+            conflict_columns=['id'],
+            dataframe=sample_df,
+            pre_truncate=True,
+            update_where='target.name <> EXCLUDED.name',
+        )
+        def mdf_trunc_fn() -> None:
+            return None
+
+        op_mdf_trunc = mdf_trunc_fn()
+        assert isinstance(op_mdf_trunc, DataFrameMergeOperator)
+        assert op_mdf_trunc.pre_truncate is True
+        assert op_mdf_trunc.mode == modes.Merge(
+            ('id',), None, True, 'target.name <> EXCLUDED.name'
+        )
+
+        monkeypatch.setattr(
+            'airsql.decorators.get_current_context',
+            lambda: {'ds': '2026-01-15', 'params': {}},
+        )
+        desc = [SimpleNamespace(name='id'), SimpleNamespace(name='name')]
+        pg_conn = FakePGConn(
+            query_handler=lambda s, p: {
+                'description': desc,
+                'rows': [(1, 'alice')],
+            }
+        )
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, pg_conn),
+        )
+
+        @sql.records(
+            source_conn='postgres_conn',
+            source_table=src,
+            as_dict=False,
+            query_params={'id': 1},
+        )
+        def rec_fn() -> str:
+            return 'SELECT id, name FROM {{ source_table }} WHERE id = %(id)s'
+
+        rec_task = cast('Any', rec_fn)
+        assert rec_task.kwargs['inlets'] == [src.as_asset()]
+        assert rec_task.function() == [(1, 'alice')]
+        assert pg_conn.executed[-1] == (
+            'SELECT id, name FROM public.src WHERE id = %(id)s',
+            {'id': 1},
+        )
+
+        @sql.scalar(source_conn='postgres_conn', source_table=src)
+        def sc_fn() -> str:
+            return 'SELECT id FROM {{ source_table }}'
+
+        sc_task = cast('Any', sc_fn)
+        assert sc_task.kwargs['inlets'] == [src.as_asset()]
+        assert sc_task.function() == 1
+
+    def test_decorator_forwards_maximum_bytes_billed_and_check_query_params(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        dst = Table(conn_id='bigquery_conn', table_name='ds.dst')
+
+        @sql.append(
+            output_table=dst,
+            source_conn='bigquery_conn',
+            maximum_bytes_billed=9_000_000,
+        )
+        def bq_fn() -> str:
+            return 'SELECT 1'
+
+        op = bq_fn()
+        assert isinstance(op, SQLAppendOperator)
+        assert op.maximum_bytes_billed == 9_000_000
+
+        @sql.check(
+            conn_id='postgres_conn',
+            query_params={'ds': '{{ ds }}'},
+        )
+        def chk_fn() -> str:
+            return 'SELECT COUNT(*) FROM public.t WHERE dt = %(ds)s'
+
+        chk_op = chk_fn()
+        assert isinstance(chk_op, SQLCheckOperator)
+        assert chk_op.query_params == {'ds': '{{ ds }}'}
+        assert chk_op.parameters == {'ds': '{{ ds }}'}
+        chk_op.render_template_fields({'ds': '2026-01-15'})
+        assert chk_op.parameters == {'ds': '2026-01-15'}
+
+        # extract_and_merge renders templated update_where
+        bq_hook = FakeBigQueryHook()
+        schema = [
+            bq.SchemaField('id', 'INT64'),
+            bq.SchemaField('dt', 'STRING'),
+        ]
+        bq_hook.client.tables['test-project.ds.dst'] = bq.Table(
+            'test-project.ds.dst', schema=schema
+        )
+        bq_hook.client.default_schema = schema
+        monkeypatch.setattr(
+            'airsql.decorators.get_current_context',
+            lambda: {'ds': '2026-01-15', 'params': {}},
+        )
+        monkeypatch.setattr(BigQueryBackend, '_get_hook', lambda self: bq_hook)
+
+        @sql.extract_and_merge(
+            output_table=dst,
+            conflict_columns=['id'],
+            source_conn='bigquery_conn',
+            update_where="target.dt = '{{ ds }}'",
+        )
+        def em_fn() -> str:
+            return "SELECT 1 AS id, '2026-01-15' AS dt"
+
+        cast('Any', em_fn).function()
+        merge_sql = bq_hook.client.queries[-1][0]
+        assert "target.dt = '2026-01-15'" in merge_sql
+
+    def test_load_and_merge_dataframe_lazy_evaluation_and_plain_xcom_arg(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+        sample_df: pd.DataFrame,
+    ) -> None:
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        pg_conn = FakePGConn(
+            query_handler=lambda sql_text, _: (
+                {'rows': [('id', 'integer'), ('name', 'text'), ('value', 'integer')]}
+                if 'information_schema.columns' in sql_text
+                else {'rowcount': len(sample_df)}
+            )
+        )
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, pg_conn),
+        )
+
+        executed_bodies: list[str] = []
+
+        with DAG(
+            'test_dec_lazy_dag',
+            schedule=None,
+            start_date=datetime(2026, 1, 1, tzinfo=UTC),
+        ):
+
+            @task
+            def upstream_df() -> pd.DataFrame:
+                return sample_df
+
+            xcom_arg = upstream_df()
+
+            @sql.load_dataframe(output_table=dst)
+            def lazy_load(df_in: Any) -> pd.DataFrame:
+                executed_bodies.append('load')
+                return df_in
+
+            @sql.merge_dataframe(
+                output_table=dst,
+                conflict_columns=['id'],
+                dataframe=xcom_arg,
+            )
+            def lazy_merge() -> None:
+                executed_bodies.append('merge_body_unused')
+
+            op_load = lazy_load(xcom_arg)
+            op_merge = lazy_merge()
+
+        # Decorating and invoking at DAG parse time MUST NOT execute the producer body
+        assert executed_bodies == []
+        assert isinstance(op_load, DataFrameLoadOperator)
+        assert isinstance(op_merge, DataFrameMergeOperator)
+        assert 'upstream_df' in op_load.upstream_task_ids
+        assert 'upstream_df' in op_merge.upstream_task_ids
+
+        ctx_load = cast(
+            'Any',
+            {
+                'ti': SimpleNamespace(
+                    task=op_load,
+                    dag_id='test_dec_lazy_dag',
+                    xcom_pull=lambda **kw: sample_df,
+                ),
+                'ds': '2026-01-15',
+                'params': {},
+            },
+        )
+        op_load.render_template_fields(ctx_load)
+        assert executed_bodies == []
+        op_load.execute(ctx_load)
+        assert executed_bodies == ['load']
+        assert len(pg_conn.copy_statements) == 1
+
+        ctx_merge = cast(
+            'Any',
+            {
+                'ti': SimpleNamespace(
+                    task=op_merge,
+                    dag_id='test_dec_lazy_dag',
+                    xcom_pull=lambda **kw: sample_df,
+                ),
+                'ds': '2026-01-15',
+                'params': {},
+            },
+        )
+        op_merge.render_template_fields(ctx_merge)
+        op_merge.execute(ctx_merge)
+        assert len(pg_conn.copy_statements) == 2
+
+        @sql.load_dataframe(output_table=dst)
+        def bad_load() -> str:
+            executed_bodies.append('bad')
+            return 'not-a-df'
+
+        op_bad = bad_load()
+        assert executed_bodies == ['load']
+        with pytest.raises(TypeError, match='pandas DataFrame'):
+            op_bad.execute({})
+        assert executed_bodies == ['load', 'bad']

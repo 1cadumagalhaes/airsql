@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/1cadumagalhaes/airsql/actions"><img
-    src="https://github.com/1cadumagalhaes/airsql/actions/workflows/test.yml/badge.svg"
+    src="https://github.com/1cadumagalhaes/airsql/actions/workflows/ci.yml/badge.svg"
     alt="Build"
   /></a>
   <a href="https://pypistats.org/packages/airsql"><img
@@ -56,6 +56,12 @@ Or with uv:
 uv add airsql
 ```
 
+For optional OpenLineage support:
+
+```bash
+pip install "airsql[openlineage]"
+```
+
 ## Quick Start
 
 ### Basic DataFrame Query
@@ -79,7 +85,10 @@ df_task = get_active_users()
 from airsql import sql, Table
 
 
-@sql.query(output_table=Table('postgres_conn', 'reports.daily_summary'))
+@sql.query(
+    output_table=Table(conn_id='postgres_conn', table_name='reports.daily_summary'),
+    source_conn='postgres_conn',
+)
 def create_daily_report():
     return """
     SELECT DATE(created_at) as date, COUNT(*) as total
@@ -94,7 +103,10 @@ report_task = create_daily_report()
 ### Replace Table Content
 
 ```python
-@sql.replace(output_table=Table('postgres_conn', 'cache.user_cache'))
+@sql.replace(
+    output_table=Table(conn_id='postgres_conn', table_name='cache.user_cache'),
+    source_conn='postgres_conn',
+)
 def refresh_cache():
     return """
     SELECT * FROM users 
@@ -109,9 +121,10 @@ cache_task = refresh_cache()
 
 ```python
 @sql.merge(
-    output_table=Table('postgres_conn', 'public.users'),
+    output_table=Table(conn_id='postgres_conn', table_name='public.users'),
     conflict_columns=['id'],
     update_columns=['name', 'email', 'updated_at'],
+    source_conn='postgres_conn',
 )
 def sync_users():
     return 'SELECT id, name, email, updated_at FROM staging_users'
@@ -160,7 +173,7 @@ Execute SQL and write results to a table:
 
 ```python
 @sql.query(
-    output_table=Table('postgres_conn', 'analytics.user_stats'),
+    output_table=Table(conn_id='postgres_conn', table_name='analytics.user_stats'),
     source_conn='postgres_conn',
 )
 def calculate_stats():
@@ -176,7 +189,10 @@ def calculate_stats():
 Append query results to an existing table:
 
 ```python
-@sql.append(output_table=Table('postgres_conn', 'archive.events'))
+@sql.append(
+    output_table=Table(conn_id='postgres_conn', table_name='archive.events'),
+    source_conn='postgres_conn',
+)
 def archive_daily():
     return """
     SELECT * FROM events 
@@ -189,7 +205,10 @@ def archive_daily():
 Replace entire table content:
 
 ```python
-@sql.replace(output_table=Table('postgres_conn', 'reports.current_state'))
+@sql.replace(
+    output_table=Table(conn_id='postgres_conn', table_name='reports.current_state'),
+    source_conn='postgres_conn',
+)
 def refresh_state():
     return 'SELECT * FROM current_state_view'
 ```
@@ -199,7 +218,10 @@ def refresh_state():
 Truncate table (preserving structure) and insert new data:
 
 ```python
-@sql.truncate(output_table=Table('postgres_conn', 'staging.daily_import'))
+@sql.truncate(
+    output_table=Table(conn_id='postgres_conn', table_name='staging.daily_import'),
+    source_conn='postgres_conn',
+)
 def reload_daily():
     return """
     SELECT * FROM source_data 
@@ -213,9 +235,10 @@ Merge with conflict resolution:
 
 ```python
 @sql.merge(
-    output_table=Table('postgres_conn', 'public.products'),
+    output_table=Table(conn_id='postgres_conn', table_name='public.products'),
     conflict_columns=['sku'],
     update_columns=['name', 'price', 'quantity'],
+    source_conn='postgres_conn',
 )
 def sync_products():
     return 'SELECT sku, name, price, quantity FROM product_updates'
@@ -230,7 +253,8 @@ import pandas as pd
 
 
 @sql.load_dataframe(
-    output_table=Table('postgres_conn', 'staging.metrics'), if_exists='replace'
+    output_table=Table(conn_id='postgres_conn', table_name='staging.metrics'),
+    if_exists='replace',
 )
 def generate_metrics():
     return pd.DataFrame({'metric': ['users', 'orders'], 'value': [1000, 500]})
@@ -242,7 +266,8 @@ Merge DataFrame with upsert logic:
 
 ```python
 @sql.merge_dataframe(
-    output_table=Table('postgres_conn', 'public.inventory'), conflict_columns=['sku']
+    output_table=Table(conn_id='postgres_conn', table_name='public.inventory'),
+    conflict_columns=['sku'],
 )
 def update_inventory():
     return pd.DataFrame({
@@ -258,7 +283,7 @@ Extract via SQL and load into a table in one task:
 
 ```python
 @sql.extract_and_load(
-    output_table=Table('postgres_conn', 'warehouse.events'),
+    output_table=Table(conn_id='postgres_conn', table_name='warehouse.events'),
     source_conn='bigquery_conn',
     if_exists='replace',
 )
@@ -275,7 +300,7 @@ Extract via SQL and merge with upsert:
 
 ```python
 @sql.extract_and_merge(
-    output_table=Table('postgres_conn', 'public.users'),
+    output_table=Table(conn_id='postgres_conn', table_name='public.users'),
     conflict_columns=['id'],
     source_conn='bigquery_conn',
 )
@@ -310,7 +335,12 @@ full_table = Table(
 ### Table Parameters
 
 ```python
-@sql.query(output_table=Table('postgres_conn', 'reports.{{ region }}_summary'))
+@sql.query(
+    output_table=Table(
+        conn_id='postgres_conn', table_name='reports.{{ region }}_summary'
+    ),
+    source_conn='postgres_conn',
+)
 def regional_summary(region):
     return f"""
     SELECT * FROM orders 
@@ -327,7 +357,7 @@ eu_task = regional_summary(region='eu')
 Join tables from different databases:
 
 ```python
-@sql.dataframe
+@sql.dataframe(source_conn='postgres_conn')
 def analyze_cross_source(users_table, events_table):
     return """
     SELECT u.id, u.name, COUNT(e.id) as event_count
@@ -338,8 +368,8 @@ def analyze_cross_source(users_table, events_table):
 
 
 analysis = analyze_cross_source(
-    users_table=Table('postgres_conn', 'public.users'),
-    events_table=Table('bigquery_conn', 'analytics.events'),
+    users_table=Table(conn_id='postgres_conn', table_name='public.users'),
+    events_table=Table(conn_id='bigquery_conn', table_name='analytics.events'),
 )
 ```
 
@@ -351,7 +381,8 @@ Store SQL in separate files with Jinja templating:
 
 ```python
 @sql.query(
-    output_table=Table('postgres_conn', 'reports.complex_report'),
+    output_table=Table(conn_id='postgres_conn', table_name='reports.complex_report'),
+    source_conn='postgres_conn',
     sql_file='sql/complex_report.sql',
 )
 def generate_report(start_date, end_date):
@@ -362,7 +393,8 @@ def generate_report(start_date, end_date):
 
 ```python
 @sql.query(
-    output_table=Table('postgres_conn', 'reports.filtered'),
+    output_table=Table(conn_id='postgres_conn', table_name='reports.filtered'),
+    source_conn='postgres_conn',
     region='us-west',
     status='active',
 )
@@ -397,21 +429,21 @@ df_task = SQLDataFrameOperator(
 query_task = SQLQueryOperator(
     task_id='create_report',
     sql='SELECT * FROM orders GROUP BY date',
-    output_table=Table('postgres_conn', 'reports.daily'),
+    output_table=Table(conn_id='postgres_conn', table_name='reports.daily'),
     source_conn='postgres_conn',
 )
 
 replace_task = SQLReplaceOperator(
     task_id='refresh_cache',
     sql='SELECT * FROM active_users',
-    output_table=Table('postgres_conn', 'cache.users'),
+    output_table=Table(conn_id='postgres_conn', table_name='cache.users'),
     source_conn='postgres_conn',
 )
 
 merge_task = SQLMergeOperator(
     task_id='upsert_products',
     sql='SELECT * FROM product_updates',
-    output_table=Table('postgres_conn', 'public.products'),
+    output_table=Table(conn_id='postgres_conn', table_name='public.products'),
     conflict_columns=['sku'],
     source_conn='postgres_conn',
 )
@@ -473,7 +505,7 @@ from airsql.transfers import PostgresToBigQueryOperator
 
 export = PostgresToBigQueryOperator(
     task_id='pg_to_bq',
-    sql='SELECT * FROM orders WHERE date = {{ ds }}',
+    sql="SELECT * FROM orders WHERE date = '{{ ds }}'",
     destination_project_dataset_table='my-project.staging.orders',
     postgres_conn_id='postgres_default',
     gcs_bucket='temp-bucket',
@@ -501,7 +533,7 @@ from airsql.transfers import GCSToPostgresOperator
 
 import_task = GCSToPostgresOperator(
     task_id='import_from_gcs',
-    gcs_bucket='data-bucket',
+    bucket_name='data-bucket',
     object_name='imports/users.jsonl',
     target_table_name='staging.users',
     postgres_conn_id='postgres_default',
@@ -511,7 +543,7 @@ import_task = GCSToPostgresOperator(
 ## Complete DAG Example
 
 ```python
-from airflow.decorators import dag
+from airflow.sdk import dag
 from airsql import sql, Table
 from airsql.sensors import PostgresSqlSensor
 from airsql.transfers import PostgresToBigQueryOperator
@@ -527,7 +559,10 @@ def analytics_pipeline():
         conn_id='postgres_default',
     )
 
-    @sql.query(output_table=Table('postgres_conn', 'staging.daily_events'))
+    @sql.query(
+        output_table=Table(conn_id='postgres_conn', table_name='staging.daily_events'),
+        source_conn='postgres_conn',
+    )
     def stage_events():
         return """
         SELECT * FROM raw_events 
@@ -535,9 +570,10 @@ def analytics_pipeline():
         """
 
     @sql.merge(
-        output_table=Table('postgres_conn', 'warehouse.events'),
+        output_table=Table(conn_id='postgres_conn', table_name='warehouse.events'),
         conflict_columns=['event_id'],
         update_columns=['status', 'updated_at'],
+        source_conn='postgres_conn',
     )
     def merge_events():
         return """
@@ -577,7 +613,7 @@ analytics_pipeline()
 AirSQL decorators work seamlessly with Airflow's TaskFlow API:
 
 ```python
-from airflow.decorators import dag, task
+from airflow.sdk import dag, task
 from airsql import sql, Table
 
 
@@ -593,7 +629,8 @@ def my_dag():
         return df.groupby('region').size().to_dict()
 
     @sql.load_dataframe(
-        output_table=Table('postgres_conn', 'reports.user_counts'), if_exists='replace'
+        output_table=Table(conn_id='postgres_conn', table_name='reports.user_counts'),
+        if_exists='replace',
     )
     def save_counts(counts):
         import pandas as pd
@@ -614,7 +651,7 @@ Test operations without writing data:
 
 ```python
 @sql.query(
-    output_table=Table('postgres_conn', 'reports.test'),
+    output_table=Table(conn_id='postgres_conn', table_name='reports.test'),
     source_conn='postgres_conn',
     dry_run=True,
 )

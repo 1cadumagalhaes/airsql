@@ -1,81 +1,264 @@
-import tempfile
+"""Unit tests for airsql.File path resolution, single-pass Jinja rendering, and @sql.* merging."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
+import minijinja
 import pytest
+from airflow.sdk import DAG
 
-from airsql.file import File
+import airsql.operators as ops_mod
+from airsql.decorators import sql
+from airsql.file import MINIJINJA_ENV, File, render_sql_template, resolve_sql_path
+from airsql.operators import BaseSQLOperator, SQLAppendOperator
+from airsql.table import Table
 
 
-class TestFile:
-    def test_render_with_template_source_fix(self) -> None:
-        """Test that File.render() works correctly without using template.source."""
-        # Create a temporary SQL file with Jinja templating
-        with tempfile.NamedTemporaryFile(
-            encoding='utf-8', mode='w', suffix='.sql', delete=False
-        ) as f:
-            f.write('SELECT * FROM {{ table_name }} WHERE id = {{ id }}')
-            temp_file_path = f.name
+class TestFileResolutionAndRendering:
+    """Verify File path lookup and single-pass Jinja rendering."""
 
-        try:
-            # Create File object with absolute path
-            file_obj = File(temp_file_path)
+    def test_single_pass_preserves_unrendered_jinja_when_no_vars(self) -> None:
+        raw = "SELECT * FROM tbl WHERE ds = '{{ ds }}' AND tag = '<tag>'"
+        assert render_sql_template(raw, None) == raw
+        assert render_sql_template(raw, {}) == raw
 
-            # Render with context
-            rendered = file_obj.render({'table_name': 'users', 'id': 123})
+    def test_single_pass_renders_without_html_escaping(self) -> None:
+        raw = "SELECT * FROM {{ table }} WHERE created > '{{ ds }}' AND name = '{{ name }}'"
+        rendered = render_sql_template(
+            raw, {'table': 'public.orders', 'ds': '2026-01-15', 'name': "O'Brien"}
+        )
+        assert (
+            rendered
+            == "SELECT * FROM public.orders WHERE created > '2026-01-15' AND name = 'O'Brien'"
+        )
 
-            # Should render correctly
-            assert rendered == 'SELECT * FROM users WHERE id = 123'
-        finally:
-            # Cleanup
-            Path(temp_file_path).unlink()
+    def test_file_relative_path_and_variable_merging(self, tmp_path: Path) -> None:
+        sql_file = tmp_path / 'query.sql'
+        sql_file.write_text(
+            "SELECT * FROM {{ schema }}.events WHERE ds = '{{ ds }}' AND env = '{{ env }}'",
+            encoding='utf-8',
+        )
 
-    def test_render_without_context(self) -> None:
-        """Test that File.render() works without context variables."""
-        # Create a temporary SQL file without Jinja templating
-        with tempfile.NamedTemporaryFile(
-            encoding='utf-8', mode='w', suffix='.sql', delete=False
-        ) as f:
-            f.write('SELECT * FROM users WHERE id = 123')
-            temp_file_path = f.name
+        f = File(
+            'query.sql',
+            variables={'schema': 'raw', 'env': 'dev', 'ds': '2026-01-01'},
+            base_path=tmp_path,
+        )
+        assert f.full_path == sql_file
+        assert (
+            f.render()
+            == "SELECT * FROM raw.events WHERE ds = '2026-01-01' AND env = 'dev'"
+        )
+        assert (
+            f.render(context={'ds': '2026-01-15', 'env': 'prod'})
+            == "SELECT * FROM raw.events WHERE ds = '2026-01-15' AND env = 'prod'"
+        )
 
-        try:
-            # Create File object with absolute path
-            file_obj = File(temp_file_path)
+    def test_resolve_sql_path_missing_raises(self, tmp_path: Path) -> None:
+        with pytest.raises(FileNotFoundError, match='SQL file not found'):
+            resolve_sql_path('does_not_exist.sql', base_path=tmp_path)
 
-            # Render without context
-            rendered = file_obj.render()
+    def test_file_variables_merged_inside_sql_decorator(
+        self, tmp_path: Path, conn_registry: dict[str, str]
+    ) -> None:
+        sql_file = tmp_path / 'q.sql'
+        sql_file.write_text(
+            "SELECT * FROM {{ src_tbl }} WHERE region = '{{ region }}' AND ds = '{{ ds }}'",
+            encoding='utf-8',
+        )
+        dst = Table(conn_id='postgres_conn', table_name='public.out')
 
-            # Should return the original content
-            assert rendered == 'SELECT * FROM users WHERE id = 123'
-        finally:
-            # Cleanup
-            Path(temp_file_path).unlink()
+        @sql.append(output_table=dst, source_conn='postgres_conn', region='latam')
+        def load_events(ds: str = '2026-01-10') -> File:
+            return File(
+                'q.sql',
+                variables={'src_tbl': 'raw.events', 'region': 'us'},
+                base_path=tmp_path,
+            )
 
-    def test_render_with_variables(self) -> None:
-        """Test that File.render() works with variables provided at initialization."""
-        # Create a temporary SQL file with Jinja templating
-        with tempfile.NamedTemporaryFile(
-            encoding='utf-8', mode='w', suffix='.sql', delete=False
-        ) as f:
-            f.write('SELECT * FROM {{ table_name }} WHERE id = {{ id }}')
-            temp_file_path = f.name
+        op = load_events()
+        assert op.template_vars['src_tbl'] == 'raw.events'
+        assert op.template_vars['region'] == 'latam'
+        assert op.template_vars['ds'] == '2026-01-10'
 
-        try:
-            # Create File object with absolute path and variables
-            file_obj = File(temp_file_path, variables={'id': 456})
+        op.render_template_fields({'ds': '2026-01-10'})
+        assert (
+            op.sql
+            == "SELECT * FROM raw.events WHERE region = 'latam' AND ds = '2026-01-10'"
+        )
 
-            # Render with additional context
-            rendered = file_obj.render({'table_name': 'orders'})
+    def test_minijinja_normalizes_table_path_dates_and_containers(
+        self, tmp_path: Path
+    ) -> None:
+        src = Table(conn_id='postgres_conn', table_name='public.orders')
+        sql_path = tmp_path / 'sub' / 'q.sql'
+        raw = (
+            'SELECT {{ table }} AS tbl, '
+            "'{{ path }}' AS p, "
+            "'{{ run_date }}' AS d, "
+            "'{{ run_dt }}' AS dt, "
+            '{{ flags[1] }} AS flag, '
+            '{{ tags | sort | join(",") }} AS tags, '
+            '{{ pair.0 }}-{{ pair.1 }} AS pair'
+        )
+        rendered = render_sql_template(
+            raw,
+            {
+                'table': src,
+                'path': sql_path,
+                'run_date': date(2026, 1, 15),
+                'run_dt': datetime(2026, 1, 15, 8, 30, tzinfo=UTC),
+                'flags': {1: True},
+                'tags': {'b', 'a'},
+                'pair': ('x', 2),
+            },
+        )
+        assert f"'{sql_path}'" in rendered
+        assert 'SELECT public.orders AS tbl' in rendered
+        assert "'2026-01-15' AS d" in rendered
+        assert "'2026-01-15 08:30:00+00:00' AS dt" in rendered
+        assert 'True AS flag' in rendered
+        assert 'a,b AS tags' in rendered
+        assert 'x-2 AS pair' in rendered
 
-            # Should render correctly combining variables and context
-            assert rendered == 'SELECT * FROM orders WHERE id = 456'
-        finally:
-            # Cleanup
-            Path(temp_file_path).unlink()
+    def test_minijinja_control_flow_filters_and_no_html_escaping(self) -> None:
+        raw = (
+            '{% if include_where %}'
+            'SELECT \'{{ label | default("anon") }}\' AS lbl, '
+            "'{{ tag }}' AS t, "
+            '\'{{ ds | replace("-", "") }}\' AS ymd '
+            'FROM tbl WHERE id IN ('
+            '{% for item in items %}{{ item }}{% if not loop.last %}, {% endif %}{% endfor %}'
+            ')'
+            '{% endif %}'
+        )
+        rendered = render_sql_template(
+            raw,
+            {
+                'include_where': True,
+                'tag': "<tag> & O'Brien",
+                'ds': '2026-01-15',
+                'items': [10, 20, 30],
+            },
+        )
+        assert (
+            rendered
+            == "SELECT 'anon' AS lbl, '<tag> & O'Brien' AS t, '20260115' AS ymd FROM tbl WHERE id IN (10, 20, 30)"
+        )
 
-    def test_file_not_found(self) -> None:
-        """Test that File.render() raises FileNotFoundError for non-existent files."""
-        file_obj = File('nonexistent.sql')
+    def test_operator_minijinja_and_dag_env_and_no_jinja2_references(self) -> None:
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        standalone = SQLAppendOperator(
+            task_id='standalone_op',
+            sql=(
+                "SELECT '{{ task.entidade }}' AS ent, "
+                '\'{{ ds | replace("-", "") }}\' AS ds_nodash, '
+                "'{{ params.name }}' AS name, "
+                "'{{ params.tag }}' AS tag"
+            ),
+            output_table=dst,
+            source_conn='postgres_conn',
+            entidade='orders',
+        )
+        standalone.render_template_fields({
+            'task': standalone,
+            'ds': '2026-01-15',
+            'params': {'name': "O'Brien", 'tag': '<tag>'},
+        })
+        assert (
+            standalone.sql
+            == "SELECT 'orders' AS ent, '20260115' AS ds_nodash, 'O'Brien' AS name, '<tag>' AS tag"
+        )
 
-        with pytest.raises(FileNotFoundError):
-            file_obj.render()
+        with DAG(
+            dag_id='dag_custom_filter',
+            schedule=None,
+            start_date=datetime(2026, 1, 1, tzinfo=UTC),
+            user_defined_filters={'shout': str.upper},
+        ):
+            dag_op = SQLAppendOperator(
+                task_id='dag_op',
+                sql="SELECT '{{ name | shout }}' AS name",
+                output_table=dst,
+                source_conn='postgres_conn',
+            )
+        dag_op.render_template_fields({'name': 'airsql'})
+        assert dag_op.sql == "SELECT 'AIRSQL' AS name"
+
+        custom_env = SimpleNamespace(
+            from_string=lambda s: SimpleNamespace(render=lambda ctx: f'{s}:{ctx["v"]}')
+        )
+        explicit_op = SQLAppendOperator(
+            task_id='explicit_env_op',
+            sql='Q',
+            output_table=dst,
+            source_conn='postgres_conn',
+        )
+        explicit_op.render_template_fields({'v': 'ok'}, jinja_env=custom_env)
+        assert explicit_op.sql == 'Q:ok'
+
+        root = Path(__file__).resolve().parents[1]
+        for rel_path in ('src/airsql/file.py', 'src/airsql/operators.py'):
+            source = (root / rel_path).read_text(encoding='utf-8')
+            assert 'jinja2' not in source
+
+    def test_native_table_str_and_attributes_in_file_and_base_operator(
+        self, tmp_path: Path
+    ) -> None:
+        tbl = Table(conn_id='postgres_conn', table_name='public.orders')
+        sql_file = tmp_path / 'table_attrs.sql'
+        sql_file.write_text(
+            "SELECT * FROM {{ tbl }} WHERE meta = '{{ tbl.conn_id }}:{{ tbl.table_name }}'",
+            encoding='utf-8',
+        )
+
+        f = File('table_attrs.sql', variables={'tbl': tbl}, base_path=tmp_path)
+        assert (
+            f.render()
+            == "SELECT * FROM public.orders WHERE meta = 'postgres_conn:public.orders'"
+        )
+
+        bq_tbl = Table(conn_id='bigquery_conn', table_name='ds.events', project='p1')
+        op = BaseSQLOperator(
+            task_id='base_tbl_render',
+            sql="SELECT * FROM {{ tbl }} WHERE meta = '{{ tbl.conn_id }}:{{ tbl.table_name }}'",
+            source_conn='bigquery_conn',
+            template_vars={'tbl': bq_tbl},
+        )
+        op.render_template_fields({})
+        assert (
+            op.sql
+            == "SELECT * FROM `p1.ds.events` WHERE meta = 'bigquery_conn:ds.events'"
+        )
+
+    def test_strict_shared_minijinja_rejects_undefined_and_preserves_empty_passthrough(
+        self,
+    ) -> None:
+        assert not hasattr(ops_mod, '_MINIJINJA_ENV')
+        assert MINIJINJA_ENV.undefined_behavior == 'strict'
+
+        # Empty variables/context preserves Airflow-templated strings untouched
+        raw = "SELECT * FROM tbl WHERE ds = '{{ ds }}'"
+        assert render_sql_template(raw, None) == raw
+        assert render_sql_template(raw, {}) == raw
+
+        standalone = BaseSQLOperator(
+            task_id='empty_ctx', sql=raw, source_conn='postgres_conn'
+        )
+        standalone.render_template_fields({})
+        assert standalone.sql == raw
+
+        # Non-empty variables raise TemplateError on undefined variable
+        with pytest.raises(minijinja.TemplateError, match='missing_var'):
+            render_sql_template('SELECT {{ missing_var }}', {'present': 1})
+
+        bad_op = BaseSQLOperator(
+            task_id='bad_var',
+            sql='SELECT {{ typo_var }}',
+            source_conn='postgres_conn',
+        )
+        with pytest.raises(minijinja.TemplateError, match='typo_var'):
+            bad_op.render_template_fields({'ds': '2026-01-15'})

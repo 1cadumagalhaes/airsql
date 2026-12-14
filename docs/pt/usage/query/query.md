@@ -1,0 +1,189 @@
+---
+description: "@sql.query cria uma tabela de destino a partir de uma consulta — sem DDL para escrever, sem boilerplate de operador."
+---
+
+# Consulta para Tabela
+
+O decorator `@sql.query` e o `SQLQueryOperator` executam SQL e gravam os resultados em uma tabela de destino.
+
+## Uso com Operador
+
+```python
+from airsql.operators import SQLQueryOperator
+from airsql import Table
+
+query_task = SQLQueryOperator(
+    task_id='create_daily_report',
+    sql='SELECT DATE(created_at) as date, COUNT(*) as total FROM orders GROUP BY 1',
+    output_table=Table(conn_id='postgres_conn', table_name='reports.daily_summary'),
+    source_conn='postgres_conn',
+    pre_truncate=False,
+)
+
+query_task.execute(context)
+```
+
+### Parâmetros
+
+| Parâmetro | Tipo | Obrigatório | Descrição |
+|-----------|------|-------------|-----------|
+| `task_id` | `str` | Sim | Identificador único da task |
+| `sql` | `str` | Sim | Consulta SQL a ser executada |
+| `output_table` | `Table` | Sim | Referência da tabela de destino |
+| `source_conn` | `str` | Sim | ID de conexão do banco de dados de origem |
+| `dry_run` | `bool` | Não | Se True, simula sem gravar |
+| `pre_truncate` | `bool` | Não | Se True, trunca o destino antes de gravar |
+| `dynamic_params` | `dict` | Não | Parâmetros para mapeamento dinâmico de tasks |
+
+## Uso com Decorator
+
+```python
+from airsql import sql, Table
+
+
+@sql.query(
+    output_table=Table(conn_id='postgres_conn', table_name='reports.daily_summary'),
+    source_conn='postgres_conn',
+)
+def create_daily_report():
+    return """
+    SELECT DATE(created_at) as date, SUM(amount) as total
+    FROM orders
+    GROUP BY DATE(created_at)
+    """
+
+
+report_task = create_daily_report()
+```
+
+### Parâmetros
+
+| Parâmetro | Tipo | Obrigatório | Descrição |
+|-----------|------|-------------|-----------|
+| `output_table` | `Table` | Sim | Referência da tabela de destino |
+| `source_conn` | `str` | Sim | ID de conexão do banco de dados de origem |
+| `sql_file` | `str` | Não | Caminho para o arquivo SQL |
+| `dry_run` | `bool` | Não | Se True, simula sem gravar |
+| `pre_truncate` | `bool` | Não | Se True, trunca antes de gravar |
+| `**template_vars` | `Any` | Não | Variáveis passadas para o template Jinja |
+
+## Exemplos
+
+### Consulta Básica
+
+```python
+from airsql import sql, Table
+
+
+@sql.query(
+    output_table=Table(conn_id='postgres_conn', table_name='analytics.user_stats'),
+    source_conn='postgres_conn',
+)
+def get_user_statistics():
+    return """
+    SELECT 
+        u.id,
+        u.name,
+        COUNT(o.id) as order_count,
+        SUM(o.amount) as total_spent
+    FROM users u
+    LEFT JOIN orders o ON u.id = o.user_id
+    GROUP BY u.id, u.name
+    """
+```
+
+### Consulta com Referências a Tabelas
+
+```python
+@sql.query(
+    output_table=Table(conn_id='postgres_conn', table_name='reports.cross_db_analysis'),
+    source_conn='postgres_conn',
+)
+def analyze_cross_source(users_table, orders_table):
+    return """
+    SELECT 
+        u.id,
+        u.name,
+        COUNT(o.id) as order_count
+    FROM {{ users_table }} u
+    LEFT JOIN {{ orders_table }} o ON u.id = o.user_id
+    GROUP BY u.id, u.name
+    """
+
+
+task = analyze_cross_source(
+    users_table=Table(conn_id='postgres_conn', table_name='public.users'),
+    orders_table=Table(conn_id='bigquery_conn', table_name='analytics.orders'),
+)
+```
+
+### Usando Arquivos SQL
+
+```python
+@sql.query(
+    output_table=Table(conn_id='postgres_conn', table_name='reports.monthly_summary'),
+    source_conn='postgres_conn',
+    sql_file='queries/monthly_report.sql',
+)
+def monthly_report(start_date, end_date):
+    pass
+```
+
+### Pré-Truncate Antes de Gravar
+
+```python
+@sql.query(
+    output_table=Table(conn_id='postgres_conn', table_name='cache.user_cache'),
+    source_conn='postgres_conn',
+    pre_truncate=True,
+)
+def refresh_user_cache():
+    return """
+    SELECT id, name, email, last_login
+    FROM users 
+    WHERE last_login > CURRENT_DATE - INTERVAL '30 days'
+    """
+```
+
+### Modo Dry Run
+
+```python
+@sql.query(
+    output_table=Table(conn_id='postgres_conn', table_name='reports.test_report'),
+    source_conn='postgres_conn',
+    dry_run=True,
+)
+def test_query():
+    return 'SELECT * FROM large_table LIMIT 1000000'
+```
+
+### Templates Jinja
+
+```python
+@sql.query(
+    output_table=Table(conn_id='postgres_conn', table_name='reports.custom_report'),
+    source_conn='postgres_conn',
+    region='us-west',
+)
+def custom_report(date_filter, status_filter):
+    return """
+    SELECT *
+    FROM orders 
+    WHERE created_at >= '{{ date_filter }}'
+      AND status = '{{ status_filter }}'
+      AND region = '{{ region }}'
+    """
+```
+
+## Comportamento
+
+1. Executa a consulta SQL contra o banco de dados de origem
+2. Carrega os resultados em um DataFrame pandas
+3. Grava o DataFrame na tabela de saída usando o modo append
+4. Retorna a referência da tabela como string
+
+## Operações Relacionadas
+
+- [`@sql.append`](append.md) - Adicionar a uma tabela existente (sem truncar)
+- [`@sql.replace`](replace.md) - Substituir todo o conteúdo da tabela
+- [`@sql.truncate`](truncate.md) - Truncar preservando a estrutura da tabela

@@ -22,7 +22,7 @@ df = pd.DataFrame({
 load_task = DataFrameLoadOperator(
     task_id='load_dataframe',
     dataframe=df,
-    output_table=Table('postgres_conn', 'staging.loaded_data'),
+    output_table=Table(conn_id='postgres_conn', table_name='staging.loaded_data'),
     if_exists='replace',
 )
 
@@ -51,7 +51,8 @@ import pandas as pd
 
 
 @sql.load_dataframe(
-    output_table=Table('postgres_conn', 'analytics.user_summary'), if_exists='replace'
+    output_table=Table(conn_id='postgres_conn', table_name='analytics.user_summary'),
+    if_exists='replace',
 )
 def create_user_summary():
     return pd.DataFrame({
@@ -72,7 +73,9 @@ import pandas as pd
 df = pd.DataFrame({'id': [1, 2], 'value': [10, 20]})
 
 
-@sql.load_dataframe(output_table=Table('postgres_conn', 'staging.data'), dataframe=df)
+@sql.load_dataframe(
+    output_table=Table(conn_id='postgres_conn', table_name='staging.data'), dataframe=df
+)
 def load_existing_data():
     pass
 ```
@@ -83,7 +86,8 @@ def load_existing_data():
 
 ```python
 @sql.load_dataframe(
-    output_table=Table('postgres_conn', 'reports.summary'), if_exists='replace'
+    output_table=Table(conn_id='postgres_conn', table_name='reports.summary'),
+    if_exists='replace',
 )
 def generate_summary():
     return pd.DataFrame({
@@ -96,7 +100,8 @@ def generate_summary():
 
 ```python
 @sql.load_dataframe(
-    output_table=Table('postgres_conn', 'staging.events'), if_exists='append'
+    output_table=Table(conn_id='postgres_conn', table_name='staging.events'),
+    if_exists='append',
 )
 def add_events():
     return pd.DataFrame({
@@ -110,7 +115,7 @@ def add_events():
 
 ```python
 @sql.load_dataframe(
-    output_table=Table('postgres_conn', 'audit.changes'),
+    output_table=Table(conn_id='postgres_conn', table_name='audit.changes'),
     if_exists='append',
     timestamp_column='loaded_at',
 )
@@ -122,7 +127,9 @@ def track_changes():
 
 ```python
 @sql.load_dataframe(
-    output_table=Table('postgres_conn', 'test.data'), if_exists='replace', dry_run=True
+    output_table=Table(conn_id='postgres_conn', table_name='test.data'),
+    if_exists='replace',
+    dry_run=True,
 )
 def test_load():
     return pd.DataFrame({'col': [1, 2, 3]})
@@ -140,7 +147,7 @@ def test_load():
 ## Temporary Tables
 
 ```python
-temp_table = Table('postgres_conn', 'temp.staging', temporary=True)
+temp_table = Table(conn_id='postgres_conn', table_name='temp.staging', temporary=True)
 
 
 @sql.load_dataframe(output_table=temp_table, if_exists='replace')

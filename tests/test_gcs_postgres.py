@@ -1,912 +1,1148 @@
-import json
-from unittest.mock import MagicMock, patch
+"""Unit tests for GCSToPostgresOperator and load_gcs_to_postgres."""
 
-import pandas as pd
+from __future__ import annotations
+
+import datetime
+import io
+import sys
+from decimal import Decimal
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
+from airflow.sdk import Asset
 
+from airsql import modes
+from airsql.table import Table
+from airsql.transfers import _common as cmn
+from airsql.transfers._pg_copy import (
+    _csv_has_data_rows,
+    _part_bounds,
+    _partition_name,
+    load_gcs_to_postgres,
+)
 from airsql.transfers.gcs_postgres import GCSToPostgresOperator
+from tests.conftest import FakeGCSHook, FakePGConn, FakePostgresHook
 
 
-class TestDetectJsonColumns:
-    def test_detect_json_columns_returns_json_columns(self):
-        mock_hook = MagicMock()
-        mock_hook.get_records.return_value = [('metadata',), ('config',)]
-
-        result = GCSToPostgresOperator._detect_json_columns(
-            mock_hook, 'public', 'test_table'
-        )
-
-        assert result == {'metadata', 'config'}
-
-    def test_detect_json_columns_returns_empty_set_when_no_json_columns(self):
-        mock_hook = MagicMock()
-        mock_hook.get_records.return_value = []
-
-        result = GCSToPostgresOperator._detect_json_columns(
-            mock_hook, 'public', 'test_table'
-        )
-
-        assert result == set()
-
-    def test_detect_json_columns_handles_exception(self):
-        mock_hook = MagicMock()
-        mock_hook.get_records.side_effect = Exception('DB error')
-
-        result = GCSToPostgresOperator._detect_json_columns(
-            mock_hook, 'public', 'test_table'
-        )
-
-        assert result == set()
+def _parquet_bytes(table: pa.Table) -> bytes:
+    buf = io.BytesIO()
+    pq.write_table(table, buf)
+    return buf.getvalue()
 
 
-class TestFixJsonQuoting:
-    def test_fix_json_quoting_converts_single_quotes_to_double(self):
-        df = pd.DataFrame({
-            'id': [1, 2],
-            'metadata': ["{'key': 'value'}", "{'name': 'test', 'count': 1}"],
-        })
+class TestGCSToPostgresContracts:
+    """Verify defaults, format checks, mutually exclusive strategies, and dry_run."""
 
-        result = GCSToPostgresOperator._fix_json_quoting(df, {'metadata'})
+    def test_bq_to_pg_type_map_maps_int64_and_integer_to_bigint(self) -> None:
+        assert cmn.BQ_TO_PG_TYPE_MAP['INT64'] == 'BIGINT'
+        assert cmn.BQ_TO_PG_TYPE_MAP['INTEGER'] == 'BIGINT'
 
-        assert result['metadata'][0] == '{"key": "value"}'
-        assert result['metadata'][1] == '{"name": "test", "count": 1}'
-
-    def test_fix_json_quoting_handles_nested_structures(self):
-        df = pd.DataFrame({
-            'id': [1],
-            'config': ["{'nested': {'deep': 'value'}}"],
-        })
-
-        result = GCSToPostgresOperator._fix_json_quoting(df, {'config'})
-
-        assert result['config'][0] == '{"nested": {"deep": "value"}}'
-
-    def test_fix_json_quoting_handles_lists(self):
-        df = pd.DataFrame({
-            'id': [1],
-            'items': ["['a', 'b', 'c']"],
-        })
-
-        result = GCSToPostgresOperator._fix_json_quoting(df, {'items'})
-
-        assert result['items'][0] == '["a", "b", "c"]'
-
-    def test_fix_json_quoting_handles_null_values(self):
-        df = pd.DataFrame({
-            'id': [1, 2],
-            'metadata': [None, "{'key': 'value'}"],
-        })
-
-        result = GCSToPostgresOperator._fix_json_quoting(df, {'metadata'})
-
-        assert pd.isna(result['metadata'][0])
-        assert result['metadata'][1] == '{"key": "value"}'
-
-    def test_fix_json_quoting_handles_nan_values(self):
-        df = pd.DataFrame({
-            'id': [1, 2],
-            'metadata': [float('nan'), "{'key': 'value'}"],
-        })
-
-        result = GCSToPostgresOperator._fix_json_quoting(df, {'metadata'})
-
-        assert pd.isna(result['metadata'][0])
-        assert result['metadata'][1] == '{"key": "value"}'
-
-    def test_fix_json_quoting_leaves_valid_json_unchanged(self):
-        df = pd.DataFrame({
-            'id': [1],
-            'metadata': ['{"already": "valid"}'],
-        })
-
-        result = GCSToPostgresOperator._fix_json_quoting(df, {'metadata'})
-
-        assert result['metadata'][0] == '{"already": "valid"}'
-
-    def test_fix_json_quoting_handles_mixed_types(self):
-        df = pd.DataFrame({
-            'id': [1, 2, 3],
-            'metadata': [
-                "{'key': 'value'}",
-                'plain string',
-                '123',
-            ],
-        })
-
-        result = GCSToPostgresOperator._fix_json_quoting(df, {'metadata'})
-
-        assert result['metadata'][0] == '{"key": "value"}'
-        assert result['metadata'][1] == 'plain string'
-        assert result['metadata'][2] == '123'
-
-    def test_fix_json_quoting_ignores_non_json_columns(self):
-        df = pd.DataFrame({
-            'id': [1],
-            'name': ["{'this': 'looks like json'}"],
-            'metadata': ["{'actual': 'json'}"],
-        })
-
-        result = GCSToPostgresOperator._fix_json_quoting(df, {'metadata'})
-
-        assert result['name'][0] == "{'this': 'looks like json'}"
-        assert result['metadata'][0] == '{"actual": "json"}'
-
-    def test_fix_json_quoting_handles_missing_column(self):
-        df = pd.DataFrame({
-            'id': [1],
-            'name': ['test'],
-        })
-
-        result = GCSToPostgresOperator._fix_json_quoting(df, {'nonexistent'})
-
-        assert 'name' in result.columns
-        assert result['name'][0] == 'test'
-
-    def test_fix_json_quoting_handles_complex_nested_json(self):
-        df = pd.DataFrame({
-            'id': [1],
-            'data': ["{'outer': {'inner': ['a', 'b']}, 'nums': [1, 2, 3]}"],
-        })
-
-        result = GCSToPostgresOperator._fix_json_quoting(df, {'data'})
-
-        parsed = json.loads(result['data'][0])
-        assert parsed == {'outer': {'inner': ['a', 'b']}, 'nums': [1, 2, 3]}
-
-
-class TestTableExists:
-    def test_table_exists_returns_true(self):
-        mock_hook = MagicMock()
-        mock_hook.get_records.return_value = [(True,)]
-
-        result = GCSToPostgresOperator._table_exists(mock_hook, 'public', 'test_table')
-
-        assert result is True
-
-    def test_table_exists_returns_false(self):
-        mock_hook = MagicMock()
-        mock_hook.get_records.return_value = [(False,)]
-
-        result = GCSToPostgresOperator._table_exists(mock_hook, 'public', 'test_table')
-
-        assert result is False
-
-    def test_table_exists_handles_empty_result(self):
-        mock_hook = MagicMock()
-        mock_hook.get_records.return_value = []
-
-        result = GCSToPostgresOperator._table_exists(mock_hook, 'public', 'test_table')
-
-        assert result is False
-
-
-class TestCreateIfEmptyParameter:
-    def test_create_if_empty_default_is_false(self):
+    def test_grant_table_privileges_defaults_to_false(self) -> None:
         op = GCSToPostgresOperator(
-            task_id='test_task',
-            target_table_name='public.test_table',
-            bucket_name='test-bucket',
-            object_name='test.jsonl',
-            postgres_conn_id='postgres',
-            gcp_conn_id='gcp',
+            task_id='load_gcs',
+            target_table_name='public.dst',
+            bucket_name='my-bucket',
+            object_name='data.parquet',
+            postgres_conn_id='postgres_conn',
         )
-        assert op.create_if_empty is False
+        assert op.grant_table_privileges is False
 
-    def test_create_if_empty_can_be_set(self):
+    def test_avro_format_raises_value_error(self) -> None:
+        with pytest.raises(ValueError, match=r"Unsupported format 'data\.avro'"):
+            cmn.detect_file_format('data.avro')
+
+        pg_hook = FakePostgresHook()
+        gcs_hook = FakeGCSHook()
+        with pytest.raises(ValueError, match=r"Unsupported format 'data\.avro'"):
+            load_gcs_to_postgres(
+                cast('Any', pg_hook),
+                cast('Any', gcs_hook),
+                'public.dst',
+                'my-bucket',
+                'data.avro',
+                modes.LoadAppend(),
+                modes.RequireExisting(),
+            )
+
+    @pytest.mark.parametrize(
+        'bad_kwargs',
+        [
+            {'replace': True, 'conflict_columns': ['id']},
+            {'replace': True, 'partition_column': 'dt'},
+            {'replace': True, 'delete_where': "dt = '2026-01-01'"},
+            {'conflict_columns': ['id'], 'partition_column': 'dt'},
+            {'partition_column': 'dt', 'delete_where': "dt = '2026-01-01'"},
+            {'update_where': 'EXCLUDED.v > target.v'},
+        ],
+    )
+    def test_mutually_exclusive_strategies_raise_at_init(
+        self, bad_kwargs: dict[str, Any]
+    ) -> None:
+        with pytest.raises(ValueError):
+            GCSToPostgresOperator(
+                task_id='bad_strat',
+                target_table_name='public.dst',
+                bucket_name='my-bucket',
+                object_name='data.parquet',
+                postgres_conn_id='postgres_conn',
+                **bad_kwargs,
+            )
+
+    def test_dry_run_exits_before_pg_or_gcs_io(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            'airsql.transfers._pg_copy.PostgresHook',
+            lambda *a, **kw: pytest.fail(
+                'PostgresHook must not be constructed in dry_run'
+            ),
+        )
+        monkeypatch.setattr(
+            'airsql.transfers._pg_copy.GCSHook',
+            lambda *a, **kw: pytest.fail('GCSHook must not be constructed in dry_run'),
+        )
         op = GCSToPostgresOperator(
-            task_id='test_task',
-            target_table_name='public.test_table',
-            bucket_name='test-bucket',
-            object_name='test.jsonl',
-            postgres_conn_id='postgres',
-            gcp_conn_id='gcp',
-            create_if_empty=True,
+            task_id='dry_load',
+            target_table_name='public.dst',
+            bucket_name='my-bucket',
+            object_name='data.parquet',
+            postgres_conn_id='postgres_conn',
+            dry_run=True,
         )
-        assert op.create_if_empty is True
+        assert op.execute({}) == 'public.dst'
 
+        summary = load_gcs_to_postgres(
+            'postgres_conn',
+            'google_cloud_default',
+            'public.dst',
+            'my-bucket',
+            'data.parquet',
+            modes.LoadAppend(),
+            modes.RequireExisting(),
+            dry_run=True,
+        )
+        assert summary.dry_run is True
+        assert summary.rows_loaded == 0
 
-class TestPostgresTypeResolution:
-    def test_resolve_postgres_column_type_prefers_explicit_override(self):
+    def test_emits_inlets_outlets_and_openlineage_facets(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test_table',
-            bucket_name='test-bucket',
-            object_name='test.jsonl',
-            postgres_conn_id='postgres',
-            gcp_conn_id='gcp',
-            source_schema={'followers_count': 'INT64'},
-            postgres_type_overrides={'followers_count': 'NUMERIC(20,0)'},
+            task_id='load_gcs_assets',
+            target_table_name='public.users',
+            bucket_name='my-bucket',
+            object_name='path/users.parquet',
+            postgres_conn_id='postgres_conn',
+        )
+        expected_table_asset = Table(
+            conn_id='postgres_conn', table_name='public.users', db_type='postgres'
+        ).as_asset()
+        assert op.inlets == [Asset(uri='gs://my-bucket/path/users.parquet')]
+        assert op.outlets == [expected_table_asset]
+        assert op.get_openlineage_facets_on_start() is None
+        assert op.get_openlineage_facets_on_complete() is None
+
+        class FakeDataset:
+            def __init__(
+                self, namespace: str, name: str, facets: dict[str, Any] | None = None
+            ) -> None:
+                self.namespace = namespace
+                self.name = name
+                self.facets = facets or {}
+
+        class FakeOperatorLineage:
+            def __init__(self, inputs: list[Any], outputs: list[Any]) -> None:
+                self.inputs = inputs
+                self.outputs = outputs
+
+        monkeypatch.setitem(sys.modules, 'openlineage', SimpleNamespace())
+        monkeypatch.setitem(sys.modules, 'openlineage.client', SimpleNamespace())
+        monkeypatch.setitem(
+            sys.modules,
+            'openlineage.client.event_v2',
+            SimpleNamespace(Dataset=FakeDataset),
+        )
+        monkeypatch.setitem(
+            sys.modules, 'airflow.providers.openlineage', SimpleNamespace()
+        )
+        monkeypatch.setitem(
+            sys.modules, 'airflow.providers.openlineage.extractors', SimpleNamespace()
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            'airflow.providers.openlineage.extractors.base',
+            SimpleNamespace(OperatorLineage=FakeOperatorLineage),
         )
 
-        assert (
-            op._resolve_postgres_column_type('followers_count', default='TEXT')
-            == 'NUMERIC(20,0)'
+        on_start = cast('FakeOperatorLineage', op.get_openlineage_facets_on_start())
+        on_complete = cast(
+            'FakeOperatorLineage', op.get_openlineage_facets_on_complete(object())
+        )
+        assert isinstance(on_start, FakeOperatorLineage)
+        assert isinstance(on_complete, FakeOperatorLineage)
+        assert (on_start.inputs[0].namespace, on_start.inputs[0].name) == (
+            'gs://my-bucket',
+            'path/users.parquet',
+        )
+        assert (on_start.outputs[0].namespace, on_start.outputs[0].name) == (
+            'airsql://postgres/postgres_conn',
+            'public.users',
         )
 
-    def test_resolve_postgres_column_type_uses_bq_mapping_before_fallback(self):
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test_table',
-            bucket_name='test-bucket',
-            object_name='test.jsonl',
-            postgres_conn_id='postgres',
-            gcp_conn_id='gcp',
-            source_schema={'followers_count': 'INT64'},
+    def test_emit_asset_false_and_preserves_explicit_inlets_outlets(self) -> None:
+        disabled = GCSToPostgresOperator(
+            task_id='no_assets',
+            target_table_name='public.users',
+            bucket_name='my-bucket',
+            object_name='users.parquet',
+            postgres_conn_id='postgres_conn',
+            emit_asset=False,
+        )
+        assert disabled.inlets == []
+        assert disabled.outlets == []
+
+        custom_in = [Asset(uri='gs://custom/in.parquet')]
+        custom_out = [Asset(uri='airsql://postgres/other/public.custom')]
+        preserved = GCSToPostgresOperator(
+            task_id='custom_assets',
+            target_table_name='public.users',
+            bucket_name='my-bucket',
+            object_name='users.parquet',
+            postgres_conn_id='postgres_conn',
+            inlets=custom_in,
+            outlets=custom_out,
+        )
+        assert preserved.inlets == custom_in
+        assert preserved.outlets == custom_out
+
+
+class TestGCSToPostgresExecution:
+    """Verify Parquet/CSV COPY loading, upsert, and grant_table_privileges=False."""
+
+    def test_loads_parquet_via_copy_without_grant_by_default(self) -> None:
+        tbl = pa.table({'id': [1, 2], 'name': ['a', 'b']})
+        gcs = FakeGCSHook()
+        gcs.store[('my-bucket', 'data.parquet')] = _parquet_bytes(tbl)
+
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('id', 'int8'), ('name', 'text')]}
+            return {'rowcount': 2}
+
+        pg_conn = FakePGConn(query_handler=_handler)
+        pg_conn.copy_in_rowcount = 2
+        pg = FakePostgresHook('postgres_conn', pg_conn)
+
+        summary = load_gcs_to_postgres(
+            cast('Any', pg),
+            cast('Any', gcs),
+            'public.dst',
+            'my-bucket',
+            'data.parquet',
+            modes.LoadAppend(),
+            modes.RequireExisting(),
         )
 
-        assert op._resolve_postgres_column_type('followers_count') == 'INTEGER'
+        assert summary.rows_loaded == 2
+        sqls = [q for q, _ in pg_conn.executed]
+        assert not any('GRANT ALL PRIVILEGES' in q for q in sqls)
+        assert len(pg_conn.copy_statements) == 1
+        assert b'1,"a"\n2,"b"\n' in pg_conn.copy_in_data[0]
 
-    def test_resolve_postgres_column_type_uses_json_inference_before_text_fallback(
+    def test_csv_fallback_preserves_leading_zeros_and_jsonl_union_keys(self) -> None:
+        gcs = FakeGCSHook()
+        gcs.store[('my-bucket', 'codes.csv')] = (
+            b'code,extra_col\n007,ignored\n008,ignored\n'
+        )
+        gcs.store[('my-bucket', 'events.jsonl')] = (
+            b'{"id": 1}\n{"id": 2, "extra": "hi"}\n'
+        )
+
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('code', 'text'), ('id', 'int8'), ('extra', 'text')]}
+            return {'rowcount': 2}
+
+        pg_conn = FakePGConn(query_handler=_handler)
+        pg_conn.copy_in_rowcount = 2
+        pg = FakePostgresHook('postgres_conn', pg_conn)
+
+        load_gcs_to_postgres(
+            cast('Any', pg),
+            cast('Any', gcs),
+            'public.dst',
+            'my-bucket',
+            'codes.csv',
+            modes.LoadAppend(),
+            modes.RequireExisting(),
+        )
+        assert b'"007"\n"008"\n' in pg_conn.copy_in_data[0]
+
+        load_gcs_to_postgres(
+            cast('Any', pg),
+            cast('Any', gcs),
+            'public.dst',
+            'my-bucket',
+            'events.jsonl',
+            modes.LoadAppend(),
+            modes.RequireExisting(),
+        )
+        assert b'1,\n2,"hi"\n' in pg_conn.copy_in_data[1]
+
+    def test_pre_destructive_validation_blocks_truncate_and_delete(self) -> None:
+        gcs = FakeGCSHook()
+        bad_cols = pa.table({'unrelated': [1, 2]})
+        bad_type = pa.table({'id': pa.array([[1], [2]], type=pa.list_(pa.int64()))})
+        no_key = pa.table({'name': ['alice', 'bob']})
+        empty_tbl = pa.table({'unrelated': pa.array([], type=pa.int64())})
+        gcs.store[('bkt', 'bad_cols.parquet')] = _parquet_bytes(bad_cols)
+        gcs.store[('bkt', 'bad_type.parquet')] = _parquet_bytes(bad_type)
+        gcs.store[('bkt', 'no_key.parquet')] = _parquet_bytes(no_key)
+        gcs.store[('bkt', 'empty.parquet')] = _parquet_bytes(empty_tbl)
+
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('id', 'int8'), ('name', 'text'), ('dt', 'date')]}
+            return {'rowcount': 0}
+
+        for obj, strat in (
+            ('bad_cols.parquet', modes.LoadReplace()),
+            ('bad_type.parquet', modes.LoadDeleteInsert("dt = '2026-01-01'")),
+            ('no_key.parquet', modes.LoadUpsert(conflict_columns=('id',))),
+            ('no_key.parquet', modes.LoadPartitionSwap(column='dt')),
+        ):
+            pg_conn = FakePGConn(query_handler=_handler)
+            pg = FakePostgresHook('postgres_conn', pg_conn)
+            with pytest.raises(ValueError):
+                load_gcs_to_postgres(
+                    cast('Any', pg),
+                    cast('Any', gcs),
+                    'public.dst',
+                    'bkt',
+                    obj,
+                    strat,
+                    modes.RequireExisting(),
+                )
+            sqls = [q for q, _ in pg_conn.executed]
+            assert not any('TRUNCATE' in q for q in sqls)
+            assert not any('DELETE FROM' in q for q in sqls)
+            assert not any('CREATE TEMP TABLE' in q for q in sqls)
+
+        # Empty incoming file preserves no-op behavior without TRUNCATE
+        pg_conn = FakePGConn(query_handler=_handler)
+        pg = FakePostgresHook('postgres_conn', pg_conn)
+        summary = load_gcs_to_postgres(
+            cast('Any', pg),
+            cast('Any', gcs),
+            'public.dst',
+            'bkt',
+            'empty.parquet',
+            modes.LoadReplace(),
+            modes.RequireExisting(),
+        )
+        assert summary.rows_loaded == 0
+        assert not any('TRUNCATE' in q for q, _ in pg_conn.executed)
+
+    def test_wildcard_inspect_skips_empty_and_header_only_shards(self) -> None:
+        gcs = FakeGCSHook()
+        gcs.store[('bkt', 'csv/part-000.csv')] = b'id,name\n'
+        gcs.store[('bkt', 'csv/part-001.csv')] = b'id,name\n1,alice\n'
+        gcs.store[('bkt', 'pq/part-000.parquet')] = _parquet_bytes(
+            pa.table({
+                'id': pa.array([], type=pa.int64()),
+                'name': pa.array([], type=pa.string()),
+            })
+        )
+        gcs.store[('bkt', 'pq/part-001.parquet')] = _parquet_bytes(
+            pa.table({'id': [10, 20], 'name': ['x', 'y']})
+        )
+        gcs.store[('bkt', 'all_empty/part-000.csv')] = b'id,name\n'
+        gcs.store[('bkt', 'all_empty/part-001.csv')] = b''
+
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('id', 'int8'), ('name', 'text')]}
+            return {'rowcount': 1}
+
+        pg_conn = FakePGConn(query_handler=_handler)
+        pg_conn.copy_in_rowcount = 1
+        pg = FakePostgresHook('postgres_conn', pg_conn)
+        s_csv = load_gcs_to_postgres(
+            cast('Any', pg),
+            cast('Any', gcs),
+            'public.dst',
+            'bkt',
+            'csv/part-*.csv',
+            modes.LoadAppend(),
+            modes.RequireExisting(),
+        )
+        assert s_csv.rows_loaded == 1
+        assert b'1,alice\n' in pg_conn.copy_in_data[0]
+
+        pg_conn2 = FakePGConn(query_handler=_handler)
+        pg_conn2.copy_in_rowcount = 2
+        pg2 = FakePostgresHook('postgres_conn', pg_conn2)
+        s_pq = load_gcs_to_postgres(
+            cast('Any', pg2),
+            cast('Any', gcs),
+            'public.dst',
+            'bkt',
+            'pq/part-*.parquet',
+            modes.LoadAppend(),
+            modes.RequireExisting(),
+        )
+        assert s_pq.rows_loaded == 2
+        assert b'10,"x"\n20,"y"\n' in b''.join(pg_conn2.copy_in_data)
+
+        pg_conn3 = FakePGConn(query_handler=_handler)
+        pg3 = FakePostgresHook('postgres_conn', pg_conn3)
+        s_emp = load_gcs_to_postgres(
+            cast('Any', pg3),
+            cast('Any', gcs),
+            'public.dst',
+            'bkt',
+            'all_empty/part-*.csv',
+            modes.LoadReplace(),
+            modes.RequireExisting(),
+        )
+        assert s_emp.rows_loaded == 0
+        assert not any('TRUNCATE' in q for q, _ in pg_conn3.executed)
+
+    def test_exact_bigint_and_numeric_fidelity_and_rejections(self) -> None:
+        gcs = FakeGCSHook()
+        big_int = 9007199254740993  # 2^53 + 1; corrupted by float64
+        num_str = '12345678901.123456789'  # NUMERIC(20,9)
+        gcs.store[('bkt', 'exact.csv')] = (
+            f'id,amt,extra_ignored\n{big_int},{num_str},x\n'.encode()
+        )
+        gcs.store[('bkt', 'exact.jsonl')] = (
+            f'{{"id": {big_int}, "amt": {num_str}}}\n'.encode()
+        )
+        gcs.store[('bkt', 'exact.parquet')] = _parquet_bytes(
+            pa.table({
+                'id': pa.array([big_int], type=pa.int64()),
+                'amt': pa.array([Decimal(num_str)], type=pa.decimal128(20, 9)),
+            })
+        )
+        gcs.store[('bkt', 'frac.jsonl')] = b'{"id": 1.5, "amt": 1.0}\n'
+        gcs.store[('bkt', 'overflow.jsonl')] = (
+            f'{{"id": {1 << 63}, "amt": 1.0}}\n'.encode()
+        )
+
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('id', 'int8'), ('amt', 'numeric')]}
+            return {'rowcount': 1}
+
+        for obj in ('exact.csv', 'exact.jsonl', 'exact.parquet'):
+            pg_conn = FakePGConn(query_handler=_handler)
+            pg_conn.copy_in_rowcount = 1
+            pg = FakePostgresHook('postgres_conn', pg_conn)
+            load_gcs_to_postgres(
+                cast('Any', pg),
+                cast('Any', gcs),
+                'public.dst',
+                'bkt',
+                obj,
+                modes.LoadAppend(),
+                modes.RequireExisting(),
+            )
+            payload = pg_conn.copy_in_data[0]
+            assert str(big_int).encode() in payload
+            assert num_str.encode() in payload
+
+        for bad_obj in ('frac.jsonl', 'overflow.jsonl'):
+            pg_conn = FakePGConn(query_handler=_handler)
+            pg = FakePostgresHook('postgres_conn', pg_conn)
+            with pytest.raises(ValueError):
+                load_gcs_to_postgres(
+                    cast('Any', pg),
+                    cast('Any', gcs),
+                    'public.dst',
+                    'bkt',
+                    bad_obj,
+                    modes.LoadAppend(),
+                    modes.RequireExisting(),
+                )
+
+    def test_sparse_jsonl_reconciles_across_batches_and_shards(self) -> None:
+        gcs = FakeGCSHook()
+        gcs.store[('bkt', 'sparse-0.jsonl')] = b'\n'
+        gcs.store[('bkt', 'sparse-1.jsonl')] = b'{"id": 1}\n{"id": 2, "extra": "hi"}\n'
+        gcs.store[('bkt', 'sparse-2.jsonl')] = b'{"id": 3, "note": "tail"}\n'
+
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('id', 'int8'), ('extra', 'text'), ('note', 'text')]}
+            return {'rowcount': 1}
+
+        pg_conn = FakePGConn(query_handler=_handler)
+        pg = FakePostgresHook('postgres_conn', pg_conn)
+
+        summary = load_gcs_to_postgres(
+            cast('Any', pg),
+            cast('Any', gcs),
+            'public.dst',
+            'bkt',
+            'sparse-*.jsonl',
+            modes.LoadUpsert(conflict_columns=('id',)),
+            modes.RequireExisting(),
+            batch_size=1,
+        )
+        assert summary.rows_loaded == 3
+        combined = b''.join(pg_conn.copy_in_data)
+        assert b'1,,\n' in combined
+        assert b'2,"hi",\n' in combined
+        assert b'3,,"tail"\n' in combined
+        upsert_sqls = [q for q, _ in pg_conn.executed if 'ON CONFLICT' in q]
+        assert len(upsert_sqls) == 1
+        assert '"extra"' in upsert_sqls[0]
+        assert '"note"' in upsert_sqls[0]
+
+    def test_partition_swap_null_rejection_and_63_byte_names(self) -> None:
+        gcs = FakeGCSHook()
+        gcs.store[('bkt', 'ts.parquet')] = _parquet_bytes(
+            pa.table({
+                'id': [1, 2],
+                'ts': pa.array(
+                    [
+                        datetime.datetime(2026, 6, 1, 8, 30, tzinfo=datetime.UTC),
+                        datetime.datetime(2026, 6, 1, 19, 45, tzinfo=datetime.UTC),
+                    ],
+                    type=pa.timestamp('us', tz='UTC'),
+                ),
+            })
+        )
+
+        def _null_handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('id', 'int8'), ('ts', 'timestamptz')]}
+            if 'IS NULL' in sql_text:
+                return {'rows': [(True,)]}
+            return {'rowcount': 0}
+
+        pg_null = FakePGConn(query_handler=_null_handler)
+        with pytest.raises(ValueError, match='NULL'):
+            load_gcs_to_postgres(
+                cast('Any', FakePostgresHook('postgres_conn', pg_null)),
+                cast('Any', gcs),
+                'public.events',
+                'bkt',
+                'ts.parquet',
+                modes.LoadPartitionSwap(column='ts', pg_type='TIMESTAMPTZ'),
+                modes.RequireExisting(),
+            )
+        assert not any('ATTACH PARTITION' in q for q, _ in pg_null.executed)
+
+        long_tbl = 'a_' * 30 + 'tabela_ação'
+        p1 = _partition_name(long_tbl, '2026-06-01')
+        p2 = _partition_name(long_tbl, '2026-06-02')
+        assert len(p1.encode('utf-8')) <= 63
+        assert len(p2.encode('utf-8')) <= 63
+        assert p1 != p2
+        assert p1 == _partition_name(long_tbl, '2026-06-01')
+
+    def test_partition_swap_timestamp_day_bounds(self) -> None:
+        gcs = FakeGCSHook()
+        gcs.store[('bkt', 'ts.parquet')] = _parquet_bytes(
+            pa.table({
+                'id': [1, 2],
+                'ts': pa.array(
+                    [
+                        datetime.datetime(2026, 6, 1, 8, 30, tzinfo=datetime.UTC),
+                        datetime.datetime(2026, 6, 1, 19, 45, tzinfo=datetime.UTC),
+                    ],
+                    type=pa.timestamp('us', tz='UTC'),
+                ),
+            })
+        )
+
+        def _ts_handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('id', 'int8'), ('ts', 'timestamptz')]}
+            if 'IS NULL' in sql_text:
+                return {'rows': [(False,)]}
+            if 'date_trunc' in sql_text:
+                return {
+                    'rows': [
+                        (datetime.datetime(2026, 6, 1, 0, 0, tzinfo=datetime.UTC),)
+                    ]
+                }
+            if 'FROM pg_inherits' in sql_text:
+                return {'rows': []}
+            return {'rowcount': 2}
+
+        pg_ts = FakePGConn(query_handler=_ts_handler)
+        pg_ts.copy_in_rowcount = 2
+        load_gcs_to_postgres(
+            cast('Any', FakePostgresHook('postgres_conn', pg_ts)),
+            cast('Any', gcs),
+            'public.events',
+            'bkt',
+            'ts.parquet',
+            modes.LoadPartitionSwap(column='ts', pg_type='TIMESTAMPTZ'),
+            modes.RequireExisting(),
+        )
+        sqls = [q for q, _ in pg_ts.executed]
+        assert any("date_trunc('day', \"ts\", 'UTC')" in q for q in sqls)
+        inserts = [q for q in sqls if q.startswith('INSERT INTO')]
+        assert len(inserts) == 1
+        assert '>=' in inserts[0]
+        assert '<' in inserts[0]
+        attaches = [q for q in sqls if 'ATTACH PARTITION' in q]
+        assert len(attaches) == 1
+        assert '2026-06-01 00:00:00+00:00' in attaches[0]
+        assert '2026-06-02 00:00:00+00:00' in attaches[0]
+
+        s0, s1, _ = _part_bounds('2026-06-01T14:22:33.123456', 'TIMESTAMP')
+        assert (s0, s1) == ('2026-06-01 00:00:00', '2026-06-02 00:00:00')
+
+    def test_signed_partition_names_and_bound_verification_before_detach(
         self,
-    ):
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test_table',
-            bucket_name='test-bucket',
-            object_name='test.jsonl',
-            postgres_conn_id='postgres',
-            gcp_conn_id='gcp',
-        )
+    ) -> None:
+        p_neg = _partition_name('events', '-1')
+        p_pos = _partition_name('events', '1')
+        assert p_neg != p_pos
+        assert 'neg_1' in p_neg
+        assert len(p_neg.encode('utf-8')) <= 63
+        assert len(p_pos.encode('utf-8')) <= 63
 
-        assert (
-            op._resolve_postgres_column_type(
-                'metadata', default='TEXT', is_json_column=True
+        gcs = FakeGCSHook()
+        gcs.store[('bkt', 'neg.parquet')] = _parquet_bytes(pa.table({'id': [-1]}))
+
+        def _mismatch_handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('id', 'int4')]}
+            if 'IS NULL' in sql_text:
+                return {'rows': [(False,)]}
+            if 'SELECT DISTINCT' in sql_text:
+                return {'rows': [(-1,)]}
+            if 'FROM pg_inherits' in sql_text:
+                return {'rows': [('public', p_neg, 'FOR VALUES FROM (1) TO (2)')]}
+            return {'rowcount': 1}
+
+        pg_mismatch = FakePGConn(query_handler=_mismatch_handler)
+        pg_mismatch.copy_in_rowcount = 1
+        with pytest.raises(ValueError, match='do not match expected'):
+            load_gcs_to_postgres(
+                cast('Any', FakePostgresHook('postgres_conn', pg_mismatch)),
+                cast('Any', gcs),
+                'public.events',
+                'bkt',
+                'neg.parquet',
+                modes.LoadPartitionSwap(column='id', pg_type='INTEGER'),
+                modes.RequireExisting(),
             )
-            == 'JSONB'
+        sqls = [q for q, _ in pg_mismatch.executed]
+        assert not any('DETACH PARTITION' in q for q in sqls)
+        assert not any('DROP TABLE' in q for q in sqls)
+
+        def _match_handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'FROM pg_inherits' in sql_text:
+                return {'rows': [('public', p_neg, 'FOR VALUES FROM (-1) TO (0)')]}
+            return _mismatch_handler(sql_text, params)
+
+        pg_match = FakePGConn(query_handler=_match_handler)
+        pg_match.copy_in_rowcount = 1
+        load_gcs_to_postgres(
+            cast('Any', FakePostgresHook('postgres_conn', pg_match)),
+            cast('Any', gcs),
+            'public.events',
+            'bkt',
+            'neg.parquet',
+            modes.LoadPartitionSwap(column='id', pg_type='INTEGER'),
+            modes.RequireExisting(),
         )
+        match_sqls = [q for q, _ in pg_match.executed]
+        assert any('DETACH PARTITION' in q for q in match_sqls)
+        assert any('ATTACH PARTITION' in q for q in match_sqls)
 
+    def test_csv_blank_trailing_lines_skip_destructive_and_guard_zero_copy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gcs = FakeGCSHook()
+        gcs.store[('bkt', 'blank_only.csv')] = b'id,other\n\n'
+        gcs.store[('bkt', 'ws_only.csv')] = b'id,other\n   \n'
 
-class TestCoerceColumnTypes:
-    """Test _coerce_column_types for BigQuery float-to-integer conversion."""
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('id', 'int8')]}
+            return {'rowcount': 0}
 
-    def test_coerce_float_to_integer_from_pg_schema(self):
-        """Test converting float columns to integer based on PostgreSQL schema."""
-        df = pd.DataFrame({
-            'id': [1.0, 2.0, 3.0],
-            'name': ['Alice', 'Bob', 'Charlie'],
-            'count': [10.0, 20.0, 30.0],
-        })
+        for obj in ('blank_only.csv', 'ws_only.csv'):
+            for strat in (
+                modes.LoadReplace(),
+                modes.LoadDeleteInsert('id > 0'),
+            ):
+                pg_conn = FakePGConn(query_handler=_handler)
+                summary = load_gcs_to_postgres(
+                    cast('Any', FakePostgresHook('postgres_conn', pg_conn)),
+                    cast('Any', gcs),
+                    'public.dst',
+                    'bkt',
+                    obj,
+                    strat,
+                    modes.RequireExisting(),
+                )
+                assert summary.rows_loaded == 0
+                sqls = [q for q, _ in pg_conn.executed]
+                assert not any('TRUNCATE' in q for q in sqls)
+                assert not any('DELETE FROM' in q for q in sqls)
 
-        column_types = {'id': 'integer', 'name': 'text', 'count': 'integer'}
-
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test',
-            bucket_name='bucket',
-            object_name='data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
+        # Defense-in-depth: if preflight says has_rows=True yet 0 rows copy, raise before commit
+        gcs.store[('bkt', 'one_row.csv')] = b'id\n1\n'
+        monkeypatch.setattr(
+            'airsql.transfers._pg_copy._stream_obj',
+            lambda *a, **kw: (['id'], 0, 0),
         )
-
-        result = op._coerce_column_types(df, column_types)
-
-        # Int64 is pandas nullable integer type (handles NaN)
-        assert str(result['id'].dtype) == 'Int64'
-        assert str(result['count'].dtype) == 'Int64'
-        assert result['id'].tolist() == [1, 2, 3]
-        assert result['count'].tolist() == [10, 20, 30]
-
-    def test_coerce_float_to_integer_from_bq_schema(self):
-        """Test converting float columns to integer based on BigQuery schema."""
-        df = pd.DataFrame({
-            'id': [1.0, 2.0, 3.0],
-            'name': ['Alice', 'Bob', 'Charlie'],
-            'count': [10.0, 20.0, 30.0],
-        })
-
-        column_types = {'id': 'bigint', 'name': 'text', 'count': 'bigint'}
-
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test',
-            bucket_name='bucket',
-            object_name='data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
-            source_schema={'id': 'INTEGER', 'count': 'INT64'},
-        )
-
-        result = op._coerce_column_types(df, column_types)
-
-        # Int64 is pandas nullable integer type (handles NaN)
-        assert str(result['id'].dtype) == 'Int64'
-        assert str(result['count'].dtype) == 'Int64'
-
-    def test_coerce_preserves_float_for_float_columns(self):
-        """Test that float columns are not converted when target is float."""
-        df = pd.DataFrame({
-            'id': [1, 2, 3],
-            'value': [10.5, 20.5, 30.5],
-        })
-
-        column_types = {'id': 'integer', 'value': 'double precision'}
-
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test',
-            bucket_name='bucket',
-            object_name='data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
-        )
-
-        result = op._coerce_column_types(df, column_types)
-
-        assert result['id'].dtype == 'int64'
-        assert result['value'].dtype == 'float64'
-        assert result['value'].tolist() == [10.5, 20.5, 30.5]
-
-    def test_coerce_handles_nan_values(self):
-        """Test that NaN values are handled during float-to-int conversion."""
-        import numpy as np
-
-        df = pd.DataFrame({
-            'id': [1.0, 2.0, None],
-            'count': [10.0, np.nan, 30.0],
-        })
-
-        column_types = {'id': 'integer', 'count': 'integer'}
-
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test',
-            bucket_name='bucket',
-            object_name='data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
-        )
-
-        result = op._coerce_column_types(df, column_types)
-
-        assert result['id'].tolist()[0] == 1
-        assert result['id'].tolist()[1] == 2
-        assert pd.isna(result['id'].tolist()[2])
-
-    def test_coerce_with_pyarrow_backend(self):
-        """Test conversion with PyArrow-backed DataFrame."""
-        df = pd.DataFrame({
-            'id': [1.0, 2.0, 3.0],
-            'name': ['Alice', 'Bob', 'Charlie'],
-        }).convert_dtypes(dtype_backend='pyarrow')
-
-        column_types = {'id': 'integer', 'name': 'text'}
-
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test',
-            bucket_name='bucket',
-            object_name='data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
-        )
-
-        result = op._coerce_column_types(df, column_types)
-
-        assert result['id'].tolist() == [1, 2, 3]
-
-    def test_coerce_object_dtype_string_numbers(self):
-        """Test conversion of object dtype containing string numbers like '0.0'."""
-        df = pd.DataFrame({
-            'id': ['1.0', '2.0', '3.0'],
-            'count': ['10.0', '20.0', None],
-        })
-
-        column_types = {'id': 'integer', 'count': 'integer'}
-
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test',
-            bucket_name='bucket',
-            object_name='data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
-            source_schema={'id': 'INTEGER', 'count': 'INTEGER'},
-        )
-
-        result = op._coerce_column_types(df, column_types)
-
-        assert str(result['id'].dtype) == 'Int64'
-        assert str(result['count'].dtype) == 'Int64'
-        assert result['id'].tolist() == [1, 2, 3]
-        assert result['count'].tolist()[0] == 10
-        assert result['count'].tolist()[1] == 20
-        assert pd.isna(result['count'].tolist()[2])
-
-    def test_coerce_numeric_from_string(self):
-        """Test conversion of string numbers to numeric/float types."""
-        df = pd.DataFrame({
-            'price': ['100.50', '200.75', '300.00'],
-            'discount': ['0.1', '0.2', None],
-        })
-
-        column_types = {'price': 'numeric', 'discount': 'double precision'}
-
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test',
-            bucket_name='bucket',
-            object_name='data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
-            source_schema={'price': 'FLOAT', 'discount': 'FLOAT64'},
-        )
-
-        result = op._coerce_column_types(df, column_types)
-
-        assert result['price'].tolist() == [100.50, 200.75, 300.00]
-        assert result['discount'].tolist()[0] == 0.1
-        assert result['discount'].tolist()[1] == 0.2
-
-    def test_coerce_boolean_from_string(self):
-        """Test conversion of string booleans to boolean type."""
-        df = pd.DataFrame({
-            'active': ['true', 'false', 'TRUE'],
-            'enabled': ['True', 'False', None],
-        })
-
-        column_types = {'active': 'boolean', 'enabled': 'boolean'}
-
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test',
-            bucket_name='bucket',
-            object_name='data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
-            source_schema={'active': 'BOOLEAN', 'enabled': 'BOOL'},
-        )
-
-        result = op._coerce_column_types(df, column_types)
-
-        assert result['active'].tolist() == [True, False, True]
-        assert result['enabled'].tolist()[0] is True
-        assert result['enabled'].tolist()[1] is False
-
-
-class TestDataFrameToTuples:
-    def test_preserves_nullable_integer_values(self):
-        df = pd.DataFrame({
-            'impressions_count': [10, None, 30],
-            'metadata': [{'source': 'bq'}, None, ['tag']],
-        }).convert_dtypes(dtype_backend='pyarrow')
-        df['impressions_count'] = df['impressions_count'].astype('Int64')
-
-        result = GCSToPostgresOperator._dataframe_to_tuples(df)
-
-        assert result == [
-            (10, '{"source": "bq"}'),
-            (None, None),
-            (30, '["tag"]'),
-        ]
-        assert isinstance(result[0][0], int)
-
-    def test_converts_pyarrow_scalars_to_python_values(self):
-        import pyarrow as pa
-
-        df = pd.DataFrame({
-            'daily_new_followers_count': pd.Series(
-                [pa.scalar(10, type=pa.int64()), None], dtype='object'
-            ),
-            'rate': pd.Series(
-                [pa.scalar(1.5, type=pa.float64()), None], dtype='object'
-            ),
-            'active': pd.Series(
-                [pa.scalar(True, type=pa.bool_()), None], dtype='object'
-            ),
-        })
-
-        result = GCSToPostgresOperator._dataframe_to_tuples(df)
-
-        assert result == [(10, 1.5, True), (None, None, None)]
-        assert isinstance(result[0][0], int)
-        assert isinstance(result[0][1], float)
-        assert isinstance(result[0][2], bool)
-
-
-class TestUpsertData:
-    def test_build_upsert_temp_table_name_stays_within_postgres_limit(self):
-        temp_table_name = GCSToPostgresOperator._build_upsert_temp_table_name(
-            'social_audience_demographics_v2_with_a_very_long_suffix'
-        )
-
-        assert len(temp_table_name) <= 63
-        assert temp_table_name.startswith('_upsert_social_audience_demographics_v2')
-
-    def test_upsert_loads_deduplicated_rows_into_staging_table(self):
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test_table',
-            bucket_name='bucket',
-            object_name='data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
-            conflict_columns=['id'],
-        )
-        df = pd.DataFrame({
-            'id': [1, 1, 2],
-            'name': ['old', 'new', 'other'],
-            'updated_at': pd.to_datetime([
-                '2025-01-01',
-                '2025-01-02',
-                '2025-01-03',
-            ]),
-        })
-
-        cursor = MagicMock()
-        conn = MagicMock()
-        conn.cursor.return_value = cursor
-        mock_hook = MagicMock()
-        mock_hook.get_conn.return_value = conn
-
-        with (
-            patch.object(
-                op,
-                '_build_upsert_temp_table_name',
-                return_value='_upsert_test_table_abc',
-            ),
-            patch.object(
-                op, '_insert_dataframe_rows', return_value=None
-            ) as mock_insert,
+        for strat in (
+            modes.LoadReplace(),
+            modes.LoadDeleteInsert('id > 0'),
+            modes.LoadUpsert(conflict_columns=('id',)),
+            modes.LoadPartitionSwap(column='id'),
         ):
-            op._upsert_data(mock_hook, 'public', 'test_table', df)
+            pg_conn = FakePGConn(query_handler=_handler)
+            with pytest.raises(ValueError, match='0 rows were copied'):
+                load_gcs_to_postgres(
+                    cast('Any', FakePostgresHook('postgres_conn', pg_conn)),
+                    cast('Any', gcs),
+                    'public.dst',
+                    'bkt',
+                    'one_row.csv',
+                    strat,
+                    modes.RequireExisting(),
+                )
+            assert pg_conn.commits == 0
 
-        mock_insert.assert_called_once()
-        staged_df = mock_insert.call_args.args[5]
-        assert staged_df['id'].tolist() == [1, 2]
-        assert staged_df['name'].tolist() == ['new', 'other']
-        assert cursor.execute.call_count == 2
-        conn.commit.assert_called_once()
+    def test_wildcard_upsert_header_only_shard_then_populated_shard(self) -> None:
+        gcs = FakeGCSHook()
+        gcs.store[('bkt', 'up/part-000.csv')] = b'id\n'
+        gcs.store[('bkt', 'up/part-001.csv')] = b'id,note\n1,hello\n'
+        gcs.store[('bkt', 'bad_up/part-000.csv')] = b'id,note\n1,hello\n'
+        gcs.store[('bkt', 'bad_up/part-001.csv')] = b'note\nmissing_id\n'
 
-    def test_upsert_uses_staging_table_merge_sql(self):
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test_table',
-            bucket_name='bucket',
-            object_name='data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
-            conflict_columns=['id'],
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('id', 'int8'), ('note', 'text')]}
+            return {'rowcount': 1}
+
+        pg_conn = FakePGConn(query_handler=_handler)
+        pg_conn.copy_in_rowcount = 1
+        summary = load_gcs_to_postgres(
+            cast('Any', FakePostgresHook('postgres_conn', pg_conn)),
+            cast('Any', gcs),
+            'public.dst',
+            'bkt',
+            'up/part-*.csv',
+            modes.LoadUpsert(conflict_columns=('id',)),
+            modes.RequireExisting(),
         )
-        df = pd.DataFrame({'id': [1], 'name': ['new']})
+        assert summary.rows_loaded == 1
+        upsert_sqls = [q for q, _ in pg_conn.executed if 'ON CONFLICT' in q]
+        assert len(upsert_sqls) == 1
+        assert '"note"' in upsert_sqls[0]
+        assert b'1,hello\n' in b''.join(pg_conn.copy_in_data)
 
-        cursor = MagicMock()
-        conn = MagicMock()
-        conn.cursor.return_value = cursor
-        mock_hook = MagicMock()
-        mock_hook.get_conn.return_value = conn
+        pg_bad = FakePGConn(query_handler=_handler)
+        with pytest.raises(ValueError, match='Conflict columns missing'):
+            load_gcs_to_postgres(
+                cast('Any', FakePostgresHook('postgres_conn', pg_bad)),
+                cast('Any', gcs),
+                'public.dst',
+                'bkt',
+                'bad_up/part-*.csv',
+                modes.LoadUpsert(conflict_columns=('id',)),
+                modes.RequireExisting(),
+            )
+        assert not any('CREATE TEMP TABLE' in q for q, _ in pg_bad.executed)
 
-        with (
-            patch.object(
-                op,
-                '_build_upsert_temp_table_name',
-                return_value='_upsert_test_table_abc',
-            ),
-            patch.object(op, '_insert_dataframe_rows', return_value=None),
+    def test_jsonl_nested_decimals_and_standalone_empty_objects(self) -> None:
+        gcs = FakeGCSHook()
+        gcs.store[('bkt', 'dec.jsonl')] = (
+            b'{"id": 1, "v": {"cost": 12.34, "tags": [1.5, true, null]}}\n'
+        )
+        gcs.store[('bkt', 'nan.jsonl')] = b'{"id": 1, "v": {"cost": NaN}}\n'
+        gcs.store[('bkt', 'empty_obj_mixed.jsonl')] = (
+            b'{}\n{"id": 1, "note": "ok"}\n{}\n'
+        )
+        gcs.store[('bkt', 'only_empty_obj.jsonl')] = b'{}\n{}\n'
+
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('id', 'int8'), ('v', 'jsonb'), ('note', 'text')]}
+            return {'rowcount': 1}
+
+        pg_dec = FakePGConn(query_handler=_handler)
+        pg_dec.copy_in_rowcount = 1
+        s_dec = load_gcs_to_postgres(
+            cast('Any', FakePostgresHook('postgres_conn', pg_dec)),
+            cast('Any', gcs),
+            'public.dst',
+            'bkt',
+            'dec.jsonl',
+            modes.LoadAppend(),
+            modes.RequireExisting(),
+        )
+        assert s_dec.rows_loaded == 1
+        payload = pg_dec.copy_in_data[0].decode('utf-8')
+        assert '""cost"": 12.34' in payload
+        assert '[1.5, true, null]' in payload
+
+        pg_nan = FakePGConn(query_handler=_handler)
+        with pytest.raises(ValueError, match='Non-finite'):
+            load_gcs_to_postgres(
+                cast('Any', FakePostgresHook('postgres_conn', pg_nan)),
+                cast('Any', gcs),
+                'public.dst',
+                'bkt',
+                'nan.jsonl',
+                modes.LoadAppend(),
+                modes.RequireExisting(),
+            )
+
+        pg_mix = FakePGConn(query_handler=_handler)
+        s_mix = load_gcs_to_postgres(
+            cast('Any', FakePostgresHook('postgres_conn', pg_mix)),
+            cast('Any', gcs),
+            'public.dst',
+            'bkt',
+            'empty_obj_mixed.jsonl',
+            modes.LoadAppend(),
+            modes.RequireExisting(),
+            batch_size=1,
+        )
+        assert s_mix.rows_loaded == 3
+        combined = b''.join(pg_mix.copy_in_data)
+        assert combined.count(b',\n') == 2
+        assert b'1,"ok"\n' in combined
+
+        pg_only = FakePGConn(query_handler=_handler)
+        with pytest.raises(ValueError, match='0 columns'):
+            load_gcs_to_postgres(
+                cast('Any', FakePostgresHook('postgres_conn', pg_only)),
+                cast('Any', gcs),
+                'public.dst',
+                'bkt',
+                'only_empty_obj.jsonl',
+                modes.LoadReplace(),
+                modes.RequireExisting(),
+            )
+        assert not any('TRUNCATE' in q for q, _ in pg_only.executed)
+
+    def test_before_insert_trigger_zero_rowcount_aborts_csv_fallback_and_jsonl(
+        self,
+    ) -> None:
+        gcs = FakeGCSHook()
+        gcs.store[('bkt', 'fallback.csv')] = b'id,extra\n1,a\n'
+        gcs.store[('bkt', 'fast.csv')] = b'id\n1\n'
+        gcs.store[('bkt', 'rows.jsonl')] = b'{"id": 1}\n'
+        gcs.store[('bkt', 'rows.parquet')] = _parquet_bytes(pa.table({'id': [1]}))
+
+        class _RollbackTrackingConn(FakePGConn):
+            def __init__(self, query_handler: Any) -> None:
+                super().__init__(query_handler=query_handler)
+                self.exit_exc_types: list[type[BaseException] | None] = []
+
+            def __exit__(self, *args: object) -> None:
+                self.exit_exc_types.append(cast('Any', args[0] if args else None))
+
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('id', 'int8')]}
+            if 'IS NULL' in sql_text:
+                return {'rows': [(False,)]}
+            return {'rowcount': 0}
+
+        for obj in ('fallback.csv', 'fast.csv', 'rows.jsonl', 'rows.parquet'):
+            for strat in (
+                modes.LoadReplace(),
+                modes.LoadDeleteInsert('id > 0'),
+                modes.LoadUpsert(conflict_columns=('id',)),
+                modes.LoadPartitionSwap(column='id', pg_type='BIGINT'),
+            ):
+                pg_conn = _RollbackTrackingConn(query_handler=_handler)
+                pg_conn.copy_in_rowcount = 0
+                with pytest.raises(ValueError, match='0 rows were copied'):
+                    load_gcs_to_postgres(
+                        cast('Any', FakePostgresHook('postgres_conn', pg_conn)),
+                        cast('Any', gcs),
+                        'public.dst',
+                        'bkt',
+                        obj,
+                        strat,
+                        modes.RequireExisting(),
+                    )
+                assert pg_conn.commits == 0
+                assert pg_conn.exit_exc_types == [ValueError]
+                sqls = [q for q, _ in pg_conn.executed]
+                assert not any('ON CONFLICT' in q for q in sqls)
+                assert not any('ATTACH PARTITION' in q for q in sqls)
+
+    def test_partition_swap_detaches_and_drops_legacy_named_partition_by_bounds(
+        self,
+    ) -> None:
+        gcs = FakeGCSHook()
+        gcs.store[('bkt', 'legacy.parquet')] = _parquet_bytes(
+            pa.table({'id': [1], 'dt': [datetime.date(2026, 1, 1)]})
+        )
+        new_part = _partition_name('events', '2026-01-01')
+        seen_regclass_args: list[Any] = []
+
+        def _legacy_handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('id', 'int8'), ('dt', 'date')]}
+            if 'IS NULL' in sql_text:
+                return {'rows': [(False,)]}
+            if 'SELECT DISTINCT' in sql_text:
+                return {'rows': [(datetime.date(2026, 1, 1),)]}
+            if 'FROM pg_inherits' in sql_text:
+                seen_regclass_args.append(params)
+                return {
+                    'rows': [
+                        (
+                            'public',
+                            'events_20260101',
+                            "FOR VALUES FROM ('2026-01-01') TO ('2026-01-02')",
+                        ),
+                        (
+                            'public',
+                            'events_20260102',
+                            "FOR VALUES FROM ('2026-01-02') TO ('2026-01-03')",
+                        ),
+                    ]
+                }
+            return {'rowcount': 1}
+
+        pg_conn = FakePGConn(query_handler=_legacy_handler)
+        pg_conn.copy_in_rowcount = 1
+        load_gcs_to_postgres(
+            cast('Any', FakePostgresHook('postgres_conn', pg_conn)),
+            cast('Any', gcs),
+            'public.events',
+            'bkt',
+            'legacy.parquet',
+            modes.LoadPartitionSwap(column='dt', pg_type='DATE'),
+            modes.RequireExisting(),
+        )
+        assert seen_regclass_args == [('"public"."events"',)]
+        sqls = [q for q, _ in pg_conn.executed]
+        detach_idx = next(i for i, q in enumerate(sqls) if 'DETACH PARTITION' in q)
+        drop_idx = next(i for i, q in enumerate(sqls) if 'DROP TABLE IF EXISTS' in q)
+        attach_idx = next(i for i, q in enumerate(sqls) if 'ATTACH PARTITION' in q)
+        assert detach_idx < drop_idx < attach_idx
+        assert '"public"."events_20260101"' in sqls[detach_idx]
+        assert '"public"."events_20260101"' in sqls[drop_idx]
+        assert f'"public"."{new_part}"' in sqls[attach_idx]
+        assert not any('events_20260102' in q for q in sqls)
+
+        # If target-named child is also attached with mismatching bounds, fail before DDL
+        def _collision_handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'FROM pg_inherits' in sql_text:
+                return {
+                    'rows': [
+                        (
+                            'public',
+                            'events_20260101',
+                            "FOR VALUES FROM ('2026-01-01') TO ('2026-01-02')",
+                        ),
+                        (
+                            'public',
+                            new_part,
+                            "FOR VALUES FROM ('2026-01-05') TO ('2026-01-06')",
+                        ),
+                    ]
+                }
+            return _legacy_handler(sql_text, params)
+
+        pg_bad = FakePGConn(query_handler=_collision_handler)
+        pg_bad.copy_in_rowcount = 1
+        with pytest.raises(ValueError, match='do not match expected'):
+            load_gcs_to_postgres(
+                cast('Any', FakePostgresHook('postgres_conn', pg_bad)),
+                cast('Any', gcs),
+                'public.events',
+                'bkt',
+                'legacy.parquet',
+                modes.LoadPartitionSwap(column='dt', pg_type='DATE'),
+                modes.RequireExisting(),
+            )
+        assert not any('DETACH PARTITION' in q for q, _ in pg_bad.executed)
+        assert not any('DROP TABLE' in q for q, _ in pg_bad.executed)
+
+    def test_csv_preflight_quotes_whitespace_and_large_fields(self) -> None:
+        large_csv = b'name\n' + b'x' * 140_000 + b'\n'
+        large_fallback_csv = b'name,extra\n' + b'x' * 140_000 + b',y\n'
+
+        assert _csv_has_data_rows(io.BytesIO(b'id,other\n\n')) is False
+        assert _csv_has_data_rows(io.BytesIO(b'id,other\n  \r\n')) is False
+        assert _csv_has_data_rows(io.BytesIO(b'"col\n""1""",other\n\n')) is False
+        assert _csv_has_data_rows(io.BytesIO(b'name\n""\n')) is True
+        assert _csv_has_data_rows(io.BytesIO(b'name\n" "\n')) is True
+        assert _csv_has_data_rows(io.BytesIO(b'"col\n""1""",other\n""\n')) is True
+        assert _csv_has_data_rows(io.BytesIO(large_csv)) is True
+
+        gcs = FakeGCSHook()
+        gcs.store[('bkt', 'blank.csv')] = b'id,other\n\n'
+        gcs.store[('bkt', 'quoted_empty.csv')] = b'name\n""\n'
+        gcs.store[('bkt', 'quoted_space.csv')] = b'name\n" "\n'
+        gcs.store[('bkt', 'large_fast.csv')] = large_csv
+        gcs.store[('bkt', 'large_fallback.csv')] = large_fallback_csv
+
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('id', 'int8'), ('name', 'text')]}
+            return {'rowcount': 1}
+
+        pg_blank = FakePGConn(query_handler=_handler)
+        s_blank = load_gcs_to_postgres(
+            cast('Any', FakePostgresHook('postgres_conn', pg_blank)),
+            cast('Any', gcs),
+            'public.dst',
+            'bkt',
+            'blank.csv',
+            modes.LoadReplace(),
+            modes.RequireExisting(),
+        )
+        assert s_blank.rows_loaded == 0
+        assert not any('TRUNCATE' in q for q, _ in pg_blank.executed)
+
+        for obj in (
+            'quoted_empty.csv',
+            'quoted_space.csv',
+            'large_fast.csv',
+            'large_fallback.csv',
         ):
-            op._upsert_data(mock_hook, 'public', 'test_table', df)
-
-        execute_sql = [str(call.args[0]) for call in cursor.execute.call_args_list]
-        assert any('CREATE TEMP TABLE' in sql for sql in execute_sql)
-        assert any('SELECT' in sql and 'ON CONFLICT' in sql for sql in execute_sql)
-        assert all('VALUES %s' not in sql for sql in execute_sql)
-
-    def test_upsert_validates_conflict_columns_exist(self):
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test_table',
-            bucket_name='bucket',
-            object_name='data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
-            conflict_columns=['missing_id'],
-        )
-        mock_hook = MagicMock()
-        mock_hook.get_conn.return_value.cursor.return_value = MagicMock()
-
-        with pytest.raises(ValueError, match='Conflict columns not found'):
-            op._upsert_data(
-                mock_hook, 'public', 'test_table', pd.DataFrame({'id': [1]})
+            pg_conn = FakePGConn(query_handler=_handler)
+            pg_conn.copy_in_rowcount = 1
+            summary = load_gcs_to_postgres(
+                cast('Any', FakePostgresHook('postgres_conn', pg_conn)),
+                cast('Any', gcs),
+                'public.dst',
+                'bkt',
+                obj,
+                modes.LoadReplace(),
+                modes.RequireExisting(),
             )
+            assert summary.rows_loaded == 1
+            assert any('TRUNCATE' in q for q, _ in pg_conn.executed)
 
+    def test_explicit_object_list_loads_without_wildcard_expansion(self) -> None:
+        gcs = FakeGCSHook()
+        gcs.store[('bkt', 'part-000.parquet')] = _parquet_bytes(pa.table({'id': [1]}))
+        gcs.store[('bkt', 'part-001.parquet')] = _parquet_bytes(pa.table({'id': [2]}))
+        gcs.store[('bkt', 'part-999-foreign.parquet')] = _parquet_bytes(
+            pa.table({'id': [999]})
+        )
 
-class TestPartitionParameters:
-    def test_partition_column_defaults_to_none(self):
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('id', 'int8')]}
+            return {'rowcount': 1}
+
+        pg_conn = FakePGConn(query_handler=_handler)
+        pg_conn.copy_in_rowcount = 1
         op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test',
-            bucket_name='bucket',
-            object_name='data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
+            task_id='load_manifest',
+            target_table_name='public.dst',
+            bucket_name='bkt',
+            object_name=['part-000.parquet', 'part-001.parquet'],
+            postgres_conn_id='postgres_conn',
         )
-        assert op.partition_column is None
-
-    def test_partition_parameters_can_be_set(self):
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test',
-            bucket_name='bucket',
-            object_name='data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
-            partition_column='event_date',
-        )
-        assert op.partition_column == 'event_date'
-
-
-class TestPartitionExchange:
-    def test_build_partition_temp_table_name_stays_within_postgres_limit(self):
-        temp_table_name = GCSToPostgresOperator._build_partition_temp_table_name(
-            'social_audience_demographics_v2',
-            '20250202010203000000',
-            '2025-02-02 01:02:03+00:00',
-        )
-        same_temp_table_name = GCSToPostgresOperator._build_partition_temp_table_name(
-            'social_audience_demographics_v2',
-            '20250202010203000000',
-            '2025-02-02 01:02:03+00:00',
-        )
-        other_temp_table_name = GCSToPostgresOperator._build_partition_temp_table_name(
-            'social_audience_demographics_v2',
-            '20250203010203000000',
-            '2025-02-03 01:02:03+00:00',
-        )
-
-        assert len(temp_table_name) <= 63
-        assert temp_table_name.startswith('_temp_social_audience_demographics_v2_')
-        assert temp_table_name == same_temp_table_name
-        assert temp_table_name != other_temp_table_name
-
-    def test_partition_exchange_casts_date_partition_bounds(self):
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test',
-            bucket_name='bucket',
-            object_name='data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
-            partition_column='event_date',
-            source_schema={'event_date': 'DATE'},
-        )
-        df = pd.DataFrame({
-            'event_date': [pd.Timestamp('2025-02-02').date()],
-            'id': [1],
-        })
-
-        cursor = MagicMock()
-        cursor.fetchone.return_value = None
-
-        conn = MagicMock()
-        conn.cursor.return_value = cursor
-
-        mock_hook = MagicMock()
-        mock_hook.get_conn.return_value = conn
-
-        with patch.object(op, '_insert_dataframe_rows', return_value=None):
-            op._partition_exchange(mock_hook, 'public', 'test_table', df)
-
-        create_partition_calls = [
-            call
-            for call in cursor.execute.call_args_list
-            if 'FOR VALUES FROM' in str(call.args[0])
+        assert op.inlets == [
+            Asset(uri='gs://bkt/part-000.parquet'),
+            Asset(uri='gs://bkt/part-001.parquet'),
         ]
-
-        assert len(create_partition_calls) == 1
-        sql = str(create_partition_calls[0].args[0])
-        assert 'FOR VALUES FROM (' in sql
-        assert '2025-02-02' in sql
-        assert '2025-02-03' in sql
-        assert "SQL('DATE')" in sql
-
-    def test_partition_exchange_uses_bounded_temp_table_name(self):
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test',
-            bucket_name='bucket',
-            object_name='data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
-            partition_column='event_date',
+        summary = load_gcs_to_postgres(
+            cast('Any', FakePostgresHook('postgres_conn', pg_conn)),
+            cast('Any', gcs),
+            'public.dst',
+            'bkt',
+            ['part-000.parquet', 'part-001.parquet'],
+            modes.LoadAppend(),
+            modes.RequireExisting(),
         )
-        df = pd.DataFrame({
-            'event_date': [pd.Timestamp('2025-02-02 01:02:03+00:00')],
-            'id': [1],
-        })
+        assert summary.rows_loaded == 2
+        combined = b''.join(pg_conn.copy_in_data)
+        assert b'1\n' in combined
+        assert b'2\n' in combined
+        assert b'999' not in combined
 
-        cursor = MagicMock()
-        cursor.fetchone.return_value = None
+    def test_multiline_quoted_csv_header_fast_copy_and_arrow_fallback(self) -> None:
+        gcs = FakeGCSHook()
+        fast_payload = b'"col\n1",col2\n1,a\n'
+        fallback_payload = b'"col\n1",col2,extra\n007,a,x\n'
+        gcs.store[('bkt', 'multiline_fast.csv')] = fast_payload
+        gcs.store[('bkt', 'multiline_fallback.csv')] = fallback_payload
 
-        conn = MagicMock()
-        conn.cursor.return_value = cursor
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('col\n1', 'text'), ('col2', 'text')]}
+            return {'rowcount': 1}
 
-        mock_hook = MagicMock()
-        mock_hook.get_conn.return_value = conn
-
-        with patch.object(
-            op, '_insert_dataframe_rows', return_value=None
-        ) as mock_insert:
-            op._partition_exchange(
-                mock_hook, 'public', 'social_audience_demographics_v2', df
-            )
-
-        temp_table_name = mock_insert.call_args.args[4]
-        assert len(temp_table_name) <= 63
-        assert temp_table_name.startswith('_temp_social_audience_demographics_v2_')
-
-    def test_partition_exchange_uses_typed_row_insert_instead_of_to_sql(self):
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test',
-            bucket_name='bucket',
-            object_name='data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
-            partition_column='event_date',
+        pg_fast = FakePGConn(query_handler=_handler)
+        pg_fast.copy_in_rowcount = 1
+        fast_summary = load_gcs_to_postgres(
+            cast('Any', FakePostgresHook('postgres_conn', pg_fast)),
+            cast('Any', gcs),
+            'public.dst',
+            'bkt',
+            'multiline_fast.csv',
+            modes.LoadAppend(),
+            modes.RequireExisting(),
         )
-        df = pd.DataFrame({
-            'event_date': [pd.Timestamp('2025-02-02').date()],
-            'daily_new_followers_count': pd.Series([10], dtype='Int64'),
-        })
+        assert fast_summary.rows_loaded == 1
+        assert fast_summary.bytes_processed == len(fast_payload)
+        assert b''.join(pg_fast.copy_in_data) == fast_payload
+        assert '"col\n1"' in pg_fast.copy_statements[0]
 
-        cursor = MagicMock()
-        cursor.fetchone.return_value = None
-        conn = MagicMock()
-        conn.cursor.return_value = cursor
-        mock_hook = MagicMock()
-        mock_hook.get_conn.return_value = conn
-
-        with (
-            patch.object(
-                op, '_insert_dataframe_rows', return_value=None
-            ) as mock_insert,
-            patch.object(pd.DataFrame, 'to_sql', autospec=True) as mock_to_sql,
-        ):
-            op._partition_exchange(mock_hook, 'public', 'test_table', df)
-
-        mock_insert.assert_called_once()
-        mock_to_sql.assert_not_called()
-        inserted_df = mock_insert.call_args.args[5]
-        assert str(inserted_df['daily_new_followers_count'].dtype) == 'Int64'
-
-    def test_quote_sql_literal_escapes_single_quotes(self):
-        assert GCSToPostgresOperator._quote_sql_literal("O'Brien") == "'O''Brien'"
-
-    def test_get_partition_pg_type_uses_source_schema(self):
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test',
-            bucket_name='bucket',
-            object_name='data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
-            partition_column='event_at',
-            source_schema={'event_at': 'TIMESTAMP'},
+        pg_fb = FakePGConn(query_handler=_handler)
+        pg_fb.copy_in_rowcount = 1
+        fb_summary = load_gcs_to_postgres(
+            cast('Any', FakePostgresHook('postgres_conn', pg_fb)),
+            cast('Any', gcs),
+            'public.dst',
+            'bkt',
+            'multiline_fallback.csv',
+            modes.LoadAppend(),
+            modes.RequireExisting(),
         )
-
-        assert op._get_partition_pg_type() == 'TIMESTAMPTZ'
-
-    def test_get_partition_pg_type_prefers_override(self):
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test',
-            bucket_name='bucket',
-            object_name='data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
-            partition_column='followers_count',
-            source_schema={'followers_count': 'INT64'},
-            postgres_type_overrides={'followers_count': 'NUMERIC(20,0)'},
-        )
-
-        assert op._get_partition_pg_type() == 'NUMERIC(20,0)'
-
-
-class TestGCSObjectResolution:
-    def test_resolve_object_names_returns_single_name_without_wildcard(self):
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test',
-            bucket_name='bucket',
-            object_name='temp/export/data.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
-        )
-
-        assert op._resolve_object_names(MagicMock()) == ['temp/export/data.parquet']
-
-    def test_resolve_object_names_matches_wildcard_objects(self):
-        op = GCSToPostgresOperator(
-            task_id='test',
-            target_table_name='public.test',
-            bucket_name='bucket',
-            object_name='temp/export/data-*.parquet',
-            postgres_conn_id='pg',
-            gcp_conn_id='gcp',
-        )
-        mock_gcs_hook = MagicMock()
-        mock_gcs_hook.list.return_value = [
-            'temp/export/data-000000000001.parquet',
-            'temp/export/ignore.csv',
-            'temp/export/data-000000000000.parquet',
-        ]
-
-        result = op._resolve_object_names(mock_gcs_hook)
-
-        assert result == [
-            'temp/export/data-000000000000.parquet',
-            'temp/export/data-000000000001.parquet',
-        ]
-
-
-class TestBoundedGCSLoading:
-    def test_csv_reader_yields_configured_batches(self, tmp_path):
-        source = tmp_path / 'source.csv'
-        source.write_text('id,name\n1,one\n2,two\n3,three\n', encoding='utf-8')
-
-        class FakeGCSHook:
-            def download(self, bucket_name, object_name, filename):
-                with (
-                    open(source, 'rb') as input_file,
-                    open(filename, 'wb') as output_file,
-                ):
-                    output_file.write(input_file.read())
-
-        operator = GCSToPostgresOperator(
-            task_id='test_task',
-            target_table_name='public.test_table',
-            bucket_name='test-bucket',
-            object_name='source.csv',
-            postgres_conn_id='postgres',
-            gcp_conn_id='gcp',
-            batch_size=2,
-        )
-
-        batches = list(
-            operator._iter_dataframes_from_gcs_objects(
-                FakeGCSHook(), ['source.csv'], 'csv'
-            )
-        )
-
-        assert [len(batch) for batch in batches] == [2, 1]
-        assert batches[0]['id'].tolist() == [1, 2]
-
-    def test_file_size_uses_gcs_metadata(self):
-        class FakeGCSHook:
-            def get_size(self, bucket_name, object_name):
-                return {'one.csv': 1024, 'two.csv': 2048}[object_name]
-
-            def download(self, **kwargs):
-                raise AssertionError('file size must not download objects')
-
-        operator = GCSToPostgresOperator(
-            task_id='test_task',
-            target_table_name='public.test_table',
-            bucket_name='test-bucket',
-            object_name='*.csv',
-            postgres_conn_id='postgres',
-            gcp_conn_id='gcp',
-        )
-
-        assert (
-            operator._get_total_file_size_mb(FakeGCSHook(), ['one.csv', 'two.csv'])
-            == 0.0029296875
-        )
-
-
-class TestPartitionBounds:
-    def test_date_string_advances_one_day(self):
-        assert (
-            GCSToPostgresOperator._get_next_partition_value('2024-01-01', 'DATE')
-            == '2024-01-02'
-        )
-
-    def test_timestamp_string_advances_one_day(self):
-        assert (
-            GCSToPostgresOperator._get_next_partition_value(
-                '2024-01-01 12:30:00', 'TIMESTAMP'
-            )
-            == '2024-01-02 12:30:00'
-        )
-
-    def test_untyped_string_retains_sentinel_behavior(self):
-        assert GCSToPostgresOperator._get_next_partition_value('alpha') == 'alpha\xff'
+        assert fb_summary.rows_loaded == 1
+        fb_data = b''.join(pg_fb.copy_in_data)
+        assert b'"007","a"\n' in fb_data

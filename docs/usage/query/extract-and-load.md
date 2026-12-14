@@ -13,7 +13,7 @@ from airsql import sql, Table
 
 
 @sql.extract_and_load(
-    output_table=Table('postgres_conn', 'analytics.daily_summary'),
+    output_table=Table(conn_id='postgres_conn', table_name='analytics.daily_summary'),
     source_conn='bigquery_conn',
     if_exists='replace',
 )
@@ -50,7 +50,7 @@ load_task = extract_daily_summary()
 
 ```python
 @sql.extract_and_load(
-    output_table=Table('postgres_conn', 'warehouse.events'),
+    output_table=Table(conn_id='postgres_conn', table_name='warehouse.events'),
     source_conn='bigquery_conn',
     if_exists='replace',
 )
@@ -66,7 +66,7 @@ def sync_events():
 
 ```python
 @sql.extract_and_load(
-    output_table=Table('postgres_conn', 'archive.all_orders'),
+    output_table=Table(conn_id='postgres_conn', table_name='archive.all_orders'),
     source_conn='postgres_staging',
     if_exists='append',
 )
@@ -82,7 +82,7 @@ def archive_orders():
 
 ```python
 @sql.extract_and_load(
-    output_table=Table('postgres_conn', 'audit.sync_log'),
+    output_table=Table(conn_id='postgres_conn', table_name='audit.sync_log'),
     source_conn='bigquery_conn',
     if_exists='append',
     timestamp_column='loaded_at',
@@ -101,7 +101,7 @@ def log_sync():
 
 ```python
 @sql.extract_and_load(
-    output_table=Table('postgres_conn', 'reports.complex_report'),
+    output_table=Table(conn_id='postgres_conn', table_name='reports.complex_report'),
     source_conn='bigquery_conn',
     sql_file='sql/complex_report.sql',
     if_exists='replace',
@@ -114,7 +114,9 @@ def generate_report(report_date):
 
 ```python
 @sql.extract_and_load(
-    output_table=Table('postgres_conn', 'reports.{{ region }}_metrics'),
+    output_table=Table(
+        conn_id='postgres_conn', table_name='reports.{{ region }}_metrics'
+    ),
     source_conn='bigquery_conn',
     if_exists='replace',
     region='us-west',
@@ -131,7 +133,7 @@ def regional_metrics(date_filter):
 
 ```python
 @sql.extract_and_load(
-    output_table=Table('postgres_conn', 'test.preview'),
+    output_table=Table(conn_id='postgres_conn', table_name='test.preview'),
     source_conn='bigquery_conn',
     dry_run=True,
 )
@@ -151,7 +153,7 @@ def preview_data():
 This decorator is TaskFlow-compatible and can be used in dependencies:
 
 ```python
-from airflow.decorators import dag
+from airflow.sdk import dag
 from airsql import sql, Table
 
 
@@ -159,14 +161,17 @@ from airsql import sql, Table
 def my_dag():
 
     @sql.extract_and_load(
-        output_table=Table('postgres_conn', 'staging.raw_data'),
+        output_table=Table(conn_id='postgres_conn', table_name='staging.raw_data'),
         source_conn='bigquery_conn',
         if_exists='replace',
     )
     def extract_raw():
         return "SELECT * FROM source WHERE date = '{{ ds }}'"
 
-    @sql.query(output_table=Table('postgres_conn', 'reports.final'))
+    @sql.query(
+        output_table=Table(conn_id='postgres_conn', table_name='reports.final'),
+        source_conn='postgres_conn',
+    )
     def process(raw_data):
         return f'SELECT * FROM {raw_data} WHERE valid = true'
 

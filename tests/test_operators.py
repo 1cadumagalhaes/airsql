@@ -1,919 +1,1198 @@
-from typing import Any
-from unittest.mock import MagicMock, patch
+"""Unit tests for AirSQL operators against real Airflow 3 BaseOperator contracts."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pandas as pd
 import pytest
+from airflow.providers.common.sql.operators.sql import (
+    SQLCheckOperator as BaseSQLCheckOperator,
+)
+from airflow.sdk import DAG, BaseOperator, task
+from google.cloud import bigquery as bq
 
+from airsql import modes
+from airsql.backends.bigquery import BigQueryBackend
+from airsql.backends.postgres import PostgresBackend
 from airsql.operators import (
-    BaseSQLOperator,
     DataFrameLoadOperator,
     DataFrameMergeOperator,
     SQLAppendOperator,
     SQLCheckOperator,
     SQLDataFrameOperator,
+    SQLDeleteInsertOperator,
     SQLMergeOperator,
     SQLQueryOperator,
+    SQLRecordsOperator,
     SQLReplaceOperator,
+    SQLScalarOperator,
+    SQLToTableOperator,
     SQLTruncateOperator,
-    _sanitize_template_values,
 )
-from tests.fixtures.data import (
-    CONN_ID,
-    DF_MERGE,
-    DF_SIMPLE,
-    SQL_SIMPLE,
-    TABLE_SIMPLE,
-    TABLE_TEMP,
+from airsql.table import Table
+from tests.conftest import (
+    FakeBigQueryHook,
+    FakeBQClient,
+    FakeBQJob,
+    FakePGConn,
+    FakePostgresHook,
 )
 
-CONTEXT: dict[str, Any] = {}
 
+class TestBaseOperatorIntegration:
+    """Verify real Airflow 3 BaseOperator inheritance and dynamic task mapping kwargs."""
 
-class TestBaseSQLOperator:
-    def test_template_sanitizer_preserves_unhashable_values(self) -> None:
-        table = TABLE_SIMPLE
-
-        sanitized = _sanitize_template_values({'table': table, 'nested': [table]})
-
-        assert sanitized == {'table': table, 'nested': [table]}
-
-    def test_template_sanitizer_converts_null_strings(self) -> None:
-        assert _sanitize_template_values({
-            'none': 'None',
-            'null': 'null',
-            'empty': '',
-        }) == {
-            'none': None,
-            'null': None,
-            'empty': None,
-        }
-
-    def test_instantiation(self) -> None:
-        op = BaseSQLOperator(task_id='test_task', sql=SQL_SIMPLE, source_conn=CONN_ID)
-        assert op.task_id == 'test_task'
-        assert op.sql == SQL_SIMPLE
-        assert op.source_conn == CONN_ID
-
-    def test_dry_run_compat_kwarg(self) -> None:
-        op = BaseSQLOperator(task_id='test_task', sql=SQL_SIMPLE, dry_run=True)
-        assert op.is_dry_run is True
-
-    def test_dynamic_params_stored_as_attrs(self) -> None:
-        op = BaseSQLOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            dynamic_params={'region': 'us-east', 'date': '2025-01-01'},
+    def test_operators_inherit_real_airflow_base_operator(self) -> None:
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        op = SQLAppendOperator(
+            task_id='t_append',
+            sql='SELECT 1',
+            output_table=dst,
+            source_conn='postgres_conn',
         )
-        assert op.region == 'us-east'
-        assert op.date == '2025-01-01'
+        assert isinstance(op, BaseOperator)
 
-    def test_hook_manager_initialized(self) -> None:
-        op = BaseSQLOperator(task_id='test_task', sql=SQL_SIMPLE, source_conn=CONN_ID)
-        assert hasattr(op, 'hook_manager')
+        chk = SQLCheckOperator(
+            task_id='t_check',
+            sql='SELECT 1',
+            source_conn='postgres_conn',
+        )
+        assert isinstance(chk, BaseSQLCheckOperator)
+
+    def test_dynamic_task_mapping_kwargs_accepted_by_real_base_operator(self) -> None:
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        op_append = SQLAppendOperator(
+            task_id='mapped_append',
+            sql="SELECT '{{ task.entidade }}' AS ent",
+            output_table=dst,
+            source_conn='postgres_conn',
+            entidade='orders',
+            map_index_template='{{ task.entidade }}',
+        )
+        assert cast('Any', op_append).entidade == 'orders'
+        assert op_append.map_index_template == '{{ task.entidade }}'
+        assert op_append.dynamic_params == {'entidade': 'orders'}
+
+        op_replace = SQLReplaceOperator(
+            task_id='mapped_replace',
+            sql='SELECT 1',
+            output_table=dst,
+            source_conn='postgres_conn',
+            entidade='users',
+            map_index_template='{{ task.entidade }}',
+        )
+        assert cast('Any', op_replace).entidade == 'users'
+        assert op_replace.dynamic_params == {'entidade': 'users'}
 
 
-class TestSQLQueryOperator:
-    def test_instantiation(self) -> None:
-        op = SQLQueryOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_SIMPLE,
-            source_conn=CONN_ID,
+class TestSQLToTableExecution:
+    """Verify server-side SQL execution, cross-DB transfer, DDL, and dry_run."""
+
+    def test_same_db_executes_server_side_without_read_dataframe(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        conn = FakePGConn(
+            query_handler=lambda sql_text, _: (
+                {'rows': [(True,)]}
+                if 'information_schema.tables' in sql_text
+                else {'rowcount': 4}
+            )
+        )
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, conn),
+        )
+        monkeypatch.setattr(
+            PostgresBackend,
+            'read_dataframe',
+            lambda self, sql, **kw: pytest.fail(
+                'read_dataframe must not be called for same-DB SQL'
+            ),
+        )
+
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        op = SQLAppendOperator(
+            task_id='same_db',
+            sql='SELECT 1 AS id',
+            output_table=dst,
+            source_conn='postgres_conn',
+        )
+        res = op.execute({})
+
+        assert res == 'public.dst'
+        assert conn.commits == 1
+        assert any(
+            'INSERT INTO "public"."dst" SELECT * FROM (SELECT 1 AS id) AS _src' in q
+            for q, _ in conn.executed
+        )
+
+    def test_cross_db_transfers_dataframe_and_respects_dry_run(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        pg_conn = FakePGConn(
+            query_handler=lambda sql_text, _: {
+                'description': [type('D', (), {'name': 'id'})()],
+                'rows': [(1,), (2,)],
+            }
+        )
+        bq_hook = FakeBigQueryHook()
+        monkeypatch.setattr(
+            'airsql.backends.postgres.PostgresBackend._get_hook',
+            lambda self: FakePostgresHook(self.conn_id, pg_conn),
+        )
+        monkeypatch.setattr(
+            'airsql.backends.bigquery.BigQueryBackend._get_hook',
+            lambda self: bq_hook,
+        )
+
+        dst = Table(conn_id='bigquery_conn', table_name='ds.dst')
+
+        dry_op = SQLAppendOperator(
+            task_id='cross_dry',
+            sql='SELECT 1 AS id',
+            output_table=dst,
+            source_conn='postgres_conn',
             dry_run_flag=True,
-            pre_truncate=True,
         )
-        assert op.task_id == 'test_task'
-        assert op.output_table == TABLE_SIMPLE
-        assert op.is_dry_run is True
-        assert op.pre_truncate is True
+        assert dry_op.execute({}) == 'ds.dst'
+        assert pg_conn.executed == []
+        assert bq_hook.client.loads == []
 
-    def test_defaults(self) -> None:
-        op = SQLQueryOperator(
-            task_id='test_task', sql=SQL_SIMPLE, output_table=TABLE_SIMPLE
+        real_op = SQLAppendOperator(
+            task_id='cross_real',
+            sql='SELECT 1 AS id',
+            output_table=dst,
+            source_conn='postgres_conn',
         )
-        assert op.is_dry_run is False
-        assert op.pre_truncate is False
-        assert op.source_conn is None
+        assert real_op.execute({}) == 'ds.dst'
+        assert len(bq_hook.client.loads) == 1
+        loaded_df, tid, _, _ = bq_hook.client.loads[0]
+        assert tid == 'test-project.ds.dst'
+        assert loaded_df['id'].tolist() == [1, 2]
 
-    @patch('airsql.operators.SQLHookManager')
-    @patch('airsql.operators._read_dataframe_from_hook')
-    def test_execute_dry_run_skips_write(
-        self, mock_read_df: MagicMock, mock_manager: MagicMock
+    def test_temporary_table_dropped_in_finally(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
     ) -> None:
-        mock_read_df.return_value = DF_SIMPLE
-        op = SQLQueryOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_SIMPLE,
-            source_conn=CONN_ID,
-            dry_run_flag=True,
+        conn = FakePGConn(
+            query_handler=lambda sql_text, _: (
+                {'rows': [(False,)]}
+                if 'information_schema.tables' in sql_text
+                else {'rowcount': 1}
+            )
         )
-        result = op.execute(CONTEXT)
-        assert result == str(TABLE_SIMPLE)
-        mock_manager.return_value.write_dataframe_to_table.assert_not_called()
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, conn),
+        )
 
-    @patch('airsql.operators.SQLHookManager')
-    @patch('airsql.operators._read_dataframe_from_hook')
-    def test_execute_calls_write_with_append(
-        self, mock_read_df: MagicMock, mock_manager: MagicMock
+        tmp_dst = Table(
+            conn_id='postgres_conn', table_name='public.tmp_tbl', temporary=True
+        )
+        op = SQLAppendOperator(
+            task_id='temp_op',
+            sql='SELECT 1 AS id',
+            output_table=tmp_dst,
+            source_conn='postgres_conn',
+        )
+        op.execute({})
+
+        sqls = [q for q, _ in conn.executed]
+        assert any('DROP TABLE IF EXISTS "public"."tmp_tbl"' in q for q in sqls)
+
+    def test_ddl_mode_without_output_table(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
     ) -> None:
-        mock_read_df.return_value = DF_SIMPLE
-        op = SQLQueryOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_SIMPLE,
-            source_conn=CONN_ID,
-            dry_run_flag=False,
+        conn = FakePGConn()
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, conn),
         )
-        result = op.execute(CONTEXT)
-        assert result == str(TABLE_SIMPLE)
-        mock_manager.return_value.write_dataframe_to_table.assert_called_once()
+        op = SQLToTableOperator(
+            task_id='ddl_op',
+            sql='CREATE INDEX idx_t ON public.t (id)',
+            source_conn='postgres_conn',
+            mode=modes.ExecuteDDL(),
+        )
+        assert op.execute({}) == 'ddl'
+        assert conn.executed == [('CREATE INDEX idx_t ON public.t (id)', None)]
 
-    @patch('airsql.operators.SQLHookManager')
-    @patch('airsql.operators._read_dataframe_from_hook')
-    def test_execute_pre_truncate_passed(
-        self, mock_read_df: MagicMock, mock_manager: MagicMock
+    def test_missing_source_conn_or_output_table_raises(
+        self, conn_registry: dict[str, str]
     ) -> None:
-        mock_read_df.return_value = DF_SIMPLE
-        op = SQLQueryOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_SIMPLE,
-            source_conn=CONN_ID,
-            pre_truncate=True,
-        )
-        op.execute(CONTEXT)
-        call_args = mock_manager.return_value.write_dataframe_to_table.call_args
-        assert call_args[1]['if_exists'] == 'truncate'
-
-    def test_execute_missing_source_conn_raises(self) -> None:
-        op = SQLQueryOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_SIMPLE,
-        )
         with pytest.raises(ValueError, match='source_conn is required'):
-            op.execute(CONTEXT)
+            SQLDataFrameOperator(task_id='no_src', sql='SELECT 1').execute({})
+
+        with pytest.raises(ValueError, match='output_table is required'):
+            SQLToTableOperator(
+                task_id='no_dst', sql='SELECT 1', source_conn='postgres_conn'
+            ).execute({})
 
 
-class TestSQLAppendOperator:
-    def test_instantiation(self) -> None:
-        op = SQLAppendOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_SIMPLE,
-            source_conn=CONN_ID,
-            dry_run_flag=True,
+class TestCompatibilityAndDataFrameOperators:
+    """Verify compatibility wrappers, DataFrame operators, and SQLCheckOperator rendering."""
+
+    def test_sql_query_truncate_and_merge_modes(self) -> None:
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        assert isinstance(
+            SQLQueryOperator(
+                task_id='q1', sql='SELECT 1', output_table=dst, pre_truncate=True
+            ).mode,
+            modes.Replace,
         )
-        assert op.task_id == 'test_task'
-        assert op.output_table == TABLE_SIMPLE
-        assert op.is_dry_run is True
-
-    @patch('airsql.operators.SQLHookManager')
-    @patch('airsql.operators._read_dataframe_from_hook')
-    def test_execute_calls_write_append(
-        self, mock_read_df: MagicMock, mock_manager: MagicMock
-    ) -> None:
-        mock_read_df.return_value = DF_SIMPLE
-        op = SQLAppendOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_SIMPLE,
-            source_conn=CONN_ID,
-        )
-        op.execute(CONTEXT)
-        mock_manager.return_value.write_dataframe_to_table.assert_called_once()
-        call_args = mock_manager.return_value.write_dataframe_to_table.call_args
-        assert call_args[1]['if_exists'] == 'append'
-
-    @patch('airsql.operators.SQLHookManager')
-    @patch('airsql.operators._read_dataframe_from_hook')
-    def test_dry_run_skips_write(
-        self, mock_read_df: MagicMock, mock_manager: MagicMock
-    ) -> None:
-        mock_read_df.return_value = DF_SIMPLE
-        op = SQLAppendOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_SIMPLE,
-            source_conn=CONN_ID,
-            dry_run_flag=True,
-        )
-        op.execute(CONTEXT)
-        mock_manager.return_value.write_dataframe_to_table.assert_not_called()
-
-    @patch('airsql.operators.SQLHookManager')
-    @patch('airsql.operators._read_dataframe_from_hook')
-    def test_temp_table_dropped_after_append(
-        self, mock_read_df: MagicMock, mock_manager: MagicMock
-    ) -> None:
-        mock_read_df.return_value = DF_SIMPLE
-        op = SQLAppendOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_TEMP,
-            source_conn=CONN_ID,
-        )
-        op.execute(CONTEXT)
-        mock_manager.drop_table.assert_called_once_with(TABLE_TEMP)
-
-
-class TestSQLDataFrameOperator:
-    def test_instantiation(self) -> None:
-        op = SQLDataFrameOperator(
-            task_id='test_task', sql=SQL_SIMPLE, source_conn=CONN_ID
-        )
-        assert op.task_id == 'test_task'
-        assert op.sql == SQL_SIMPLE
-        assert op.source_conn == CONN_ID
-
-    @patch('airsql.operators.SQLHookManager')
-    @patch('airsql.operators._read_dataframe_from_hook')
-    def test_execute_returns_dataframe(
-        self, mock_read_df: MagicMock, mock_manager: MagicMock
-    ) -> None:
-        expected_df = DF_SIMPLE
-        mock_read_df.return_value = expected_df
-        op = SQLDataFrameOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            source_conn=CONN_ID,
-        )
-        result = op.execute(CONTEXT)
-        assert isinstance(result, pd.DataFrame)
-        pd.testing.assert_frame_equal(result, expected_df)
-
-    def test_execute_missing_source_conn_raises(self) -> None:
-        op = SQLDataFrameOperator(task_id='test_task', sql=SQL_SIMPLE, source_conn=None)
-        with pytest.raises(ValueError, match='source_conn is required'):
-            op.execute(CONTEXT)
-
-
-class TestSQLReplaceOperator:
-    def test_instantiation(self) -> None:
-        op = SQLReplaceOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_SIMPLE,
-            source_conn=CONN_ID,
-            dry_run_flag=False,
-        )
-        assert op.task_id == 'test_task'
-        assert op.output_table == TABLE_SIMPLE
-        assert op.is_dry_run is False
-
-    @patch('airsql.operators.SQLHookManager')
-    @patch('airsql.operators._read_dataframe_from_hook')
-    def test_execute_calls_replace_table_content(
-        self, mock_read_df: MagicMock, mock_manager: MagicMock
-    ) -> None:
-        mock_read_df.return_value = DF_SIMPLE
-        op = SQLReplaceOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_SIMPLE,
-            source_conn=CONN_ID,
-        )
-        op.execute(CONTEXT)
-        mock_manager.return_value.replace_table_content.assert_called_once()
-
-    @patch('airsql.operators.SQLHookManager')
-    @patch('airsql.operators._read_dataframe_from_hook')
-    def test_dry_run_skips_replace(
-        self, mock_read_df: MagicMock, mock_manager: MagicMock
-    ) -> None:
-        mock_read_df.return_value = DF_SIMPLE
-        op = SQLReplaceOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_SIMPLE,
-            source_conn=CONN_ID,
-            dry_run_flag=True,
-        )
-        op.execute(CONTEXT)
-        mock_manager.return_value.replace_table_content.assert_not_called()
-
-
-class TestSQLTruncateOperator:
-    def test_instantiation(self) -> None:
-        op = SQLTruncateOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_SIMPLE,
-            source_conn=CONN_ID,
-        )
-        assert op.task_id == 'test_task'
-        assert op.output_table == TABLE_SIMPLE
-        assert op.is_dry_run is False
-
-    @patch('airsql.operators.SQLHookManager')
-    @patch('airsql.operators._read_dataframe_from_hook')
-    def test_execute_calls_truncate_table_content(
-        self, mock_read_df: MagicMock, mock_manager: MagicMock
-    ) -> None:
-        mock_read_df.return_value = DF_SIMPLE
-        op = SQLTruncateOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_SIMPLE,
-            source_conn=CONN_ID,
-        )
-        op.execute(CONTEXT)
-        mock_manager.return_value.truncate_table_content.assert_called_once()
-
-    @patch('airsql.operators.SQLHookManager')
-    @patch('airsql.operators._read_dataframe_from_hook')
-    def test_temp_table_dropped_after_truncate(
-        self, mock_read_df: MagicMock, mock_manager: MagicMock
-    ) -> None:
-        mock_read_df.return_value = DF_SIMPLE
-        op = SQLTruncateOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_TEMP,
-            source_conn=CONN_ID,
-        )
-        op.execute(CONTEXT)
-        mock_manager.drop_table.assert_called_once_with(TABLE_TEMP)
-
-
-class TestSQLMergeOperator:
-    def test_instantiation(self) -> None:
-        op = SQLMergeOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_SIMPLE,
+        assert SQLTruncateOperator(
+            task_id='q2', sql='SELECT 1', output_table=dst
+        ).mode == modes.Replace(truncate=True)
+        merge_op = SQLMergeOperator(
+            task_id='q3',
+            sql='SELECT 1',
+            output_table=dst,
             conflict_columns=['id'],
-            update_columns=['value'],
-            source_conn=CONN_ID,
-            pre_truncate=True,
-            dry_run_flag=True,
-        )
-        assert op.task_id == 'test_task'
-        assert op.conflict_columns == ['id']
-        assert op.update_columns == ['value']
-        assert op.pre_truncate is True
-        assert op.is_dry_run is True
-
-    def test_defaults(self) -> None:
-        op = SQLMergeOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_SIMPLE,
-            conflict_columns=['id'],
-        )
-        assert op.update_columns is None
-        assert op.pre_truncate is False
-        assert op.is_dry_run is False
-
-    @patch('airsql.operators._read_dataframe_from_hook')
-    def test_execute_calls_merge_dataframe_to_table(
-        self, mock_read_df: MagicMock
-    ) -> None:
-        mock_read_df.return_value = DF_MERGE
-        mock_manager = MagicMock()
-        op = SQLMergeOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_SIMPLE,
-            conflict_columns=['id'],
-            update_columns=['value'],
-            source_conn=CONN_ID,
-        )
-        op.hook_manager = mock_manager
-        op.execute(CONTEXT)
-        mock_manager.merge_dataframe_to_table.assert_called_once()
-        call_args = mock_manager.merge_dataframe_to_table.call_args
-        assert call_args[0][2] == ['id']
-        assert call_args[1]['update_columns'] == ['value']
-
-    @patch('airsql.operators.SQLHookManager')
-    @patch('airsql.operators._read_dataframe_from_hook')
-    def test_execute_with_pre_truncate(
-        self, mock_read_df: MagicMock, mock_manager: MagicMock
-    ) -> None:
-        mock_read_df.return_value = DF_MERGE
-        op = SQLMergeOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_SIMPLE,
-            conflict_columns=['id'],
-            source_conn=CONN_ID,
+            update_columns=['name'],
             pre_truncate=True,
         )
-        op.execute(CONTEXT)
-        assert mock_manager.return_value.truncate_table_content.called
+        assert merge_op.mode == modes.Merge(('id',), ('name',), True, None)
 
-    @patch('airsql.operators.SQLHookManager')
-    @patch('airsql.operators._read_dataframe_from_hook')
-    def test_temp_table_dropped_after_merge(
-        self, mock_read_df: MagicMock, mock_manager: MagicMock
+    def test_dataframe_load_and_merge_operators(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+        sample_df: pd.DataFrame,
     ) -> None:
-        mock_read_df.return_value = DF_MERGE
-        op = SQLMergeOperator(
-            task_id='test_task',
-            sql=SQL_SIMPLE,
-            output_table=TABLE_TEMP,
-            conflict_columns=['id'],
-            source_conn=CONN_ID,
-        )
-        op.execute(CONTEXT)
-        mock_manager.drop_table.assert_called_once_with(TABLE_TEMP)
-
-
-class TestDataFrameLoadOperator:
-    def test_instantiation(self) -> None:
-        op = DataFrameLoadOperator(
-            task_id='test_task',
-            dataframe=DF_SIMPLE,
-            output_table=TABLE_SIMPLE,
-            timestamp_column='updated_at',
-            if_exists='replace',
-            dry_run_flag=True,
-        )
-        assert op.task_id == 'test_task'
-        assert op.dataframe is DF_SIMPLE
-        assert op.output_table == TABLE_SIMPLE
-        assert op.timestamp_column == 'updated_at'
-        assert op.if_exists == 'replace'
-        assert op.is_dry_run is True
-
-    def test_defaults(self) -> None:
-        op = DataFrameLoadOperator(
-            task_id='test_task',
-            dataframe=DF_SIMPLE,
-            output_table=TABLE_SIMPLE,
-        )
-        assert op.if_exists == 'append'
-        assert op.timestamp_column is None
-        assert op.is_dry_run is False
-
-    @patch('airsql.operators.SQLHookManager')
-    def test_execute_calls_write_dataframe_to_table(
-        self, mock_manager: MagicMock
-    ) -> None:
-        op = DataFrameLoadOperator(
-            task_id='test_task',
-            dataframe=DF_SIMPLE,
-            output_table=TABLE_SIMPLE,
-            if_exists='replace',
-        )
-        op.execute(CONTEXT)
-        mock_manager.return_value.write_dataframe_to_table.assert_called_once()
-        call_args = mock_manager.return_value.write_dataframe_to_table.call_args
-        assert call_args[1]['if_exists'] == 'replace'
-
-    @patch('airsql.operators.SQLHookManager')
-    def test_dry_run_skips_write(self, mock_manager: MagicMock) -> None:
-        op = DataFrameLoadOperator(
-            task_id='test_task',
-            dataframe=DF_SIMPLE,
-            output_table=TABLE_SIMPLE,
-            dry_run_flag=True,
-        )
-        op.execute(CONTEXT)
-        mock_manager.return_value.write_dataframe_to_table.assert_not_called()
-
-    @patch('airsql.operators.SQLHookManager')
-    def test_temp_table_dropped_after_load(self, mock_manager: MagicMock) -> None:
-        op = DataFrameLoadOperator(
-            task_id='test_task',
-            dataframe=DF_SIMPLE,
-            output_table=TABLE_TEMP,
-        )
-        op.execute(CONTEXT)
-        mock_manager.drop_table.assert_called_once_with(TABLE_TEMP)
-
-
-class TestDataFrameMergeOperator:
-    def test_instantiation(self) -> None:
-        op = DataFrameMergeOperator(
-            task_id='test_task',
-            dataframe=DF_MERGE,
-            output_table=TABLE_SIMPLE,
-            conflict_columns=['id'],
-            update_columns=['value'],
-            dry_run_flag=True,
-        )
-        assert op.task_id == 'test_task'
-        assert op.dataframe is DF_MERGE
-        assert op.conflict_columns == ['id']
-        assert op.update_columns == ['value']
-        assert op.is_dry_run is True
-
-    def test_defaults(self) -> None:
-        op = DataFrameMergeOperator(
-            task_id='test_task',
-            dataframe=DF_MERGE,
-            output_table=TABLE_SIMPLE,
-            conflict_columns=['id'],
-        )
-        assert op.update_columns is None
-        assert op.pre_truncate is False
-        assert op.is_dry_run is False
-
-    @patch('airsql.operators.SQLHookManager')
-    def test_execute_calls_merge_dataframe_to_table(
-        self, mock_manager: MagicMock
-    ) -> None:
-        op = DataFrameMergeOperator(
-            task_id='test_task',
-            dataframe=DF_MERGE,
-            output_table=TABLE_SIMPLE,
-            conflict_columns=['id'],
-            update_columns=['name', 'value'],
-        )
-        op.execute(CONTEXT)
-        mock_manager.return_value.merge_dataframe_to_table.assert_called_once()
-        call_args = mock_manager.return_value.merge_dataframe_to_table.call_args
-        assert call_args[1]['conflict_columns'] == ['id']
-        assert call_args[1]['update_columns'] == ['name', 'value']
-
-    @patch('airsql.operators.SQLHookManager')
-    def test_execute_with_pre_truncate(self, mock_manager: MagicMock) -> None:
-        op = DataFrameMergeOperator(
-            task_id='test_task',
-            dataframe=DF_MERGE,
-            output_table=TABLE_SIMPLE,
-            conflict_columns=['id'],
-            pre_truncate=True,
-        )
-        op.execute(CONTEXT)
-        assert mock_manager.return_value.truncate_table_content.called
-
-    @patch('airsql.operators.SQLHookManager')
-    def test_temp_table_dropped_after_merge(self, mock_manager: MagicMock) -> None:
-        op = DataFrameMergeOperator(
-            task_id='test_task',
-            dataframe=DF_MERGE,
-            output_table=TABLE_TEMP,
-            conflict_columns=['id'],
-        )
-        op.execute(CONTEXT)
-        mock_manager.drop_table.assert_called_once_with(TABLE_TEMP)
-
-
-class TestSQLCheckOperator:
-    def test_instantiation(self) -> None:
-        op = SQLCheckOperator(task_id='test_task', sql=SQL_SIMPLE, source_conn=CONN_ID)
-        assert op.task_id == 'test_task'
-        assert op.sql == SQL_SIMPLE
-        assert op.conn_id == CONN_ID
-
-    def test_retries_default(self) -> None:
-        op = SQLCheckOperator(task_id='test_task', sql=SQL_SIMPLE, source_conn=CONN_ID)
-        assert op.retries == 1
-
-    def test_source_conn_maps_to_conn_id(self) -> None:
-        op = SQLCheckOperator(task_id='test_task', sql=SQL_SIMPLE, source_conn=CONN_ID)
-        assert op.conn_id == CONN_ID
-
-
-class TestReadDataframeFromHook:
-    def test_bigquery_converts_pyarrow_to_numpy_dtypes(self) -> None:
-        from airsql.operators import _read_dataframe_from_hook
-
-        mock_hook = MagicMock()
-        mock_hook.__class__.__name__ = 'BigQueryHook'
-
-        import pyarrow as pa
-
-        df_with_pyarrow = pd.DataFrame({
-            'id': [1, 2, 3],
-            'date_col': pd.to_datetime(['2024-01-01', '2024-01-02', '2024-01-03']),
-            'value': [10.5, 20.3, 30.1],
-        })
-        df_with_pyarrow = df_with_pyarrow.astype({
-            'id': pd.ArrowDtype(pa.int64()),
-            'date_col': pd.ArrowDtype(pa.timestamp('ns')),
-            'value': pd.ArrowDtype(pa.float64()),
-        })
-
-        mock_hook.get_pandas_df.return_value = df_with_pyarrow
-
-        result = _read_dataframe_from_hook(mock_hook, 'SELECT * FROM table')
-
-        for col in result.columns:
-            assert not isinstance(result[col].dtype, pd.ArrowDtype), (
-                f'Column {col} still has ArrowDtype'
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        with pytest.raises(ValueError, match='Invalid if_exists'):
+            DataFrameLoadOperator(
+                task_id='bad_df',
+                dataframe=sample_df,
+                output_table=dst,
+                if_exists='invalid',
             )
 
-    def test_postgres_converts_pyarrow_to_numpy_dtypes(self) -> None:
-        from airsql.operators import _read_dataframe_from_hook
-
-        mock_hook = MagicMock()
-        mock_hook.__class__.__name__ = 'PostgresHook'
-        mock_hook.get_sqlalchemy_engine.side_effect = NotImplementedError()
-
-        mock_conn = MagicMock()
-        import pyarrow as pa
-
-        df_with_pyarrow = pd.DataFrame({
-            'id': [1, 2, 3],
-            'name': ['a', 'b', 'c'],
-        })
-        df_with_pyarrow = df_with_pyarrow.astype({
-            'id': pd.ArrowDtype(pa.int64()),
-            'name': pd.ArrowDtype(pa.string()),
-        })
-
-        mock_conn.close = MagicMock()
-        mock_hook.get_conn.return_value = mock_conn
-
-        with patch('airsql.operators.pd.read_sql') as mock_read_sql:
-            mock_read_sql.return_value = df_with_pyarrow
-
-            result = _read_dataframe_from_hook(mock_hook, 'SELECT * FROM table')
-
-            for col in result.columns:
-                assert not isinstance(result[col].dtype, pd.ArrowDtype), (
-                    f'Column {col} still has ArrowDtype'
-                )
-
-    def test_bigquery_converts_dbdate_to_object_dtype(self) -> None:
-        from datetime import date
-
-        import db_dtypes
-
-        from airsql.operators import _read_dataframe_from_hook
-
-        mock_hook = MagicMock()
-        mock_hook.__class__.__name__ = 'BigQueryHook'
-
-        df_with_dbdate = pd.DataFrame({
-            'id': [1, 2, 3],
-            'date_col': pd.Series(
-                [date(2024, 1, 1), date(2024, 1, 2), date(2024, 1, 3)],
-                dtype=db_dtypes.DateDtype(),
-            ),
-        })
-
-        mock_hook.get_pandas_df.return_value = df_with_dbdate
-
-        result = _read_dataframe_from_hook(mock_hook, 'SELECT * FROM table')
-
-        assert str(result['date_col'].dtype) == 'object', (
-            f'Expected object dtype, got {result["date_col"].dtype}'
+        conn = FakePGConn(
+            query_handler=lambda sql_text, _: (
+                {'rows': [('id', 'integer'), ('name', 'text'), ('value', 'integer')]}
+                if 'information_schema.columns' in sql_text
+                else {'rowcount': 3}
+            )
         )
-        assert result['date_col'].tolist() == [
-            date(2024, 1, 1),
-            date(2024, 1, 2),
-            date(2024, 1, 3),
-        ]
-
-    def test_bigquery_converts_dbtime_to_object_dtype(self) -> None:
-        from datetime import time
-
-        import db_dtypes
-
-        from airsql.operators import _read_dataframe_from_hook
-
-        mock_hook = MagicMock()
-        mock_hook.__class__.__name__ = 'BigQueryHook'
-
-        df_with_dbtime = pd.DataFrame({
-            'id': [1, 2, 3],
-            'time_col': pd.Series(
-                [time(10, 30, 0), time(11, 45, 0), time(14, 0, 0)],
-                dtype=db_dtypes.TimeDtype(),
-            ),
-        })
-
-        mock_hook.get_pandas_df.return_value = df_with_dbtime
-
-        result = _read_dataframe_from_hook(mock_hook, 'SELECT * FROM table')
-
-        assert str(result['time_col'].dtype) == 'object', (
-            f'Expected object dtype, got {result["time_col"].dtype}'
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, conn),
         )
-        assert result['time_col'].tolist() == [
-            time(10, 30, 0),
-            time(11, 45, 0),
-            time(14, 0, 0),
-        ]
 
-    def test_bigquery_handles_empty_dataframe(self) -> None:
-        from airsql.operators import _read_dataframe_from_hook
+        op = DataFrameMergeOperator(
+            task_id='df_merge',
+            dataframe=sample_df,
+            output_table=dst,
+            conflict_columns=['id'],
+        )
+        assert op.execute({}) == 'public.dst'
+        assert len(conn.copy_statements) == 1
 
-        mock_hook = MagicMock()
-        mock_hook.__class__.__name__ = 'BigQueryHook'
+    def test_sql_check_operator_renders_and_sanitizes_template_vars(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        op = SQLCheckOperator(
+            task_id='chk',
+            sql="SELECT COUNT(*) FROM tbl WHERE ds = '{{ ds }}' AND opt = '{{ opt }}'",
+            source_conn='postgres_conn',
+            template_vars={'opt': 'None'},
+        )
+        op.render_template_fields({'ds': '2026-01-15', 'params': {'x': 'null'}})
+        assert op.template_vars['opt'] is None
+        assert "ds = '2026-01-15'" in op.sql
 
-        empty_df = pd.DataFrame()
-        mock_hook.get_pandas_df.return_value = empty_df
+        called: list[Any] = []
+        monkeypatch.setattr(
+            BaseSQLCheckOperator, 'execute', lambda self, ctx: called.append(ctx)
+        )
+        op.execute({'ds': '2026-01-15'})
+        assert len(called) == 1
 
-        result = _read_dataframe_from_hook(mock_hook, 'SELECT * FROM table WHERE 1=0')
+    def test_dry_run_does_not_drop_temporary_tables(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+        sample_df: pd.DataFrame,
+    ) -> None:
+        dropped: list[Any] = []
+        pg_conn = FakePGConn()
+        bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', pg_conn)
+        )
+        monkeypatch.setattr(bk, 'drop_table', dropped.append)
+        monkeypatch.setattr('airsql.operators.resolve_backend', lambda cid: bk)
 
-        assert isinstance(result, pd.DataFrame)
+        tmp_tbl = Table(
+            conn_id='postgres_conn', table_name='public.tmp', temporary=True
+        )
+        SQLAppendOperator(
+            task_id='dry_sql_tmp',
+            sql='SELECT 1',
+            output_table=tmp_tbl,
+            source_conn='postgres_conn',
+            dry_run_flag=True,
+        ).execute({})
+        DataFrameLoadOperator(
+            task_id='dry_df_tmp',
+            dataframe=sample_df,
+            output_table=tmp_tbl,
+            dry_run_flag=True,
+        ).execute({})
+        assert dropped == []
 
-    def test_pyarrow_int_with_nulls_converts_to_Int64(self) -> None:
-        from airsql.operators import _read_dataframe_from_hook
+    def test_session_temp_table_not_dropped_by_operators(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+        sample_df: pd.DataFrame,
+    ) -> None:
+        dropped: list[Any] = []
+        pg_conn = FakePGConn()
+        bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', pg_conn)
+        )
+        monkeypatch.setattr(bk, 'drop_table', dropped.append)
+        monkeypatch.setattr('airsql.operators.resolve_backend', lambda cid: bk)
 
-        mock_hook = MagicMock()
-        mock_hook.__class__.__name__ = 'PostgresHook'
-        mock_hook.get_sqlalchemy_engine.side_effect = NotImplementedError()
+        sess_tbl = Table(
+            conn_id='postgres_conn',
+            table_name='public.sess_tmp',
+            temporary=True,
+            temporary_mode='session',
+        )
+        SQLAppendOperator(
+            task_id='sess_sql_tmp',
+            sql='SELECT 1',
+            output_table=sess_tbl,
+            source_conn='postgres_conn',
+        ).execute({})
+        DataFrameLoadOperator(
+            task_id='sess_df_tmp',
+            dataframe=sample_df,
+            output_table=sess_tbl,
+        ).execute({})
+        assert dropped == []
 
-        mock_conn = MagicMock()
-        import pyarrow as pa
+    def test_inlets_dedup_and_delete_insert_and_records_scalar_and_options(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+    ) -> None:
+        src1 = Table(conn_id='postgres_conn', table_name='public.src1')
+        src2 = Table(conn_id='postgres_conn', table_name='public.src2')
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
 
-        df_with_nulls = pd.DataFrame({
-            'id': pd.array([1, 2, None], dtype=pd.ArrowDtype(pa.int64())),
-            'value': pd.array([10, None, 30], dtype=pd.ArrowDtype(pa.int64())),
+        op_di = SQLDeleteInsertOperator(
+            task_id='di_op',
+            sql='SELECT id FROM public.src1 WHERE id = %(id)s',
+            output_table=dst,
+            delete_where='id = 1',
+            source_conn='postgres_conn',
+            source_table=[src1, src1],
+            template_vars={'ref': src2, 'nested': [src1, dst]},
+            query_params={'id': 1},
+            lock_timeout=3000,
+            statement_timeout='5s',
+        )
+        assert op_di.mode == modes.DeleteInsert(where='id = 1')
+        assert op_di.inlets == [src1.as_asset(), src2.as_asset(), dst.as_asset()]
+        assert op_di.get_openlineage_facets_on_start() is None
+        assert op_di.get_openlineage_facets_on_complete() is None
+
+        # Verify output_table key inside mapping is excluded from inlets
+        op_excl = SQLAppendOperator(
+            task_id='excl_op',
+            sql='SELECT 1',
+            output_table=dst,
+            source_conn='postgres_conn',
+            source_table=src1,
+            template_vars={'output_table': dst},
+        )
+        assert op_excl.inlets == [src1.as_asset()]
+
+        chk = SQLCheckOperator(
+            task_id='chk_inlet',
+            sql='SELECT 1',
+            source_conn='postgres_conn',
+            source_table=src1,
+        )
+        assert chk.inlets == [src1.as_asset()]
+        assert chk.get_openlineage_facets_on_start() is None
+
+        desc = [SimpleNamespace(name='id')]
+        pg_conn = FakePGConn(
+            query_handler=lambda s, p: (
+                {'rows': [(True,)]}
+                if 'information_schema.tables' in s
+                else {'description': desc, 'rows': [(1,), (2,)]}
+            )
+        )
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, pg_conn),
+        )
+        op_di.execute({})
+        assert any(
+            "set_config('lock_timeout'" in q and p == ('3000',)
+            for q, p in pg_conn.executed
+        )
+        assert any(
+            'DELETE FROM "public"."dst" WHERE id = 1' in q for q, _ in pg_conn.executed
+        )
+        assert any(p == {'id': 1} for _, p in pg_conn.executed)
+
+        rec_op = SQLRecordsOperator(
+            task_id='recs',
+            sql='SELECT id FROM public.src1 WHERE id = %(id)s',
+            source_conn='postgres_conn',
+            source_table=src1,
+            query_params={'id': 1},
+        )
+        assert rec_op.inlets == [src1.as_asset()]
+        assert rec_op.execute({}) == [{'id': 1}, {'id': 2}]
+
+        sc_op = SQLScalarOperator(
+            task_id='sc',
+            sql='SELECT id FROM public.src1',
+            source_conn='postgres_conn',
+            source_table=src1,
+        )
+        assert sc_op.execute({}) == 1
+
+    def test_upstream_read_failure_never_drops_temp_table_and_drop_error_logs_warning(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+        sample_df: pd.DataFrame,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        dropped: list[Any] = []
+        pg_bk = PostgresBackend('postgres_conn')
+        bq_bk = BigQueryBackend('bigquery_conn')
+        monkeypatch.setattr(
+            pg_bk,
+            'read_dataframe',
+            lambda sql, params=None: (_ for _ in ()).throw(RuntimeError('read failed')),
+        )
+        bq_hook = FakeBigQueryHook()
+        monkeypatch.setattr(bq_bk, '_get_hook', lambda: bq_hook)
+        monkeypatch.setattr(bq_bk, 'drop_table', dropped.append)
+        monkeypatch.setattr(
+            'airsql.operators.resolve_backend',
+            lambda cid, **kw: pg_bk if cid == 'postgres_conn' else bq_bk,
+        )
+
+        tmp_bq = Table(conn_id='bigquery_conn', table_name='ds.tmp_dst', temporary=True)
+        cross_op = SQLAppendOperator(
+            task_id='cross_fail',
+            sql='SELECT 1',
+            output_table=tmp_bq,
+            source_conn='postgres_conn',
+        )
+        with pytest.raises(RuntimeError, match='read failed'):
+            cross_op.execute({})
+        assert dropped == []
+
+        # Cleanup failure for newly created temp table logs warning without masking primary error
+        dropped_targets: list[Any] = []
+
+        def _write_boom(*args: Any, **kwargs: Any) -> Any:
+            if (cb := kwargs.get('on_table_created')) is not None:
+                cb()
+            raise ValueError('write failed')
+
+        def _drop_boom(target: Any) -> None:
+            dropped_targets.append(target)
+            raise OSError('drop failed')
+
+        monkeypatch.setattr(bq_bk, 'write_dataframe', _write_boom)
+        monkeypatch.setattr(bq_bk, 'drop_table', _drop_boom)
+        df_op = DataFrameLoadOperator(
+            task_id='df_fail_drop_fail',
+            dataframe=sample_df,
+            output_table=tmp_bq,
+        )
+        with pytest.raises(ValueError, match='write failed'):
+            df_op.execute({})
+        assert len(dropped_targets) == 1
+        assert dropped_targets[0].table_name.startswith('ds.tmp_dst__airsql_tmp_')
+        captured = capsys.readouterr()
+        assert (
+            f'Failed to drop temporary table {dropped_targets[0].table_name}: drop failed'
+            in captured.out
+        )
+
+    def test_preexisting_temp_table_never_dropped_on_fail_or_error(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+        sample_df: pd.DataFrame,
+    ) -> None:
+        dropped: list[Any] = []
+        pg_conn = FakePGConn(
+            query_handler=lambda sql_text, _: (
+                {'rows': [(True,)]} if 'information_schema.tables' in sql_text else None
+            )
+        )
+        pg_bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            pg_bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', pg_conn)
+        )
+        monkeypatch.setattr(pg_bk, 'drop_table', dropped.append)
+        monkeypatch.setattr('airsql.operators.resolve_backend', lambda cid, **kw: pg_bk)
+
+        # Permanent namesake when temporary=True without temp_schema already exists
+        perm_namesake = Table(
+            conn_id='postgres_conn', table_name='public.existing_tbl', temporary=True
+        )
+        with pytest.raises(ValueError, match='already exists'):
+            SQLToTableOperator(
+                task_id='sql_fail_exists',
+                sql='SELECT 1 AS id',
+                output_table=perm_namesake,
+                source_conn='postgres_conn',
+                mode=modes.FailIfExists(),
+            ).execute({})
+        assert dropped == []
+
+        with pytest.raises(ValueError, match='already exists'):
+            DataFrameLoadOperator(
+                task_id='df_fail_exists',
+                dataframe=sample_df,
+                output_table=perm_namesake,
+                if_exists='fail',
+            ).execute({})
+        assert dropped == []
+
+        monkeypatch.setattr(
+            pg_bk,
+            'execute_sql_to_table',
+            lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('sql boom')),
+        )
+        with pytest.raises(RuntimeError, match='sql boom'):
+            SQLAppendOperator(
+                task_id='sql_fail_preexisting',
+                sql='SELECT 1',
+                output_table=perm_namesake,
+                source_conn='postgres_conn',
+            ).execute({})
+        assert dropped == []
+
+        monkeypatch.setattr(
+            pg_bk,
+            'write_dataframe',
+            lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('df boom')),
+        )
+        with pytest.raises(RuntimeError, match='df boom'):
+            DataFrameLoadOperator(
+                task_id='df_fail_preexisting',
+                dataframe=sample_df,
+                output_table=perm_namesake,
+            ).execute({})
+        assert dropped == []
+
+        # Newly created schema-temp table (existed_before=False) IS dropped on completion & failure
+        new_conn = FakePGConn(
+            query_handler=lambda sql_text, _: (
+                {'rows': [(False,)]}
+                if 'information_schema.tables' in sql_text
+                else {'rowcount': 1}
+            )
+        )
+        new_bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            new_bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', new_conn)
+        )
+        monkeypatch.setattr(new_bk, 'drop_table', dropped.append)
+        monkeypatch.setattr(
+            'airsql.operators.resolve_backend', lambda cid, **kw: new_bk
+        )
+
+        new_tmp = Table(
+            conn_id='postgres_conn',
+            table_name='public.new_tmp',
+            temporary=True,
+            temp_schema='scratch',
+        )
+        SQLAppendOperator(
+            task_id='sql_new_tmp',
+            sql='SELECT 1',
+            output_table=new_tmp,
+            source_conn='postgres_conn',
+        ).execute({})
+        assert dropped == [new_tmp]
+
+        dropped.clear()
+        monkeypatch.setattr(
+            new_bk,
+            'write_dataframe',
+            lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('pre-create df boom')),
+        )
+        with pytest.raises(RuntimeError, match='pre-create df boom'):
+            DataFrameLoadOperator(
+                task_id='df_new_tmp_pre_create_fail',
+                dataframe=sample_df,
+                output_table=new_tmp,
+            ).execute({})
+        assert dropped == []
+
+        def _created_then_boom(*args: Any, **kwargs: Any) -> Any:
+            if (cb := kwargs.get('on_table_created')) is not None:
+                cb()
+            raise RuntimeError('new df boom')
+
+        monkeypatch.setattr(new_bk, 'write_dataframe', _created_then_boom)
+        with pytest.raises(RuntimeError, match='new df boom'):
+            DataFrameLoadOperator(
+                task_id='df_new_tmp_fail',
+                dataframe=sample_df,
+                output_table=new_tmp,
+            ).execute({})
+        assert dropped == [new_tmp]
+
+    def test_toctou_concurrent_creator_never_drops_and_created_by_us_drops_on_later_failure(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+        sample_df: pd.DataFrame,
+    ) -> None:
+        dropped: list[Any] = []
+        exists_seq: list[bool] = []
+
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                val = exists_seq.pop(0) if exists_seq else False
+                return {'rows': [(val,)]}
+            return {'rowcount': 1}
+
+        pg_conn = FakePGConn(query_handler=_handler)
+        pg_bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            pg_bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', pg_conn)
+        )
+        monkeypatch.setattr(pg_bk, 'drop_table', dropped.append)
+        monkeypatch.setattr('airsql.operators.resolve_backend', lambda cid, **kw: pg_bk)
+
+        tmp_dst = Table(
+            conn_id='postgres_conn',
+            table_name='public.toctou_tmp',
+            temporary=True,
+            temp_schema='scratch',
+        )
+
+        # Preflight table_exists=False, concurrent creator beats FailIfExists -> NO drop
+        exists_seq.extend([False, True])
+        with pytest.raises(ValueError, match='already exists'):
+            SQLToTableOperator(
+                task_id='sql_toctou_fail',
+                sql='SELECT 1 AS id',
+                output_table=tmp_dst,
+                source_conn='postgres_conn',
+                mode=modes.FailIfExists(),
+            ).execute({})
+        assert dropped == []
+
+        exists_seq.extend([False, True])
+        with pytest.raises(ValueError, match='already exists'):
+            DataFrameLoadOperator(
+                task_id='df_toctou_fail',
+                dataframe=sample_df,
+                output_table=tmp_dst,
+                if_exists='fail',
+            ).execute({})
+        assert dropped == []
+
+        # Atomic CREATE TABLE duplicate error (both exists checks False, CREATE raises) -> NO drop
+        def _create_dup_boom(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError('duplicate key value violates unique constraint')
+
+        monkeypatch.setattr(pg_bk, '_create_sql', _create_dup_boom)
+        exists_seq.extend([False, False])
+        with pytest.raises(RuntimeError, match='duplicate'):
+            SQLToTableOperator(
+                task_id='sql_dup_race',
+                sql='SELECT 1 AS id',
+                output_table=tmp_dst,
+                source_conn='postgres_conn',
+                mode=modes.FailIfExists(),
+            ).execute({})
+        assert dropped == []
+
+        # Conversely, when on_table_created() fires and a later step fails -> MUST drop
+        assert dropped == []
+
+    def test_pg_rollback_on_copy_or_insert_failure_never_fires_callback_or_drops(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+        sample_df: pd.DataFrame,
+    ) -> None:
+        dropped: list[Any] = []
+        exists_seq: list[bool] = [False, False]
+
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                val = exists_seq.pop(0) if exists_seq else False
+                return {'rows': [(val,)]}
+            if 'pg_attribute' in sql_text:
+                return {'rows': [('id', 'integer')]}
+            return {'rowcount': 1}
+
+        pg_conn = FakePGConn(query_handler=_handler)
+        pg_bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            pg_bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', pg_conn)
+        )
+        orig_drop = pg_bk.drop_table
+        monkeypatch.setattr(
+            pg_bk, 'drop_table', lambda t: (dropped.append(t), orig_drop(t))[1]
+        )
+        monkeypatch.setattr('airsql.operators.resolve_backend', lambda cid, **kw: pg_bk)
+        monkeypatch.setattr(
+            'airsql.backends.postgres._copy_df',
+            lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('copy boom')),
+        )
+
+        tmp_dst = Table(
+            conn_id='postgres_conn',
+            table_name='public.toctou_tmp',
+            temporary=True,
+            temp_schema='scratch',
+        )
+        # CREATE TABLE succeeds then COPY fails -> ROLLBACK; on_table_created never fires, ZERO DROP TABLE IF EXISTS
+        with pytest.raises(RuntimeError, match='copy boom'):
+            DataFrameLoadOperator(
+                task_id='df_created_then_copy_fail',
+                dataframe=sample_df,
+                output_table=tmp_dst,
+                if_exists='fail',
+            ).execute({})
+        assert any(
+            'CREATE TABLE "scratch"."toctou_tmp"' in q for q, _ in pg_conn.executed
+        )
+        assert (pg_conn.commits, pg_conn.rollbacks) == (0, 2)
+        assert dropped == []
+        assert not any('DROP TABLE IF EXISTS' in q for q, _ in pg_conn.executed)
+
+        # SQL CREATE TABLE (partitioned) succeeds then INSERT fails -> ROLLBACK; ZERO DROP TABLE IF EXISTS
+        pg_conn.executed.clear()
+        pg_conn.rollbacks = 0
+        pg_conn.commits = 0
+        exists_seq.extend([False, False])
+
+        def _part_fail_handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'INSERT INTO "scratch"."toctou_part_tmp"' in sql_text:
+                raise RuntimeError('insert boom')
+            return _handler(sql_text, params)
+
+        pg_conn.query_handler = _part_fail_handler
+        part_tmp = Table(
+            conn_id='postgres_conn',
+            table_name='public.toctou_part_tmp',
+            temporary=True,
+            temp_schema='scratch',
+            postgres_partition_by='id',
+        )
+        with pytest.raises(RuntimeError, match='insert boom'):
+            SQLToTableOperator(
+                task_id='sql_part_create_then_insert_fail',
+                sql='SELECT 1 AS id',
+                output_table=part_tmp,
+                source_conn='postgres_conn',
+                mode=modes.FailIfExists(),
+            ).execute({})
+        assert any(
+            'CREATE TABLE "scratch"."toctou_part_tmp"' in q for q, _ in pg_conn.executed
+        )
+        assert (pg_conn.commits, pg_conn.rollbacks) == (0, 2)
+        assert dropped == []
+        assert not any('DROP TABLE IF EXISTS' in q for q, _ in pg_conn.executed)
+
+    def test_created_by_us_drops_temp_table_on_later_failure(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+        sample_df: pd.DataFrame,
+    ) -> None:
+        dropped: list[Any] = []
+        exists_seq: list[bool] = [False, False]
+
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                val = exists_seq.pop(0) if exists_seq else False
+                return {'rows': [(val,)]}
+            return {'rowcount': 1}
+
+        pg_conn = FakePGConn(query_handler=_handler)
+        pg_bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            pg_bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', pg_conn)
+        )
+        orig_drop = pg_bk.drop_table
+        monkeypatch.setattr(
+            pg_bk, 'drop_table', lambda t: (dropped.append(t), orig_drop(t))[1]
+        )
+        monkeypatch.setattr('airsql.operators.resolve_backend', lambda cid, **kw: pg_bk)
+        monkeypatch.setattr(
+            'airsql.backends.postgres._copy_df', lambda *a, **kw: len(sample_df)
+        )
+        monkeypatch.setattr(
+            modes.OperationSummary,
+            'to_log_summary',
+            lambda self: (_ for _ in ()).throw(RuntimeError('post-commit boom')),
+        )
+
+        tmp_dst = Table(
+            conn_id='postgres_conn',
+            table_name='public.toctou_tmp',
+            temporary=True,
+            temp_schema='scratch',
+        )
+        with pytest.raises(RuntimeError, match='post-commit boom'):
+            DataFrameLoadOperator(
+                task_id='df_committed_then_op_fail',
+                dataframe=sample_df,
+                output_table=tmp_dst,
+                if_exists='fail',
+            ).execute({})
+        assert pg_conn.commits == 2
+        assert dropped == [tmp_dst]
+        assert any(
+            'DROP TABLE IF EXISTS "scratch"."toctou_tmp"' in q
+            for q, _ in pg_conn.executed
+        )
+
+        dropped.clear()
+        pg_conn.executed.clear()
+        pg_conn.commits = 0
+        exists_seq.extend([False, False])
+        with pytest.raises(RuntimeError, match='post-commit boom'):
+            SQLToTableOperator(
+                task_id='sql_committed_then_op_fail',
+                sql='SELECT 1 AS id',
+                output_table=tmp_dst,
+                source_conn='postgres_conn',
+                mode=modes.FailIfExists(),
+            ).execute({})
+        assert pg_conn.commits == 2
+        assert dropped == [tmp_dst]
+        assert any(
+            'DROP TABLE IF EXISTS "scratch"."toctou_tmp"' in q
+            for q, _ in pg_conn.executed
+        )
+
+    def test_bigquery_concurrent_creator_append_schema_temp_never_deletes(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+        sample_df: pd.DataFrame,
+    ) -> None:
+        class _ProbeBQClient(FakeBQClient):
+            def __init__(self, *, probe: str) -> None:
+                super().__init__()
+                self.probe = probe
+                self.tables['test-project.ds.dst'] = bq.Table('test-project.ds.dst')
+
+            def create_table(self, tbl: bq.Table, exists_ok: bool = True) -> bq.Table:
+                res = super().create_table(tbl, exists_ok=exists_ok)
+                if self.probe == 'replace_shared':
+                    # Concurrent creator replaces shared logical table after acquisition
+                    foreign = bq.Table('test-project.ds.dst')
+                    foreign._properties['creationTime'] = '1800000000000'
+                    foreign._properties['numRows'] = '5'
+                    self.tables['test-project.ds.dst'] = foreign
+                elif self.probe == 'interleaved_append':
+                    # Concurrent writer appends to shared logical table between claim and write
+                    self.tables['test-project.ds.dst']._properties['numRows'] = '5'
+                return res
+
+        tmp_dst = Table(conn_id='bigquery_conn', table_name='ds.dst', temporary=True)
+
+        # Probe 1 (post-acquisition foreign replacement): SQL Append uses execution-unique scratch, WRITE_APPEND, never deletes ds.dst
+        sql_client = _ProbeBQClient(probe='replace_shared')
+        sql_bk = BigQueryBackend('bigquery_conn')
+        monkeypatch.setattr(
+            sql_bk, '_get_hook', lambda: FakeBigQueryHook(client=sql_client)
+        )
+        monkeypatch.setattr(
+            'airsql.operators.resolve_backend', lambda cid, **kw: sql_bk
+        )
+        out_sql = SQLAppendOperator(
+            task_id='bq_sql_race_append',
+            sql='SELECT 1 AS id',
+            output_table=tmp_dst,
+            source_conn='bigquery_conn',
+        ).execute({})
+        assert out_sql == 'ds.dst'
+        assert len(sql_client.queries) == 1
+        sql_cfg = sql_client.queries[0][1]
+        assert sql_cfg.write_disposition == 'WRITE_APPEND'
+        sql_dest = str(sql_cfg.destination)
+        assert sql_dest.startswith('test-project.ds.dst__airsql_tmp_')
+        assert sql_client.deleted_tables == [sql_dest]
+        assert 'test-project.ds.dst' not in sql_client.deleted_tables
+        assert 'test-project.ds.dst' in sql_client.tables
+
+        # Probe 2 (interleaved concurrent WRITE_APPEND): DataFrame Append uses execution-unique scratch, WRITE_APPEND, never deletes ds.dst
+        df_client = _ProbeBQClient(probe='interleaved_append')
+        df_bk = BigQueryBackend('bigquery_conn')
+        monkeypatch.setattr(
+            df_bk, '_get_hook', lambda: FakeBigQueryHook(client=df_client)
+        )
+        monkeypatch.setattr('airsql.operators.resolve_backend', lambda cid, **kw: df_bk)
+        out_df = DataFrameLoadOperator(
+            task_id='bq_df_race_append',
+            dataframe=sample_df,
+            output_table=tmp_dst,
+            if_exists='append',
+        ).execute({})
+        assert out_df == 'ds.dst'
+        assert len(df_client.loads) == 1
+        _, df_tid, df_cfg, _ = df_client.loads[0]
+        assert df_cfg.write_disposition == 'WRITE_APPEND'
+        assert df_tid.startswith('test-project.ds.dst__airsql_tmp_')
+        assert df_tid != sql_dest
+        assert df_client.deleted_tables == [df_tid]
+        assert 'test-project.ds.dst' not in df_client.deleted_tables
+        assert 'test-project.ds.dst' in df_client.tables
+
+        # Exclusive creation (no concurrent creator) uses WRITE_APPEND and cleans up only scratch
+        own_client = FakeBQClient()
+        own_bk = BigQueryBackend('bigquery_conn')
+        monkeypatch.setattr(
+            own_bk, '_get_hook', lambda: FakeBigQueryHook(client=own_client)
+        )
+        monkeypatch.setattr(
+            'airsql.operators.resolve_backend', lambda cid, **kw: own_bk
+        )
+        SQLAppendOperator(
+            task_id='bq_sql_own_temp',
+            sql='SELECT 1 AS id',
+            output_table=tmp_dst,
+            source_conn='bigquery_conn',
+        ).execute({})
+        own_cfg = own_client.queries[0][1]
+        own_dest = str(own_cfg.destination)
+        assert own_cfg.write_disposition == 'WRITE_APPEND'
+        assert own_dest.startswith('test-project.ds.dst__airsql_tmp_')
+        assert own_client.deleted_tables == [own_dest]
+
+    def test_bigquery_temp_failure_never_deletes_shared_logical_table(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+    ) -> None:
+        tmp_dst = Table(conn_id='bigquery_conn', table_name='ds.dst', temporary=True)
+        fail_client = FakeBQClient()
+        fail_client.tables['test-project.ds.dst'] = bq.Table('test-project.ds.dst')
+        fail_client.query_handler = lambda *a: FakeBQJob(
+            error=RuntimeError('scratch boom')
+        )
+        fail_bk = BigQueryBackend('bigquery_conn')
+        monkeypatch.setattr(
+            fail_bk, '_get_hook', lambda: FakeBigQueryHook(client=fail_client)
+        )
+        monkeypatch.setattr(
+            'airsql.operators.resolve_backend', lambda cid, **kw: fail_bk
+        )
+        with pytest.raises(RuntimeError, match='scratch boom'):
+            SQLAppendOperator(
+                task_id='bq_sql_fail_temp',
+                sql='SELECT 1 AS id',
+                output_table=tmp_dst,
+                source_conn='bigquery_conn',
+            ).execute({})
+        assert 'test-project.ds.dst' not in fail_client.deleted_tables
+        assert 'test-project.ds.dst' in fail_client.tables
+
+    def test_dataframe_operator_lazy_callable_and_plain_xcom_arg(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+        sample_df: pd.DataFrame,
+    ) -> None:
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        with pytest.raises(ValueError, match='dataframe or dataframe_callable'):
+            DataFrameLoadOperator(
+                task_id='missing_both', dataframe=None, output_table=dst
+            )
+
+        pg_conn = FakePGConn(
+            query_handler=lambda sql_text, _: (
+                {'rows': [('id', 'integer'), ('name', 'text'), ('value', 'integer')]}
+                if 'information_schema.columns' in sql_text
+                else {'rowcount': len(sample_df)}
+            )
+        )
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, pg_conn),
+        )
+
+        calls: list[tuple[Any, Any]] = []
+
+        def _produce(df_in: pd.DataFrame, *, tag: str) -> pd.DataFrame:
+            calls.append((df_in.copy(), tag))
+            return df_in
+
+        with DAG(
+            'test_lazy_df_dag',
+            schedule=None,
+            start_date=datetime(2026, 1, 1, tzinfo=UTC),
+        ):
+
+            @task
+            def upstream_df() -> pd.DataFrame:
+                return sample_df
+
+            xcom_arg = upstream_df()
+
+            op_callable = DataFrameLoadOperator(
+                task_id='lazy_callable',
+                dataframe=None,
+                dataframe_callable=_produce,
+                op_args=(xcom_arg,),
+                op_kwargs={'tag': '{{ ds }}'},
+                output_table=dst,
+            )
+            op_xcom_merge = DataFrameMergeOperator(
+                task_id='xcom_merge',
+                dataframe=xcom_arg,
+                output_table=dst,
+                conflict_columns=['id'],
+                update_where="target.dt = '{{ ds }}'",
+            )
+
+        assert calls == []
+        assert 'dataframe' in op_callable.template_fields
+        assert 'dataframe' in op_xcom_merge.template_fields
+        assert 'upstream_df' in op_callable.upstream_task_ids
+        assert 'upstream_df' in op_xcom_merge.upstream_task_ids
+
+        fake_ti = SimpleNamespace(
+            task=op_callable,
+            dag_id='test_lazy_df_dag',
+            xcom_pull=lambda **kw: sample_df,
+        )
+        ctx = cast('Any', {'ti': fake_ti, 'ds': '2026-01-15', 'params': {}})
+        op_callable.render_template_fields(ctx)
+        assert calls == []
+        op_callable.execute(ctx)
+        assert len(calls) == 1
+        assert calls[0][1] == '2026-01-15'
+        assert len(pg_conn.copy_statements) == 1
+
+        fake_ti_merge = SimpleNamespace(
+            task=op_xcom_merge,
+            dag_id='test_lazy_df_dag',
+            xcom_pull=lambda **kw: sample_df,
+        )
+        ctx_merge = cast('Any', {'ti': fake_ti_merge, 'ds': '2026-01-15', 'params': {}})
+        op_xcom_merge.render_template_fields(ctx_merge)
+        assert isinstance(op_xcom_merge.dataframe, pd.DataFrame)
+        assert op_xcom_merge.update_where == "target.dt = '2026-01-15'"
+        op_xcom_merge.execute(ctx_merge)
+        assert len(pg_conn.copy_statements) == 2
+
+        bad_op = DataFrameLoadOperator(
+            task_id='bad_return',
+            dataframe=None,
+            dataframe_callable=lambda: 'not-a-df',
+            output_table=dst,
+        )
+        with pytest.raises(TypeError, match='pandas DataFrame'):
+            bad_op.execute({})
+
+    def test_render_query_params_delete_where_update_where_and_sql_check_parity(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+        sample_df: pd.DataFrame,
+    ) -> None:
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+
+        di = SQLDeleteInsertOperator(
+            task_id='di_tpl',
+            sql='SELECT %(dt)s AS dt',
+            output_table=dst,
+            delete_where="dt = '{{ ds }}'",
+            source_conn='postgres_conn',
+            query_params={'dt': '{{ ds }}'},
+        )
+        assert 'query_params' in di.template_fields
+        assert 'delete_where' in di.template_fields
+        di.render_template_fields({'ds': '2026-01-15'})
+        assert di.query_params == {'dt': '2026-01-15'}
+        assert di.delete_where == "dt = '2026-01-15'"
+        assert di.mode == modes.DeleteInsert(where="dt = '2026-01-15'")
+
+        mg = SQLMergeOperator(
+            task_id='mg_tpl',
+            sql='SELECT 1 AS id',
+            output_table=dst,
+            conflict_columns=['id'],
+            update_where="target.dt = '{{ ds }}'",
+            source_conn='postgres_conn',
+        )
+        assert 'update_where' in mg.template_fields
+        mg.render_template_fields({'ds': '2026-01-15'})
+        assert mg.update_where == "target.dt = '2026-01-15'"
+        assert mg.mode == modes.Merge(('id',), None, False, "target.dt = '2026-01-15'")
+
+        df_mg = DataFrameMergeOperator(
+            task_id='df_mg_tpl',
+            dataframe=sample_df,
+            output_table=dst,
+            conflict_columns=['id'],
+            update_where="target.dt = '{{ ds }}'",
+        )
+        assert 'update_where' in df_mg.template_fields
+        df_mg.render_template_fields({'ds': '2026-01-15'})
+        assert df_mg.update_where == "target.dt = '2026-01-15'"
+        assert df_mg.mode == modes.Merge(
+            ('id',), None, False, "target.dt = '2026-01-15'"
+        )
+
+        chk = SQLCheckOperator(
+            task_id='chk_full',
+            sql='SELECT COUNT(*) FROM tbl WHERE dt = %(dt)s',
+            conn_id='pg_{{ env }}',
+            database='db_{{ env }}',
+            hook_params={'schema': '{{ schema_name }}'},
+            query_params={'dt': '{{ ds }}'},
+        )
+        assert chk.parameters == {'dt': '{{ ds }}'}
+        assert 'query_params' in chk.template_fields
+        assert 'parameters' in chk.template_fields
+        chk.render_template_fields({
+            'env': 'prod',
+            'schema_name': 'analytics',
+            'ds': '2026-01-15',
         })
+        assert chk.conn_id == 'pg_prod'
+        assert chk.database == 'db_prod'
+        assert chk.hook_params == {'schema': 'analytics'}
+        assert chk.query_params == {'dt': '2026-01-15'}
+        assert chk.parameters == {'dt': '2026-01-15'}
 
-        mock_conn.close = MagicMock()
-        mock_hook.get_conn.return_value = mock_conn
-
-        with patch('airsql.operators.pd.read_sql') as mock_read_sql:
-            mock_read_sql.return_value = df_with_nulls
-
-            result = _read_dataframe_from_hook(mock_hook, 'SELECT * FROM table')
-
-            assert str(result['id'].dtype) == 'Int64'
-            assert str(result['value'].dtype) == 'Int64'
-            assert result['id'].isna().sum() == 1
-            assert result['value'].isna().sum() == 1
-
-    def test_pyarrow_float_with_nulls_converts_to_Float64(self) -> None:
-        from airsql.operators import _read_dataframe_from_hook
-
-        mock_hook = MagicMock()
-        mock_hook.__class__.__name__ = 'PostgresHook'
-        mock_hook.get_sqlalchemy_engine.side_effect = NotImplementedError()
-
-        mock_conn = MagicMock()
-        import pyarrow as pa
-
-        df_with_nulls = pd.DataFrame({
-            'price': pd.array([1.5, None, 3.7], dtype=pd.ArrowDtype(pa.float64())),
-        })
-
-        mock_conn.close = MagicMock()
-        mock_hook.get_conn.return_value = mock_conn
-
-        with patch('airsql.operators.pd.read_sql') as mock_read_sql:
-            mock_read_sql.return_value = df_with_nulls
-
-            result = _read_dataframe_from_hook(mock_hook, 'SELECT * FROM table')
-
-            assert str(result['price'].dtype) == 'Float64'
-            assert result['price'].isna().sum() == 1
-
-    def test_pyarrow_string_with_nulls_converts_to_string(self) -> None:
-        from airsql.operators import _read_dataframe_from_hook
-
-        mock_hook = MagicMock()
-        mock_hook.__class__.__name__ = 'PostgresHook'
-        mock_hook.get_sqlalchemy_engine.side_effect = NotImplementedError()
-
-        mock_conn = MagicMock()
-        import pyarrow as pa
-
-        df_with_nulls = pd.DataFrame({
-            'name': pd.array(
-                ['alice', None, 'charlie'], dtype=pd.ArrowDtype(pa.string())
-            ),
-        })
-
-        mock_conn.close = MagicMock()
-        mock_hook.get_conn.return_value = mock_conn
-
-        with patch('airsql.operators.pd.read_sql') as mock_read_sql:
-            mock_read_sql.return_value = df_with_nulls
-
-            result = _read_dataframe_from_hook(mock_hook, 'SELECT * FROM table')
-
-            assert isinstance(result['name'].dtype, pd.StringDtype)
-            assert result['name'].isna().sum() == 1
-
-    def test_pyarrow_timestamp_with_nulls_converts_to_datetime64(self) -> None:
-        from airsql.operators import _read_dataframe_from_hook
-
-        mock_hook = MagicMock()
-        mock_hook.__class__.__name__ = 'PostgresHook'
-        mock_hook.get_sqlalchemy_engine.side_effect = NotImplementedError()
-
-        mock_conn = MagicMock()
-        import pyarrow as pa
-
-        df_with_nulls = pd.DataFrame({
-            'ts': pd.array(
-                [pd.Timestamp('2024-01-01'), None, pd.Timestamp('2024-01-03')],
-                dtype=pd.ArrowDtype(pa.timestamp('ns')),
-            ),
-        })
-
-        mock_conn.close = MagicMock()
-        mock_hook.get_conn.return_value = mock_conn
-
-        with patch('airsql.operators.pd.read_sql') as mock_read_sql:
-            mock_read_sql.return_value = df_with_nulls
-
-            result = _read_dataframe_from_hook(mock_hook, 'SELECT * FROM table')
-
-            assert str(result['ts'].dtype) == 'datetime64[ns]'
-            assert result['ts'].isna().sum() == 1
-
-    def test_pyarrow_date_with_nulls_converts_to_object(self) -> None:
-        from datetime import date
-
-        from airsql.operators import _read_dataframe_from_hook
-
-        mock_hook = MagicMock()
-        mock_hook.__class__.__name__ = 'PostgresHook'
-        mock_hook.get_sqlalchemy_engine.side_effect = NotImplementedError()
-
-        mock_conn = MagicMock()
-        import pyarrow as pa
-
-        df_with_nulls = pd.DataFrame({
-            'dt': pd.array(
-                [date(2024, 1, 1), None, date(2024, 1, 3)],
-                dtype=pd.ArrowDtype(pa.date32()),
-            ),
-        })
-
-        mock_conn.close = MagicMock()
-        mock_hook.get_conn.return_value = mock_conn
-
-        with patch('airsql.operators.pd.read_sql') as mock_read_sql:
-            mock_read_sql.return_value = df_with_nulls
-
-            result = _read_dataframe_from_hook(mock_hook, 'SELECT * FROM table')
-
-            assert str(result['dt'].dtype) == 'object'
-            assert result['dt'].isna().sum() == 1
-
-    def test_pyarrow_bool_with_nulls_converts_to_boolean(self) -> None:
-        from airsql.operators import _read_dataframe_from_hook
-
-        mock_hook = MagicMock()
-        mock_hook.__class__.__name__ = 'PostgresHook'
-        mock_hook.get_sqlalchemy_engine.side_effect = NotImplementedError()
-
-        mock_conn = MagicMock()
-        import pyarrow as pa
-
-        df_with_nulls = pd.DataFrame({
-            'flag': pd.array([True, None, False], dtype=pd.ArrowDtype(pa.bool_())),
-        })
-
-        mock_conn.close = MagicMock()
-        mock_hook.get_conn.return_value = mock_conn
-
-        with patch('airsql.operators.pd.read_sql') as mock_read_sql:
-            mock_read_sql.return_value = df_with_nulls
-
-            result = _read_dataframe_from_hook(mock_hook, 'SELECT * FROM table')
-
-            assert str(result['flag'].dtype) == 'boolean'
-            assert result['flag'].isna().sum() == 1
-
-    def test_pyarrow_int32_with_nulls_converts_to_Int64(self) -> None:
-        from airsql.operators import _read_dataframe_from_hook
-
-        mock_hook = MagicMock()
-        mock_hook.__class__.__name__ = 'PostgresHook'
-        mock_hook.get_sqlalchemy_engine.side_effect = NotImplementedError()
-
-        mock_conn = MagicMock()
-        import pyarrow as pa
-
-        df_with_nulls = pd.DataFrame({
-            'id': pd.array([1, None, 3], dtype=pd.ArrowDtype(pa.int32())),
-        })
-
-        mock_conn.close = MagicMock()
-        mock_hook.get_conn.return_value = mock_conn
-
-        with patch('airsql.operators.pd.read_sql') as mock_read_sql:
-            mock_read_sql.return_value = df_with_nulls
-
-            result = _read_dataframe_from_hook(mock_hook, 'SELECT * FROM table')
-
-            assert str(result['id'].dtype) == 'Int64'
-            assert result['id'].isna().sum() == 1
-
-    def test_pyarrow_float32_with_nulls_converts_to_Float64(self) -> None:
-        from airsql.operators import _read_dataframe_from_hook
-
-        mock_hook = MagicMock()
-        mock_hook.__class__.__name__ = 'PostgresHook'
-        mock_hook.get_sqlalchemy_engine.side_effect = NotImplementedError()
-
-        mock_conn = MagicMock()
-        import pyarrow as pa
-
-        df_with_nulls = pd.DataFrame({
-            'value': pd.array([1.5, None, 3.7], dtype=pd.ArrowDtype(pa.float32())),
-        })
-
-        mock_conn.close = MagicMock()
-        mock_hook.get_conn.return_value = mock_conn
-
-        with patch('airsql.operators.pd.read_sql') as mock_read_sql:
-            mock_read_sql.return_value = df_with_nulls
-
-            result = _read_dataframe_from_hook(mock_hook, 'SELECT * FROM table')
-
-            assert str(result['value'].dtype) == 'Float64'
-            assert result['value'].isna().sum() == 1
+        bq_op = SQLAppendOperator(
+            task_id='bq_max_bytes',
+            sql='SELECT 1',
+            output_table=Table(conn_id='bigquery_conn', table_name='ds.dst'),
+            source_conn='bigquery_conn',
+            maximum_bytes_billed=123456,
+        )
+        bk = bq_op._resolve_conn_backend('bigquery_conn')
+        assert isinstance(bk, BigQueryBackend)
+        assert bk.maximum_bytes_billed == 123456

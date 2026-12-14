@@ -1,487 +1,448 @@
-import fnmatch
-from typing import Any, List, Optional, Set
+"""Operator to transfer data from BigQuery to PostgreSQL via GCS staging."""
 
-from airflow.sdk import Asset, BaseOperator, Context
+from __future__ import annotations
 
-from airsql.enums import BigQueryExportFormat
+import re
+import uuid
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
+
+from airflow.providers.google.cloud.operators.bigquery import BigQueryInsertJobOperator
+from airflow.providers.google.cloud.transfers import bigquery_to_gcs
+from airflow.sdk import BaseOperator
+from psycopg import sql
+
+from airsql import enums
+from airsql._lineage import build_openlineage_facets
+from airsql.transfers import _common as cmn
+from airsql.transfers.gcs_postgres import GCSToPostgresOperator
+
+if TYPE_CHECKING:
+    from collections.abc import Collection, Sequence
+
+    import jinja2
+    from airflow.sdk import Context
+
+_EXTRACT_FMT = {
+    'parquet': 'PARQUET',
+    'csv': 'CSV',
+    'jsonl': 'NEWLINE_DELIMITED_JSON',
+    'json': 'NEWLINE_DELIMITED_JSON',
+}
+_EXPORT_SQL_FMT = {
+    'parquet': 'PARQUET',
+    'csv': 'CSV',
+    'jsonl': 'JSON',
+    'json': 'JSON',
+}
+_TF = [
+    'source_table',
+    'destination_table',
+    'gcs_temp_path',
+    'sql',
+    'where',
+    'delete_where',
+]
+_GCS_BUCKET_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,220}[A-Za-z0-9])?$')
+_FORBIDDEN_OPTION_CHARS = frozenset({"'", '"', '`', ';', '\\', '\n', '\r', '\t', '\0'})
+_ASCII_PRINTABLE_MIN = 32
+_ASCII_DEL = 127
+_HINT_KEYS = (
+    'dag_id',
+    'task_id',
+    'run_id',
+    'ts_nodash',
+    'map_index',
+    'try_number',
+    'ti',
+    'task_instance',
+    'dag',
+    'dag_run',
+)
+
+
+def _has_forbidden_option_chars(value: str) -> bool:
+    return (
+        any(
+            ch in _FORBIDDEN_OPTION_CHARS
+            or ch.isspace()
+            or ord(ch) < _ASCII_PRINTABLE_MIN
+            or ord(ch) == _ASCII_DEL
+            for ch in value
+        )
+        or '--' in value
+        or '/*' in value
+        or '*/' in value
+    )
+
+
+def _validate_export_options(
+    bucket: str, object_path: str, export_format_token: str
+) -> str:
+    if export_format_token not in {*_EXTRACT_FMT.values(), *_EXPORT_SQL_FMT.values()}:
+        raise ValueError(f'Invalid BigQuery export format {export_format_token!r}')
+    if not isinstance(bucket, str) or not _GCS_BUCKET_RE.fullmatch(bucket):
+        raise ValueError(f'Invalid GCS bucket name {bucket!r}')
+    if (
+        not isinstance(object_path, str)
+        or not object_path
+        or object_path.startswith(('gs://', '/'))
+        or '//' in object_path
+        or _has_forbidden_option_chars(object_path)
+    ):
+        raise ValueError(f'Invalid GCS staging path {object_path!r}')
+    uri = f'gs://{bucket}/{object_path}'
+    if _has_forbidden_option_chars(uri):
+        raise ValueError(f'Invalid GCS export URI {uri!r}')
+    return uri
+
+
+def _build_export_data_sql(
+    uri: str, export_format_sql: str, source_query: str, *, include_header: bool
+) -> str:
+    options = [f"uri='{uri}'", f"format='{export_format_sql}'", 'overwrite=false']
+    if include_header:
+        options.append('header=true')
+    return f'EXPORT DATA OPTIONS({", ".join(options)}) AS {source_query}'
+
+
+def _inject_execution_nonce(path: str) -> str:
+    if not path or path.startswith(('gs://', '/')) or '//' in path:
+        return path
+    nonce = f'run_{uuid.uuid4().hex[:8]}'
+    parent, sep, name = path.rpartition('/')
+    if not sep:
+        return f'{nonce}/{name}'
+    if not name:
+        return f'{parent}/{nonce}/data'
+    return f'{parent}/{nonce}/{name}'
+
+
+def _execution_prefix_pattern(out: str) -> str:
+    parent, sep, _ = out.rpartition('/')
+    if sep and parent and '*' not in parent:
+        return f'{parent}/*'
+    return out
+
+
+def _validate_init_params(
+    *,
+    source_project_dataset_table: str | None,
+    sql_query: str | None,
+    where: str | None,
+    fmt: str,
+    replace: bool,
+    conflict_columns: Sequence[str] | None,
+    partition_column: str | None,
+    delete_where: str | None,
+    maximum_bytes_billed: int | None,
+) -> None:
+    cmn.validate_source(source_project_dataset_table, sql_query, where)
+    if fmt not in enums.BigQueryExportFormat.values():
+        raise ValueError(f"Unsupported export_format '{fmt}'")
+    strategies = (replace, conflict_columns, partition_column, delete_where)
+    if sum(map(bool, strategies)) > 1:
+        raise ValueError('Load strategies are mutually exclusive')
+    if maximum_bytes_billed is not None and (
+        isinstance(maximum_bytes_billed, bool) or maximum_bytes_billed <= 0
+    ):
+        raise ValueError('maximum_bytes_billed must be a positive integer')
 
 
 class BigQueryToPostgresOperator(BaseOperator):
-    """Transfer data from BigQuery to PostgreSQL via GCS staging.
+    """Transfer data from BigQuery to PostgreSQL via GCS staging."""
 
-    This operator extracts data from BigQuery to a temporary GCS location,
-    then loads into PostgreSQL. Includes source validation, automatic format
-    detection, and cleanup.
-
-    Args:
-        source_project_dataset_table: BigQuery source table
-            (project.dataset.table or dataset.table). Required if sql is not provided.
-        sql: SQL query to export. Mutually exclusive with source_project_dataset_table.
-            If provided, the query result is exported to PostgreSQL.
-        where: WHERE clause to filter data. Only applies when source_project_dataset_table
-            is used. Mutually exclusive with sql.
-        postgres_conn_id: PostgreSQL connection ID.
-        destination_table: PostgreSQL destination table (schema.table).
-        gcp_conn_id: GCP connection ID. Defaults to 'google_cloud_default'.
-        gcs_bucket: GCS bucket for temporary staging.
-        gcs_temp_path: GCS path for temp files. Auto-generated if not provided.
-        export_format: Export format: 'parquet', 'csv', 'jsonl', or 'avro'.
-            Defaults to 'parquet'.
-        auto_detect_json_columns: If True, detect JSON columns from BigQuery.
-            Defaults to True.
-        check_source_exists: If True, validate source has data before transfer.
-        source_table_check_sql: Custom SQL for source validation. Optional.
-        conflict_columns: Columns for upsert conflict resolution. Optional.
-        replace: If True, replace table content. If False and conflict_columns
-            provided, perform upsert. Defaults to True.
-        create_if_empty: If True, create table when source is empty.
-            Defaults to False.
-        create_if_missing: If True, create table if it doesn't exist.
-            Defaults to False.
-        partition_column: Column name for partitioning. When set, creates one
-            partition per unique value in the column. Requires replace=False.
-            Defaults to None.
-        postgres_type_overrides: Per-column PostgreSQL type hints used when
-            creating destination tables. Optional.
-        emit_asset: If True, emit Airflow asset for lineage. Defaults to True.
-        cleanup_temp_files: If True, delete GCS temp files after load. Defaults to True.
-        dry_run: If True, simulate the operation without writing data.
-    """
-
-    template_fields = [
-        'source_table',
-        'destination_table',
-        'gcs_temp_path',
-        'sql',
-        'where',
-    ]
+    template_fields: Collection[str] = _TF
     ui_color = '#336791'
-
-    VALID_EXPORT_FORMATS = {'parquet', 'csv', 'jsonl', 'avro'}
-
-    FORMAT_EXTENSION_MAP = {
-        'parquet': '.parquet',
-        'csv': '.csv',
-        'jsonl': '.jsonl',
-        'avro': '.avro',
-    }
-
-    FORMAT_API_MAP = {
-        'parquet': 'PARQUET',
-        'csv': 'CSV',
-        'jsonl': 'NEWLINE_DELIMITED_JSON',
-        'avro': 'AVRO',
-    }
-
-    JSON_COLUMN_TYPES = {'JSON', 'JSONB'}
-
-    BQ_TO_PG_TYPE_MAP = {
-        'INTEGER': 'integer',
-        'INT64': 'integer',
-        'FLOAT': 'double precision',
-        'FLOAT64': 'double precision',
-        'NUMERIC': 'numeric',
-        'BIGNUMERIC': 'numeric',
-        'BOOLEAN': 'boolean',
-        'BOOL': 'boolean',
-        'STRING': 'text',
-        'BYTES': 'bytea',
-        'DATE': 'date',
-        'DATETIME': 'timestamp',
-        'TIME': 'time',
-        'TIMESTAMP': 'timestamptz',
-        'JSON': 'jsonb',
-    }
-
-    TABLE_NAME_WITH_PROJECT_PARTS = 3
-    TABLE_NAME_WITHOUT_PROJECT_PARTS = 2
 
     def __init__(
         self,
         *,
-        source_project_dataset_table: Optional[str] = None,
-        sql: Optional[str] = None,
-        where: Optional[str] = None,
+        source_project_dataset_table: str | None = None,
+        sql: str | None = None,
+        where: str | None = None,
         postgres_conn_id: str,
         destination_table: str,
         gcp_conn_id: str = 'google_cloud_default',
         gcs_bucket: str,
-        gcs_temp_path: Optional[str] = None,
-        export_format: str = BigQueryExportFormat.PARQUET,
+        gcs_temp_path: str | None = None,
+        export_format: str = enums.BigQueryExportFormat.PARQUET,
         auto_detect_json_columns: bool = True,
         check_source_exists: bool = True,
-        source_table_check_sql: Optional[str] = None,
-        conflict_columns: Optional[List[str]] = None,
+        source_table_check_sql: str | None = None,
+        conflict_columns: Sequence[str] | None = None,
         replace: bool = True,
+        delete_where: str | None = None,
         create_if_empty: bool = False,
         create_if_missing: bool = False,
-        partition_column: Optional[str] = None,
-        postgres_type_overrides: Optional[dict] = None,
+        evolve_schema: bool = False,
+        primary_key: Sequence[str] | None = None,
+        update_where: str | None = None,
+        lock_timeout: int | str | None = None,
+        statement_timeout: int | str | None = None,
+        partition_column: str | None = None,
+        postgres_type_overrides: Mapping[str, str] | None = None,
+        grant_table_privileges: bool = False,
         emit_asset: bool = True,
         cleanup_temp_files: bool = True,
         dry_run: bool = False,
-        batch_size: Optional[int] = 50000,
-        **kwargs,
-    ):
+        batch_size: int | None = 50_000,
+        maximum_bytes_billed: int | None = None,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> None:
         super().__init__(**kwargs)
-
-        if not source_project_dataset_table and not sql:
-            raise ValueError(
-                'Either source_project_dataset_table or sql must be provided'
-            )
-        if source_project_dataset_table and sql:
-            raise ValueError(
-                'source_project_dataset_table and sql are mutually exclusive'
-            )
-        if where and sql:
-            raise ValueError(
-                'where clause cannot be used with sql parameter. '
-                'Include the WHERE condition in your sql query instead.'
-            )
-        if partition_column and replace:
-            raise ValueError(
-                'partition_column requires replace=False. '
-                'Partition exchange is an incremental operation.'
-            )
-
+        fmt = export_format.lower()
+        _validate_init_params(
+            source_project_dataset_table=source_project_dataset_table,
+            sql_query=sql,
+            where=where,
+            fmt=fmt,
+            replace=replace,
+            conflict_columns=conflict_columns,
+            partition_column=partition_column,
+            delete_where=delete_where,
+            maximum_bytes_billed=maximum_bytes_billed,
+        )
         self.source_project_dataset_table = source_project_dataset_table
+        self.source_table: str = source_project_dataset_table or ''
         self.sql = sql
         self.where = where
-        self.source_table = source_project_dataset_table or ''
         self.postgres_conn_id = postgres_conn_id
         self.destination_table = destination_table
         self.gcp_conn_id = gcp_conn_id
         self.gcs_bucket = gcs_bucket
-        self.export_format = export_format.lower()
+        self.gcs_temp_path = gcs_temp_path
+        self._explicit_gcs_temp_path = gcs_temp_path is not None
+        self._temp_path_isolated: bool = False
+        self.export_format = fmt
         self.auto_detect_json_columns = auto_detect_json_columns
-
-        if self.export_format not in self.VALID_EXPORT_FORMATS:
-            raise ValueError(
-                f"Unsupported export_format: '{self.export_format}'. "
-                f'Must be one of: {", ".join(sorted(self.VALID_EXPORT_FORMATS))}'
-            )
-
-        file_ext = self.FORMAT_EXTENSION_MAP.get(self.export_format, '.parquet')
-        sanitized_run_id = "{{ run_id | replace(':', '_') | replace('+', '_') }}"
-        self.gcs_temp_path = (
-            gcs_temp_path
-            or f'temp/bq_to_postgres/{self.task_id}/{sanitized_run_id}/data{file_ext}'
-        )
         self.check_source_exists = check_source_exists
         self.source_table_check_sql = source_table_check_sql
-        self.conflict_columns = conflict_columns
+        self.conflict_columns: list[str] | None = (
+            list(conflict_columns) if conflict_columns else None
+        )
         self.replace = replace
+        self.delete_where = delete_where
         self.create_if_empty = create_if_empty
         self.create_if_missing = create_if_missing
+        self.evolve_schema = evolve_schema
+        self.primary_key: tuple[str, ...] = tuple(primary_key or ())
+        self.update_where = update_where
+        self.lock_timeout = lock_timeout
+        self.statement_timeout = statement_timeout
         self.partition_column = partition_column
-        self.postgres_type_overrides = postgres_type_overrides or {}
+        self.postgres_type_overrides: dict[str, str] = dict(
+            postgres_type_overrides or {}
+        )
+        self.grant_table_privileges = grant_table_privileges
         self.emit_asset = emit_asset
         self.cleanup_temp_files = cleanup_temp_files
-        self._skip_execution = dry_run
-        self.batch_size = batch_size
+        self._dry_run = dry_run
+        self.batch_size: int = batch_size or 50_000
+        self.maximum_bytes_billed = maximum_bytes_billed
+        self._render_hints: dict[str, Any] = {}
+        self._init_assets(emit_asset)
 
-        if self.emit_asset:
-            self.outlets = [Asset(f'airsql://database/{self.destination_table}')]
-
-    def execute(self, context: Context) -> Any:
-        """Execute the BigQuery to PostgreSQL transfer."""
-
-        from airsql import __version__
-
-        self.log.info(f'airsql version: {__version__}')
-
-        if self._skip_execution:
-            self.log.info('[DRY RUN] BigQuery to PostgreSQL transfer')
-
-        if self.check_source_exists:
-            self._check_source_data(context)
-
-        actual_export_format = self.export_format
-        actual_gcs_temp_path = self.gcs_temp_path
-        load_gcs_temp_path = actual_gcs_temp_path
-        bq_schema = {}
-
-        if not self._skip_execution:
-            from airflow.providers.google.cloud.hooks.bigquery import (  # noqa: PLC0415
-                BigQueryHook,
+    def _init_assets(self, emit_asset: bool) -> None:
+        if not emit_asset:
+            return
+        if not self.inlets:
+            self.inlets = (
+                [cmn.table_asset('bigquery', self.gcp_conn_id, self.source_table)]
+                if self.source_table
+                else []
             )
-
-            bq_hook = BigQueryHook(gcp_conn_id=self.gcp_conn_id)
-
-            # Get BigQuery schema for type coercion
-            bq_schema = self._get_bq_schema(bq_hook)
-            if bq_schema:
-                self.log.info(f'Fetched BigQuery schema: {bq_schema}')
-
-            if self.auto_detect_json_columns and self.export_format == 'parquet':
-                json_columns = self._detect_json_columns(bq_hook)
-                if json_columns:
-                    self.log.info(
-                        f'Detected JSON columns: {json_columns}. Switching to JSONL format.'
-                    )
-                    actual_export_format = 'jsonl'
-                    actual_gcs_temp_path = self.gcs_temp_path.replace(
-                        '.parquet', '.jsonl'
-                    )
-
-        if not self._skip_execution:
-            if self.sql or self.where:
-                load_gcs_temp_path = self._get_query_export_path(actual_gcs_temp_path)
-
-            self.log.info(
-                f'Extracting data from BigQuery to GCS: gs://{self.gcs_bucket}/{load_gcs_temp_path}'
-            )
-
-            if self.sql or self.where:
-                self._export_query_to_gcs(
-                    context, actual_export_format, actual_gcs_temp_path
+        if not self.outlets:
+            self.outlets = [
+                cmn.table_asset(
+                    'postgres', self.postgres_conn_id, self.destination_table
                 )
-            else:
-                self._export_table_to_gcs(
-                    context, actual_export_format, actual_gcs_temp_path
-                )
+            ]
 
-            self.log.info(
-                f'Loading data from GCS to PostgreSQL: {self.destination_table}'
-            )
-        else:
-            self.log.info(
-                f'[DRY RUN] Would extract data from BigQuery to GCS: gs://{self.gcs_bucket}/{load_gcs_temp_path}'
-            )
-            self.log.info(
-                f'[DRY RUN] Would load data from GCS to PostgreSQL: {self.destination_table}'
-            )
+    def render_template_fields(
+        self,
+        context: Context,
+        jinja_env: jinja2.Environment | None = None,
+    ) -> None:
+        """Capture template context hints before rendering template fields."""
+        if isinstance(context, Mapping):
+            self._render_hints = {k: v for k, v in context.items() if k in _HINT_KEYS}
+        super().render_template_fields(context, jinja_env)
 
-        from airsql.transfers.gcs_postgres import GCSToPostgresOperator  # noqa: PLC0415
+    def get_openlineage_facets_on_start(self) -> object:
+        """Return OpenLineage facets from operator inlets and outlets."""
+        return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
-        gcs_to_pg = GCSToPostgresOperator(
-            task_id=f'{self.task_id}_load',
-            target_table_name=self.destination_table,
-            bucket_name=self.gcs_bucket,
-            object_name=load_gcs_temp_path,
-            postgres_conn_id=self.postgres_conn_id,
-            gcp_conn_id=self.gcp_conn_id,
-            conflict_columns=self.conflict_columns,
-            replace=self.replace,
-            create_if_empty=self.create_if_empty,
-            create_if_missing=self.create_if_missing,
-            partition_column=self.partition_column,
-            source_schema=bq_schema,
-            postgres_type_overrides=self.postgres_type_overrides,
-            dry_run=self._skip_execution,
-            batch_size=self.batch_size,
-        )
-        gcs_to_pg.execute(context)
+    def get_openlineage_facets_on_complete(
+        self, task_instance: object = None
+    ) -> object:
+        """Return OpenLineage facets on task completion."""
+        _ = task_instance
+        return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
-        if not self._skip_execution and self.cleanup_temp_files:
-            self._cleanup_temp_files(load_gcs_temp_path)
-
-        if not self._skip_execution:
-            self.log.info(
-                f'Successfully transferred data from BigQuery to PostgreSQL table: {self.destination_table}'
-            )
-
-        return self.destination_table
+    def _load_kwargs(self, bq_schema: dict[str, str]) -> dict[str, Any]:
+        return {
+            'task_id': f'{self.task_id}_load',
+            'postgres_conn_id': self.postgres_conn_id,
+            'gcp_conn_id': self.gcp_conn_id,
+            'conflict_columns': self.conflict_columns,
+            'replace': self.replace,
+            'delete_where': self.delete_where,
+            'partition_column': self.partition_column,
+            'grant_table_privileges': self.grant_table_privileges,
+            'create_if_empty': self.create_if_empty,
+            'create_if_missing': self.create_if_missing,
+            'evolve_schema': self.evolve_schema,
+            'primary_key': self.primary_key,
+            'update_where': self.update_where,
+            'lock_timeout': self.lock_timeout,
+            'statement_timeout': self.statement_timeout,
+            'postgres_type_overrides': self.postgres_type_overrides,
+            'batch_size': self.batch_size,
+            'source_schema': bq_schema,
+        }
 
     def _get_source_query(self) -> str:
-        """Get the source query based on sql, where, or table."""
         if self.sql:
             return self.sql
-        if self.where:
-            return f'SELECT * FROM `{self.source_table}` WHERE {self.where}'
-        return f'SELECT * FROM `{self.source_table}`'
+        t, w = cmn.quote_bq_table(self.source_table), self.where
+        q = sql.SQL('SELECT * FROM {} WHERE {}' if w else 'SELECT * FROM {}')
+        return q.format(t, *([cmn.raw_sql(w)] if w else ())).as_string(None)
 
-    def _export_table_to_gcs(
-        self, context: Context, export_format: str, gcs_path: str
-    ) -> None:
-        """Export table to GCS using BigQueryToGCSOperator."""
-        from airflow.providers.google.cloud.transfers.bigquery_to_gcs import (  # noqa: PLC0415
-            BigQueryToGCSOperator,
+    def _resolve_temp_path(self, context: Mapping[str, Any], fmt: str) -> str:
+        if self._explicit_gcs_temp_path and self.gcs_temp_path is not None:
+            path = (
+                self.gcs_temp_path
+                if self._temp_path_isolated
+                else _inject_execution_nonce(self.gcs_temp_path)
+            )
+            if fmt == 'jsonl' and path.endswith('.parquet'):
+                return f'{path.removesuffix(".parquet")}.jsonl'
+            return path
+        merged: dict[str, Any] = {**self._render_hints, **context}
+        return cmn.build_attempt_temp_path(
+            'temp/bq_to_postgres',
+            getattr(self, 'dag_id', None),
+            self.task_id,
+            merged,
+            fmt,
         )
 
-        api_format = self.FORMAT_API_MAP.get(export_format, 'PARQUET')
+    def _prep_export(self, context: Context) -> tuple[dict[str, str], str, str, str]:
+        has_f = bool(self.sql or self.where)
+        st = None if has_f else self.source_table
+        sq = self._get_source_query() if has_f else None
+        sch, jc = cmn.inspect_bigquery_schema(self.gcp_conn_id, table=st, sql_query=sq)
+        fmt = self.export_format
+        if self.auto_detect_json_columns and fmt == 'parquet' and jc:
+            self.log.info('Detected JSON columns %s; switching to JSONL', jc)
+            fmt = 'jsonl'
+        path = self._resolve_temp_path(context, fmt)
+        b, d, e = path.rpartition('.')
+        wp = f'{b}-*.{e}' if d else f'{path}-*.data'
+        return sch, fmt, path, (path if '*' in path else wp)
 
-        bq_to_gcs = BigQueryToGCSOperator(
-            task_id=f'{self.task_id}_extract',
+    def _extract_to_gcs(self, context: Context, fmt: str, uri: str) -> None:
+        eid = f'{self.task_id}_extract'
+        if self.sql or self.where:
+            q = _build_export_data_sql(
+                uri,
+                _EXPORT_SQL_FMT[fmt],
+                self._get_source_query(),
+                include_header=(fmt == 'csv'),
+            )
+            query_cfg: dict[str, Any] = {'query': q, 'useLegacySql': False}
+            if self.maximum_bytes_billed is not None:
+                query_cfg['maximumBytesBilled'] = str(self.maximum_bytes_billed)
+            BigQueryInsertJobOperator(
+                task_id=eid,
+                configuration={'query': query_cfg},
+                gcp_conn_id=self.gcp_conn_id,
+                deferrable=False,
+            ).execute(context)
+            return
+        bigquery_to_gcs.BigQueryToGCSOperator(
+            task_id=eid,
             source_project_dataset_table=self.source_table,
-            destination_cloud_storage_uris=[f'gs://{self.gcs_bucket}/{gcs_path}'],
+            destination_cloud_storage_uris=[uri],
             gcp_conn_id=self.gcp_conn_id,
-            export_format=api_format,
-            print_header=export_format == 'csv',
-        )
-        bq_to_gcs.execute(context)
-
-    def _export_query_to_gcs(
-        self, context: Context, export_format: str, gcs_path: str
-    ) -> None:
-        """Export query results to GCS using EXPORT DATA statement."""
-        from airflow.providers.google.cloud.operators.bigquery import (  # noqa: PLC0415
-            BigQueryInsertJobOperator,
-        )
-
-        source_query = self._get_source_query()
-        api_format = self.FORMAT_API_MAP.get(export_format, 'PARQUET')
-        export_path = self._get_query_export_path(gcs_path)
-
-        export_sql = f"""
-        EXPORT DATA OPTIONS(
-            uri='gs://{self.gcs_bucket}/{export_path}',
-            format='{api_format}',
-            overwrite=true
-        ) AS {source_query}
-        """
-
-        job_operator = BigQueryInsertJobOperator(
-            task_id=f'{self.task_id}_extract',
-            configuration={'query': {'query': export_sql}},
-            gcp_conn_id=self.gcp_conn_id,
-        )
-        job_operator.execute(context)
+            export_format=_EXTRACT_FMT[fmt],
+            print_header=(fmt == 'csv'),
+            deferrable=False,
+        ).execute(context)
 
     @staticmethod
-    def _get_query_export_path(gcs_path: str) -> str:
-        if '*' in gcs_path:
-            return gcs_path
-
-        if '.' not in gcs_path:
-            return f'{gcs_path}-*.data'
-
-        base_path, extension = gcs_path.rsplit('.', 1)
-        return f'{base_path}-*.{extension}'
-
-    def _check_source_data(self, context: Context) -> None:
-        """Check if source table/query exists and has data."""
-        from airsql.sensors.bigquery import BigQuerySqlSensor  # noqa: PLC0415
-
-        if self.source_table_check_sql:
-            check_sql = self.source_table_check_sql
-        elif self.sql:
-            check_sql = f'SELECT 1 FROM ({self.sql}) AS subquery LIMIT 1'
-        elif self.where:
-            check_sql = (
-                f'SELECT 1 FROM `{self.source_table}` WHERE {self.where} LIMIT 1'
+    def _select_load_object(
+        bkt: str,
+        out: str,
+        pre_existing: Mapping[str, object],
+        owned: Mapping[str, object],
+    ) -> str | list[str]:
+        if pre_existing:
+            raise ValueError(
+                f'GCS staging path gs://{bkt}/{out} has colliding pre-existing objects'
             )
-        else:
-            check_sql = f'SELECT 1 FROM `{self.source_table}` LIMIT 1'
+        if owned:
+            manifest = sorted(owned)
+            return manifest[0] if len(manifest) == 1 else manifest
+        raise FileNotFoundError(f'No objects matched gs://{bkt}/{out}')
 
-        self.log.info('Checking source data availability')
-        sensor = BigQuerySqlSensor(
-            task_id=f'{self.task_id}_source_check',
-            conn_id=self.gcp_conn_id,
-            sql=check_sql,
-            retries=1,
-            poke_interval=30,
-            timeout=300,
+    def execute(self, context: Context) -> str:
+        """Execute BigQuery-to-PostgreSQL transfer via GCS staging."""
+        dst, bkt, cid = self.destination_table, self.gcs_bucket, self.gcp_conn_id
+        if self._dry_run:
+            self.log.info('[DRY RUN] BQ -> %s', dst)
+            return dst
+        if self.check_source_exists:
+            cmn.run_source_sensor(
+                'bigquery',
+                context,
+                self.task_id,
+                cid,
+                self._get_source_query(),
+                self.source_table_check_sql,
+                maximum_bytes_billed=self.maximum_bytes_billed,
+            )
+        bq_schema, fmt, _, out = self._prep_export(context)
+        fmt_tok = (
+            _EXPORT_SQL_FMT[fmt] if (self.sql or self.where) else _EXTRACT_FMT[fmt]
         )
-        sensor.execute(context)
-        self.log.info('Source validation successful')
-
-    def _detect_json_columns(self, bq_hook: Any) -> Set[str]:
-        """Detect JSON columns in the BigQuery schema."""
-
-        json_columns: Set[str] = set()
-
-        try:
-            if self.sql or self.where:
-                source_query = self._get_source_query()
-                schema_query = f'SELECT * FROM ({source_query}) AS subquery LIMIT 0'
-
-                client = bq_hook.get_client()
-                query_job = client.query(schema_query)
-                query_job.result(timeout=600)
-
-                for field in query_job.schema:
-                    if field.field_type.upper() in self.JSON_COLUMN_TYPES:
-                        json_columns.add(field.name)
-            else:
-                parts = self.source_table.split('.')
-                if len(parts) == self.TABLE_NAME_WITH_PROJECT_PARTS:
-                    project_id, dataset_id, table_id = parts
-                elif len(parts) == self.TABLE_NAME_WITHOUT_PROJECT_PARTS:
-                    dataset_id, table_id = parts
-                    project_id = bq_hook.project_id
-                else:
-                    self.log.warning(f'Invalid table name format: {self.source_table}')
-                    return json_columns
-
-                client = bq_hook.get_client()
-                table_ref = client.dataset(dataset_id, project=project_id).table(
-                    table_id
-                )
-                table_obj = client.get_table(table_ref)
-
-                for field in table_obj.schema:
-                    if field.field_type.upper() in self.JSON_COLUMN_TYPES:
-                        json_columns.add(field.name)
-
-        except Exception as e:
-            self.log.warning(f'Failed to detect JSON columns: {e}')
-
-        return json_columns
-
-    def _get_bq_schema(self, bq_hook: Any) -> dict:
-        """Get BigQuery schema as a dict mapping column names to types.
-
-        Returns:
-            Dict mapping column names to BigQuery field types (uppercase)
-        """
-        try:
-            if self.sql or self.where:
-                source_query = self._get_source_query()
-                schema_query = f'SELECT * FROM ({source_query}) AS subquery LIMIT 0'
-
-                client = bq_hook.get_client()
-                query_job = client.query(schema_query)
-                query_job.result(timeout=600)
-
-                return {
-                    field.name: field.field_type.upper() for field in query_job.schema
-                }
-            else:
-                parts = self.source_table.split('.')
-                if len(parts) == self.TABLE_NAME_WITH_PROJECT_PARTS:
-                    project_id, dataset_id, table_id = parts
-                elif len(parts) == self.TABLE_NAME_WITHOUT_PROJECT_PARTS:
-                    dataset_id, table_id = parts
-                    project_id = bq_hook.project_id
-                else:
-                    self.log.warning(f'Invalid table name format: {self.source_table}')
-                    return {}
-
-                client = bq_hook.get_client()
-                table_ref = client.dataset(dataset_id, project=project_id).table(
-                    table_id
-                )
-                table_obj = client.get_table(table_ref)
-
-                return {
-                    field.name: field.field_type.upper() for field in table_obj.schema
-                }
-
-        except Exception as e:
-            self.log.warning(f'Failed to get BigQuery schema: {e}')
-            return {}
-
-    def _cleanup_temp_files(self, gcs_temp_path: str) -> None:
-        """Clean up temporary files from GCS."""
-        from airflow.providers.google.cloud.hooks.gcs import GCSHook  # noqa: PLC0415
-
-        try:
-            self.log.info(
-                f'Cleaning up temporary file: gs://{self.gcs_bucket}/{gcs_temp_path}'
+        uri = _validate_export_options(bkt, out, fmt_tok)
+        gcs_hook = cmn.GCSHook(gcp_conn_id=cid)
+        prefix_pat = _execution_prefix_pattern(out)
+        pre_existing = cmn.snapshot_gcs_objects(gcs_hook, bkt, prefix_pat)
+        if pre_existing:
+            raise ValueError(
+                f'GCS staging path gs://{bkt}/{out} already contains existing objects: '
+                f'{sorted(pre_existing)[:5]}'
             )
-            gcs_hook = GCSHook(gcp_conn_id=self.gcp_conn_id)
-            if '*' in gcs_temp_path:
-                wildcard_index = gcs_temp_path.index('*')
-                prefix = gcs_temp_path[:wildcard_index]
-                object_names = gcs_hook.list(bucket_name=self.gcs_bucket, prefix=prefix)
-                for object_name in object_names:
-                    if fnmatch.fnmatch(object_name, gcs_temp_path):
-                        gcs_hook.delete(
-                            bucket_name=self.gcs_bucket, object_name=object_name
-                        )
-            else:
-                gcs_hook.delete(bucket_name=self.gcs_bucket, object_name=gcs_temp_path)
-            self.log.info('Temporary file cleanup completed')
-        except Exception as e:
-            self.log.warning(f'Failed to cleanup temporary file: {e}')
+        owned: dict[str, object] = {}
+        try:
+            self._extract_to_gcs(context, fmt, uri)
+            listed_prefix = cmn.snapshot_gcs_objects(gcs_hook, bkt, prefix_pat)
+            if pre_existing or any(name in pre_existing for name in listed_prefix):
+                raise ValueError(
+                    f'GCS staging path gs://{bkt}/{out} has colliding pre-existing objects'
+                )
+            post_objects = cmn.snapshot_gcs_objects(gcs_hook, bkt, out)
+            owned = cmn.owned_gcs_objects(pre_existing, post_objects)
+            load_obj = self._select_load_object(bkt, out, pre_existing, owned)
+            lk = self._load_kwargs(bq_schema)
+            GCSToPostgresOperator(
+                target_table_name=dst,
+                bucket_name=bkt,
+                object_name=load_obj,
+                **lk,
+            ).execute(context)
+        finally:
+            if self.cleanup_temp_files:
+                if not owned:
+                    post_objects = cmn.snapshot_gcs_objects(gcs_hook, bkt, prefix_pat)
+                    owned = cmn.owned_gcs_objects(pre_existing, post_objects)
+                cmn.cleanup_gcs_owned(
+                    gcs_hook,
+                    bkt,
+                    {name: gen for name, gen in owned.items() if gen is not None},
+                    log=self.log,
+                )
+        return dst
