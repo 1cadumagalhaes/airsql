@@ -399,11 +399,17 @@ class PostgresBackend:
         dry_run: bool = False,
         params: Mapping[str, Any] | None = None,
     ) -> modes.OperationSummary:
-        t0 = time.monotonic()
+        t0, rows = time.monotonic(), 0
         if not dry_run:
             with self._cur(commit=True) as cur:
                 cur.execute(_lit(sql), dict(params) if params else None)
-        return _sum('ddl', t0, 'sql', dry=dry_run)
+                rc = cur.rowcount
+                rows = (
+                    rc
+                    if isinstance(rc, int) and not isinstance(rc, bool) and rc >= 0
+                    else 0
+                )
+        return _sum('ddl', t0, 'sql', rows, rows, dry=dry_run)
 
     def drop_table(self, target: 'Table') -> None:
         with self._cur(commit=True) as cur:
