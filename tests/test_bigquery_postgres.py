@@ -1111,3 +1111,192 @@ class TestBigQueryToPostgresContracts:
             )
         assert blob_deletes == [(loaded_objects[0], 61), (loaded_objects[1], 62)]
         assert store == {('staging-bkt', foreign_obj): b'existing-foreign'}
+
+    def test_location_propagation_explicit_and_from_hook(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sensor_calls: list[dict[str, Any]] = []
+        schema_calls: list[dict[str, Any]] = []
+        job_locs: list[str | None] = []
+        extract_locs: list[str | None] = []
+        gcs_hook = FakeGCSHook()
+
+        monkeypatch.setattr(
+            cmn,
+            'run_source_sensor',
+            lambda *a, **kw: sensor_calls.append(dict(kw)),
+        )
+        monkeypatch.setattr(
+            cmn,
+            'inspect_bigquery_schema',
+            lambda *a, **kw: schema_calls.append(dict(kw)) or ({'id': 'INT64'}, set()),
+        )
+        monkeypatch.setattr(cmn, 'GCSHook', lambda gcp_conn_id: gcs_hook)
+
+        def _fake_job(self_job: BigQueryInsertJobOperator, ctx: Any) -> None:
+            _ = ctx
+            job_locs.append(self_job.location)
+            sql_q = self_job.configuration['query']['query']
+            uri_part = sql_q.split("uri='gs://staging-bkt/", 1)[1].split("'", 1)[0]
+            gcs_hook.store[('staging-bkt', uri_part.replace('*', '000000000000'))] = (
+                b'data'
+            )
+
+        def _fake_ext(self_ext: BigQueryToGCSOperator, ctx: Any) -> None:
+            _ = ctx
+            extract_locs.append(self_ext.location)
+            uri_part = (
+                self_ext
+                .destination_cloud_storage_uris[0]
+                .removeprefix('gs://staging-bkt/')
+                .replace('*', '000000000000')
+            )
+            gcs_hook.store[('staging-bkt', uri_part)] = b'data'
+
+        monkeypatch.setattr(BigQueryInsertJobOperator, 'execute', _fake_job)
+        monkeypatch.setattr(BigQueryToGCSOperator, 'execute', _fake_ext)
+        monkeypatch.setattr(
+            GCSToPostgresOperator,
+            'execute',
+            lambda self_ld, ctx: self_ld.target_table_name,
+        )
+
+        op_explicit = BigQueryToPostgresOperator(
+            task_id='explicit_loc',
+            sql='SELECT id FROM proj.ds.src',
+            postgres_conn_id='postgres_conn',
+            destination_table='public.dst',
+            gcs_bucket='staging-bkt',
+            location='EU',
+        )
+        assert op_explicit.execute({'run_id': 'r1'}) == 'public.dst'
+        assert sensor_calls[-1]['location'] == 'EU'
+        assert schema_calls[-1]['location'] == 'EU'
+        assert job_locs == ['EU']
+
+        hook_kwargs: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            cmn,
+            'BigQueryHook',
+            lambda **kw: (
+                hook_kwargs.append(kw)
+                or FakeBigQueryHook(
+                    gcp_conn_id=kw['gcp_conn_id'], location='europe-west1'
+                )
+            ),
+        )
+        op_conn = BigQueryToPostgresOperator(
+            task_id='conn_loc',
+            source_project_dataset_table='proj.ds.src',
+            postgres_conn_id='postgres_conn',
+            destination_table='public.dst',
+            gcs_bucket='staging-bkt',
+        )
+        assert op_conn.execute({'run_id': 'r2'}) == 'public.dst'
+        assert hook_kwargs == [
+            {'gcp_conn_id': 'google_cloud_default', 'use_legacy_sql': False}
+        ]
+        assert sensor_calls[-1]['location'] == 'europe-west1'
+        assert schema_calls[-1]['location'] == 'europe-west1'
+        assert extract_locs == ['europe-west1']
+
+    def test_renders_update_where_and_source_table_check_sql(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        captured_checks: list[str | None] = []
+        captured_update_where: list[str | None] = []
+        gcs_hook = FakeGCSHook()
+
+        monkeypatch.setattr(
+            cmn,
+            'run_source_sensor',
+            lambda d, ctx, tid, cid, src, chk=None, **kw: captured_checks.append(chk),
+        )
+        monkeypatch.setattr(
+            cmn,
+            'inspect_bigquery_schema',
+            lambda *a, **kw: ({'id': 'INT64'}, set()),
+        )
+        monkeypatch.setattr(cmn, 'GCSHook', lambda gcp_conn_id: gcs_hook)
+
+        def _fake_ext(self_ext: BigQueryToGCSOperator, ctx: Any) -> None:
+            _ = ctx
+            uri_part = (
+                self_ext
+                .destination_cloud_storage_uris[0]
+                .removeprefix('gs://staging-bkt/')
+                .replace('*', '000000000000')
+            )
+            gcs_hook.store[('staging-bkt', uri_part)] = b'data'
+
+        monkeypatch.setattr(BigQueryToGCSOperator, 'execute', _fake_ext)
+        monkeypatch.setattr(
+            GCSToPostgresOperator,
+            'execute',
+            lambda self_ld, ctx: (
+                captured_update_where.append(self_ld.update_where)
+                or self_ld.target_table_name
+            ),
+        )
+
+        op = BigQueryToPostgresOperator(
+            task_id='tmpl_fields',
+            source_project_dataset_table='proj.ds.src',
+            postgres_conn_id='postgres_conn',
+            destination_table='public.dst',
+            gcs_bucket='staging-bkt',
+            replace=False,
+            conflict_columns=['id'],
+            update_where="EXCLUDED.dt >= '{{ ds }}'",
+            source_table_check_sql="SELECT COUNT(*) > 0 FROM proj.ds.src WHERE dt = '{{ ds }}'",
+        )
+        op.render_template_fields({'ds': '2026-01-15'})
+        assert op.execute({}) == 'public.dst'
+        assert (
+            captured_checks[0]
+            == "SELECT COUNT(*) > 0 FROM proj.ds.src WHERE dt = '2026-01-15'"
+        )
+        assert captured_update_where == ["EXCLUDED.dt >= '2026-01-15'"]
+
+    def test_inspect_bigquery_schema_dry_run_sets_legacy_sql_false_and_location(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        hook_calls: list[dict[str, Any]] = []
+        client_calls: list[dict[str, Any]] = []
+        fake_hook = FakeBigQueryHook(project_id='p1', location='US')
+        orig_get_client = fake_hook.get_client
+
+        def _get_client(
+            project_id: str | None = None, location: str | None = None
+        ) -> Any:
+            client_calls.append({'project_id': project_id, 'location': location})
+            return orig_get_client(project_id=project_id, location=location)
+
+        monkeypatch.setattr(fake_hook, 'get_client', _get_client)
+        monkeypatch.setattr(
+            cmn,
+            'BigQueryHook',
+            lambda **kw: hook_calls.append(kw) or fake_hook,
+        )
+
+        cmn.inspect_bigquery_schema('gcp_conn', sql_query='SELECT 1', location='EU')
+        assert hook_calls[-1] == {
+            'gcp_conn_id': 'gcp_conn',
+            'use_legacy_sql': False,
+            'location': 'EU',
+        }
+        assert client_calls[-1] == {'project_id': 'p1', 'location': 'EU'}
+        q_sql, q_cfg, q_loc = fake_hook.client.queries[-1]
+        assert q_sql == 'SELECT 1'
+        assert q_cfg.dry_run is True
+        assert q_cfg.use_query_cache is False
+        assert q_cfg.use_legacy_sql is False
+        assert q_loc == 'EU'
+
+        cmn.inspect_bigquery_schema('gcp_conn', sql_query='SELECT 2')
+        assert hook_calls[-1] == {
+            'gcp_conn_id': 'gcp_conn',
+            'use_legacy_sql': False,
+        }
+        assert client_calls[-1] == {'project_id': 'p1', 'location': 'US'}
+        assert fake_hook.client.queries[-1][2] == 'US'
