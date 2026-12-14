@@ -209,6 +209,28 @@ class TestMultiTransferValidation:
         assert 'gcs_bucket' not in cfg2
         assert cfg2['batch_size'] == 10_000
 
+        op_shared_loc = MultiTransferOperator(
+            task_id='shared_location_alias',
+            postgres_conn_id='shared_pg',
+            gcp_conn_id='shared_gcp',
+            gcs_bucket='shared-bkt',
+            location='EU',
+            transfers=[
+                {
+                    'direction': 'bigquery_to_postgres',
+                    'source_project_dataset_table': 'proj.ds.a',
+                    'destination_table': 'public.a',
+                },
+                {
+                    'direction': 'postgres_to_bigquery',
+                    'source_project_dataset_table': 'public.b',
+                    'destination_project_dataset_table': 'proj.ds.b',
+                },
+            ],
+        )
+        assert op_shared_loc._resolved_items[0][1]['location'] == 'EU'
+        assert op_shared_loc._resolved_items[1][1]['location'] == 'EU'
+
     def test_rejects_duplicate_pg_destination_with_normalization(self) -> None:
         with pytest.raises(ValueError, match='Duplicate destination'):
             MultiTransferOperator(
