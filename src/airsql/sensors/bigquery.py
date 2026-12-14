@@ -1,5 +1,6 @@
 """BigQuery SQL and table existence sensors with retry-before-skip semantics."""
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
@@ -16,11 +17,12 @@ from airflow.sdk.exceptions import (
 )
 from google.cloud import bigquery
 
+from airsql.backends.bigquery import _qp
 from airsql.sensors import RetryingSqlSensor
 from airsql.table import Table
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable
 
     from airflow.providers.google.cloud.hooks.bigquery import BigQueryHook
     from airflow.sdk import Context
@@ -59,7 +61,7 @@ class BigQuerySqlSensor(RetryingSqlSensor):
         *,
         poke_retries: int | None = None,
         retries: int | None = None,
-        location: str = 'us-central1',
+        location: str | None = None,
         deferrable: bool = False,
         maximum_bytes_billed: int | None = None,
         **kwargs: Any,  # noqa: ANN401
@@ -104,29 +106,42 @@ class BigQuerySqlSensor(RetryingSqlSensor):
             )
         return remaining
 
+    def _effective_location(self, hook: 'BigQueryHook') -> str:
+        return self.location or hook.location or 'us-central1'
+
     def _start_query_job(self, hook: 'BigQueryHook') -> bigquery.QueryJob:
+        loc = self._effective_location(hook)
+        cfg_kw: dict[str, Any] = {}
+        if self.maximum_bytes_billed is not None:
+            cfg_kw['maximum_bytes_billed'] = self.maximum_bytes_billed
+        if self.parameters is not None:
+            if not isinstance(self.parameters, Mapping):
+                raise TypeError(
+                    'BigQuerySqlSensor requires mapping parameters (dict); '
+                    'positional parameters are not supported.'
+                )
+            cfg_kw['query_parameters'] = _qp(self.parameters)
         job_config = (
-            bigquery.QueryJobConfig(maximum_bytes_billed=self.maximum_bytes_billed)
-            if self.maximum_bytes_billed is not None
-            else None
+            bigquery.QueryJobConfig(use_legacy_sql=False, **cfg_kw) if cfg_kw else None
         )
         return hook.get_client().query(
             self.sql,
             job_config=job_config,
-            location=hook.location,
+            location=loc,
             project=hook.project_id,
         )
 
     def _defer_query(self, context: 'Context') -> NoReturn:
         timeout = max(timedelta(seconds=1), self._remaining_timeout(context))
         hook = self._get_hook()
+        loc = self._effective_location(hook)
         job = self._start_query_job(hook)
         self.defer(
             trigger=BigQueryInsertJobTrigger(
                 conn_id=self.conn_id,
                 job_id=job.job_id,
                 project_id=job.project or hook.project_id,
-                location=job.location or self.location,
+                location=job.location or loc,
             ),
             method_name='execute_complete',
             timeout=timeout,
@@ -164,13 +179,14 @@ class BigQuerySqlSensor(RetryingSqlSensor):
             raise AirflowException('BigQuery trigger event is missing job_id.')
         self._remaining_timeout(context)
         hook = self._get_hook()
+        loc = self._effective_location(hook)
         client = hook.get_client()
         job = cast(
             'bigquery.QueryJob',
             client.get_job(
                 job_id,
                 project=event.get('project_id') or hook.project_id,
-                location=event.get('location') or hook.location or self.location,
+                location=event.get('location') or loc,
             ),
         )
         remaining = self._remaining_timeout(context).total_seconds()
@@ -194,14 +210,16 @@ class BigQuerySqlSensor(RetryingSqlSensor):
         rows = list(cast('Iterable[Any]', job.result(max_results=1, timeout=300)))
         return self._evaluate_poke(passed=bool(rows and rows[0][0]), attempt=attempt)
 
-    def _get_hook(self, location: str = 'us-central1') -> 'BigQueryHook':
+    def _get_hook(self, location: str | None = None) -> 'BigQueryHook':
         from airflow.providers.google.cloud.hooks.bigquery import BigQueryHook  # noqa: PLC0415
 
-        return BigQueryHook(
-            gcp_conn_id=self.conn_id,
-            use_legacy_sql=False,
-            location=self.location or location,
-        )
+        if (explicit := (self.location or location)) is not None:
+            return BigQueryHook(
+                gcp_conn_id=self.conn_id,
+                use_legacy_sql=False,
+                location=explicit,
+            )
+        return BigQueryHook(gcp_conn_id=self.conn_id, use_legacy_sql=False)
 
 
 class BigQueryTableExistenceSensor(BaseBigQueryTableExistenceSensor):
@@ -213,17 +231,22 @@ class BigQueryTableExistenceSensor(BaseBigQueryTableExistenceSensor):
         project_id: str | None = None,
         dataset_id: str | None = None,
         table_id: str | None = None,
-        gcp_conn_id: str = 'google_cloud_default',
+        gcp_conn_id: str | None = None,
         *,
         deferrable: bool = False,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         proj, ds, tbl = _parse_bq_table_ref(table, project_id, dataset_id, table_id)
+        conn_id = (
+            gcp_conn_id
+            if gcp_conn_id is not None
+            else (table.conn_id if isinstance(table, Table) else 'google_cloud_default')
+        )
         super().__init__(
             project_id=proj,
             dataset_id=ds,
             table_id=tbl,
-            gcp_conn_id=gcp_conn_id,
+            gcp_conn_id=conn_id,
             deferrable=deferrable,
             **kwargs,
         )
