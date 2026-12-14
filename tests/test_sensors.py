@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from airflow.providers.common.sql.sensors.sql import SqlSensor
+from airflow.providers.google.cloud.hooks import bigquery as bq_hook_mod
 from airflow.providers.google.cloud.triggers.bigquery import BigQueryInsertJobTrigger
 from airflow.providers.standard.triggers.temporal import TimeDeltaTrigger
 from airflow.sdk import timezone
@@ -815,6 +816,75 @@ class TestBigQuerySqlSensor:
         )
         assert job_ok.result_calls[-1] == (1, 0.25)
 
+    def test_preserves_hook_location_fallback_and_parameters(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        hook_kwargs: list[dict[str, Any]] = []
+        shared_client = _DeferrableBQClient(project='conn-proj')
+        shared_client.default_rows = [(1,)]
+
+        class _SpyHook:
+            def __init__(self, **kwargs: Any) -> None:
+                hook_kwargs.append(kwargs)
+                self.project_id = 'conn-proj'
+                self.location = 'EU'
+                self.client = shared_client
+
+            def get_client(self) -> _DeferrableBQClient:
+                return self.client
+
+        monkeypatch.setattr(bq_hook_mod, 'BigQueryHook', _SpyHook)
+
+        sensor_conn_loc = BigQuerySqlSensor(
+            task_id='bq_conn_loc',
+            conn_id='bigquery_conn',
+            sql='SELECT COUNT(*) FROM ds.tbl WHERE dt = @dt AND n > @limit',
+            parameters={'dt': '2026-01-15', 'limit': 5},
+        )
+        assert sensor_conn_loc.poke({}) is True
+        assert 'location' not in hook_kwargs[-1]
+        _, cfg, loc = shared_client.queries[-1]
+        assert loc == 'EU'
+        assert isinstance(cfg, bigquery.QueryJobConfig)
+        assert cfg.use_legacy_sql is False
+        assert {p.name: (p.type_, p.value) for p in cfg.query_parameters} == {
+            'dt': ('STRING', '2026-01-15'),
+            'limit': ('INT64', 5),
+        }
+
+        # Explicit location overrides hook.location and passes location to BigQueryHook
+        sensor_exp_loc = BigQuerySqlSensor(
+            task_id='bq_exp_loc',
+            conn_id='bigquery_conn',
+            sql='SELECT 1',
+            location='asia-east1',
+        )
+        sensor_exp_loc._get_hook()
+        assert hook_kwargs[-1]['location'] == 'asia-east1'
+
+        # Fallback to 'us-central1' when both self.location and hook.location are None
+        none_client = _DeferrableBQClient(project='conn-proj')
+        none_client.default_rows = [(1,)]
+        none_hook = FakeBigQueryHook(location=cast('str', None), client=none_client)
+        sensor_fallback = BigQuerySqlSensor(
+            task_id='bq_fallback',
+            conn_id='bigquery_conn',
+            sql='SELECT 1',
+        )
+        monkeypatch.setattr(sensor_fallback, '_get_hook', lambda: none_hook)
+        assert sensor_fallback.poke({}) is True
+        assert none_client.queries[-1][2] == 'us-central1'
+
+        sensor_bad_params = BigQuerySqlSensor(
+            task_id='bq_bad_params',
+            conn_id='bigquery_conn',
+            sql='SELECT 1 FROM t WHERE x = %s',
+            parameters=('a',),
+        )
+        monkeypatch.setattr(sensor_bad_params, '_get_hook', lambda: none_hook)
+        with pytest.raises(TypeError, match='mapping parameters'):
+            sensor_bad_params.poke({})
+
 
 class TestBigQueryTableExistenceSensor:
     """Verify BigQueryTableExistenceSensor argument parsing and package export."""
@@ -871,6 +941,16 @@ class TestBigQueryTableExistenceSensor:
 
         with pytest.raises(ValueError, match='project_id'):
             BigQueryTableExistenceSensor(task_id='bad2', project_id='p', dataset_id='d')
+
+    def test_inherits_table_conn_id_unless_explicitly_overridden(self) -> None:
+        tbl = Table(conn_id='bigquery_conn', table_name='p1.d1.t1')
+        s_inherited = BigQueryTableExistenceSensor(task_id='s_inh', table=tbl)
+        assert s_inherited.gcp_conn_id == 'bigquery_conn'
+
+        s_overridden = BigQueryTableExistenceSensor(
+            task_id='s_ovr', table=tbl, gcp_conn_id='custom_gcp'
+        )
+        assert s_overridden.gcp_conn_id == 'custom_gcp'
 
 
 class TestPostgresSqlSensor:
