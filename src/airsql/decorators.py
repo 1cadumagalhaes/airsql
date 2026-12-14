@@ -61,6 +61,8 @@ def _pop_exec_opts(
     for key in _OP_EXEC_KEYS:
         if key in clean:
             opts[key] = clean.pop(key)
+    if 'location' in clean:
+        opts['location'] = clean['location']
     return opts
 
 
@@ -364,6 +366,8 @@ class SQLDecorators:
     ) -> _Dec:
         o, s, f, d, v = output_table, source_conn, sql_file, dry_run, template_vars
         fx: dict[str, Any] = {'output_table': None, 'mode': modes.ExecuteDDL()}
+        if o is not None and o.location and 'location' not in v:
+            fx['location'] = o.location
         return self._s(
             _ops.SQLToTableOperator,
             v,

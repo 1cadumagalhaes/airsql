@@ -549,3 +549,128 @@ class TestSQLDecorators:
         with pytest.raises(TypeError, match='pandas DataFrame'):
             op_bad.execute({})
         assert executed_bodies == ['load', 'bad']
+
+    def test_ddl_preserves_output_table_location_and_query_decorators_location(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        bq_hook = FakeBigQueryHook(location='US')
+        bq_hook.client.default_rows = [(1,)]
+        bq_hook.client.default_df = cast(
+            'Any', __import__('pandas').DataFrame({'v': [1]})
+        )
+        monkeypatch.setattr(BigQueryBackend, '_get_hook', lambda self: bq_hook)
+        monkeypatch.setattr(
+            'airsql.decorators.get_current_context',
+            lambda: {'ds': '2026-01-15', 'params': {}},
+        )
+
+        out_tbl = Table(conn_id='bigquery_conn', table_name='ds.ddl_out', location='EU')
+
+        @sql.ddl(output_table=out_tbl, source_conn='bigquery_conn')
+        def ddl_with_loc() -> str:
+            return 'CREATE TABLE ds.ddl_out (id INT64)'
+
+        ddl_op = ddl_with_loc()
+        assert isinstance(ddl_op, SQLToTableOperator)
+        assert ddl_op.output_table is None
+        assert ddl_op.location == 'EU'
+        assert ddl_op.outlets == [out_tbl.as_asset()]
+        assert ddl_op.execute({}) == 'ddl'
+        assert bq_hook.client.queries[-1][2] == 'EU'
+
+        @sql.ddl(
+            output_table=out_tbl, source_conn='bigquery_conn', location='asia-east1'
+        )
+        def ddl_override_loc() -> str:
+            return 'CREATE TABLE ds.ddl_out (id INT64)'
+
+        ddl_override = ddl_override_loc()
+        assert ddl_override.location == 'asia-east1'
+        ddl_override.execute({})
+        assert bq_hook.client.queries[-1][2] == 'asia-east1'
+
+        src_eu = Table(conn_id='bigquery_conn', table_name='ds.src', location='EU')
+
+        @sql.records(source_conn='bigquery_conn', location='asia-northeast1')
+        def rec_loc() -> str:
+            return 'SELECT 1'
+
+        @sql.scalar(source_conn='bigquery_conn', source_table=src_eu)
+        def sc_loc() -> str:
+            return 'SELECT 1'
+
+        @sql.dataframe(source_conn='bigquery_conn', location='southamerica-east1')
+        def df_loc() -> str:
+            return 'SELECT 1'
+
+        cast('Any', rec_loc).function()
+        assert bq_hook.client.queries[-1][2] == 'asia-northeast1'
+
+        cast('Any', sc_loc).function()
+        assert bq_hook.client.queries[-1][2] == 'EU'
+
+        cast('Any', df_loc).function()
+        assert bq_hook.client.queries[-1][2] == 'southamerica-east1'
+
+        @sql.check(
+            conn_id='gcp_conn',
+            query_params={'v': 1},
+            location='EU',
+            maximum_bytes_billed=4096,
+        )
+        def chk_bq() -> str:
+            return 'SELECT @v'
+
+        chk_op = chk_bq()
+        assert isinstance(chk_op, SQLCheckOperator)
+        chk_op.execute({})
+        _, cfg, loc = bq_hook.client.queries[-1]
+        assert loc == 'EU'
+        assert cfg.maximum_bytes_billed == 4096
+
+    def test_location_template_variable_and_function_param_not_stripped(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        pg_conn = FakePGConn(
+            query_handler=lambda sql_q, p: {
+                'description': [SimpleNamespace(name='id')],
+                'rows': [(1,)],
+            }
+        )
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, pg_conn),
+        )
+        monkeypatch.setattr(
+            'airsql.decorators.get_current_context',
+            lambda: {'ds': '2026-01-15', 'params': {}},
+        )
+
+        @sql.check(conn_id='postgres_conn')
+        def check_fn_location(location: str) -> str:
+            return "SELECT COUNT(*) > 0 FROM t WHERE loc = '{{ location }}'"
+
+        fn_op = check_fn_location(location='warehouse_7')
+        fn_op.render_template_fields({})
+        assert fn_op.location is None
+        assert fn_op.sql == "SELECT COUNT(*) > 0 FROM t WHERE loc = 'warehouse_7'"
+
+        @sql.check(conn_id='postgres_conn', location='warehouse_8')
+        def check_kw_location() -> str:
+            return "SELECT COUNT(*) > 0 FROM t WHERE loc = '{{ location }}'"
+
+        kw_op = check_kw_location()
+        kw_op.render_template_fields({})
+        assert kw_op.location == 'warehouse_8'
+        assert kw_op.sql == "SELECT COUNT(*) > 0 FROM t WHERE loc = 'warehouse_8'"
+
+        @sql.dataframe(source_conn='postgres_conn', location='warehouse_9')
+        def df_kw_location() -> str:
+            return "SELECT * FROM t WHERE loc = '{{ location }}'"
+
+        cast('Any', df_kw_location).function()
+        assert any(
+            q == "SELECT * FROM t WHERE loc = 'warehouse_9'"
+            for q, _ in pg_conn.executed
+        )
