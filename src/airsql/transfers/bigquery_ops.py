@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
 
 _BQ_TWO_PART = 2
 _BQ_THREE_PART = 3
+_logger = logging.getLogger(__name__)
 
 
 def _extract_table_id(table: Table | str) -> str:
@@ -142,6 +144,44 @@ class _BigQueryAssetOperator(BaseOperator):
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
 
+def _resolve_copy_conn_id(
+    gcp_conn_id: str | None,
+    destination_table: Table | str,
+    raw_sources: Sequence[Table | str],
+) -> str:
+    if gcp_conn_id is not None:
+        return gcp_conn_id
+    if isinstance(destination_table, Table):
+        return destination_table.conn_id
+    return next(
+        (s.conn_id for s in raw_sources if isinstance(s, Table)),
+        'google_cloud_default',
+    )
+
+
+def _resolve_copy_location(
+    location: str | None,
+    destination_table: Table | str,
+    raw_sources: Sequence[Table | str],
+) -> str | None:
+    if location is not None:
+        return location
+    if isinstance(destination_table, Table) and destination_table.location is not None:
+        return destination_table.location
+    src_locs = {
+        s.location
+        for s in raw_sources
+        if isinstance(s, Table) and s.location is not None
+    }
+    if len(src_locs) > 1:
+        _logger.warning(
+            'Conflicting source_tables locations %s; falling back to connection/default location',
+            sorted(src_locs),
+        )
+        return None
+    return next(iter(src_locs)) if len(src_locs) == 1 else None
+
+
 class BigQueryCopyTableOperator(_BigQueryAssetOperator):
     """Copy one or more BigQuery source tables into a destination table."""
 
@@ -153,7 +193,7 @@ class BigQueryCopyTableOperator(_BigQueryAssetOperator):
         *,
         source_tables: Table | str | Sequence[Table | str],
         destination_table: Table | str,
-        gcp_conn_id: str = 'google_cloud_default',
+        gcp_conn_id: str | None = None,
         write_disposition: str = 'WRITE_TRUNCATE',
         create_disposition: str = 'CREATE_IF_NEEDED',
         location: str | None = None,
@@ -168,22 +208,24 @@ class BigQueryCopyTableOperator(_BigQueryAssetOperator):
         )
         if not raw_sources:
             raise ValueError('source_tables cannot be empty')
+        conn_id = _resolve_copy_conn_id(gcp_conn_id, destination_table, raw_sources)
+        eff_loc = _resolve_copy_location(location, destination_table, raw_sources)
         wd, cd = _validate_dispositions(write_disposition, create_disposition)
         source_table_ids = [_extract_table_id(src) for src in raw_sources]
         destination_table_id = _extract_table_id(destination_table)
         if emit_asset:
             kwargs.setdefault(
                 'inlets',
-                _dedup_assets([_table_asset(src, gcp_conn_id) for src in raw_sources]),
+                _dedup_assets([_table_asset(src, conn_id) for src in raw_sources]),
             )
-            kwargs.setdefault('outlets', [_table_asset(destination_table, gcp_conn_id)])
+            kwargs.setdefault('outlets', [_table_asset(destination_table, conn_id)])
         super().__init__(**kwargs)
         self.source_table_ids = source_table_ids
         self.destination_table_id = destination_table_id
-        self.gcp_conn_id = gcp_conn_id
+        self.gcp_conn_id = conn_id
         self.write_disposition = wd
         self.create_disposition = cd
-        self.location = location
+        self.location = eff_loc
         self.emit_asset = emit_asset
         self.is_dry_run = dry_run
 
@@ -200,12 +242,16 @@ class BigQueryCopyTableOperator(_BigQueryAssetOperator):
             return self.destination_table_id
 
         t0 = time.monotonic()
-        hook = BigQueryHook(gcp_conn_id=self.gcp_conn_id, use_legacy_sql=False)
-        client = hook.get_client()
+        hook = BigQueryHook(
+            gcp_conn_id=self.gcp_conn_id,
+            use_legacy_sql=False,
+            **({'location': self.location} if self.location is not None else {}),
+        )
+        loc = self.location if self.location is not None else hook.location
+        client = hook.get_client(location=loc)
         default_project = getattr(client, 'project', None) or hook.project_id
         sources = [_qualify_table_id(t, default_project) for t in self.source_table_ids]
         dst = _qualify_table_id(self.destination_table_id, default_project)
-        loc = self.location if self.location is not None else hook.location
         cfg = bigquery.CopyJobConfig(
             write_disposition=self.write_disposition,
             create_disposition=self.create_disposition,
@@ -239,12 +285,12 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
         records: Sequence[Mapping[str, Any]] | XComArg | str | None = None,
         source_uris: Sequence[str] | None = None,
         source_format: str = 'NEWLINE_DELIMITED_JSON',
-        gcp_conn_id: str = 'google_cloud_default',
+        gcp_conn_id: str | None = None,
         write_disposition: str = 'WRITE_TRUNCATE',
         create_disposition: str = 'CREATE_IF_NEEDED',
         schema_fields: Sequence[Mapping[str, Any]] | None = None,
         partition_by: str | None = None,
-        partition_type: str = 'DAY',
+        partition_type: str | None = None,
         cluster_fields: Sequence[str] | None = None,
         location: str | None = None,
         emit_asset: bool = True,
@@ -255,10 +301,42 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
             raise TypeError('source_uris must be a sequence of URIs, not a string')
         if (records is not None) == bool(source_uris):
             raise ValueError('Provide exactly one of records or source_uris')
+        is_tbl = isinstance(destination_table, Table)
+        conn_id = (
+            gcp_conn_id
+            if gcp_conn_id is not None
+            else (destination_table.conn_id if is_tbl else 'google_cloud_default')
+        )
+        if is_tbl:
+            location = location if location is not None else destination_table.location
+            schema_fields = (
+                schema_fields
+                if schema_fields is not None
+                else destination_table.schema_fields
+            )
+            partition_by = (
+                partition_by
+                if partition_by is not None
+                else destination_table.partition_by
+            )
+            cluster_fields = (
+                cluster_fields
+                if cluster_fields is not None
+                else (destination_table.cluster_by or None)
+            )
+        eff_pt = (
+            partition_type
+            if partition_type is not None
+            else (
+                destination_table.partition_type.value
+                if is_tbl and destination_table.partition_type is not None
+                else 'DAY'
+            )
+        )
         wd, cd = _validate_dispositions(write_disposition, create_disposition)
-        part_type = partition_type.upper()
+        part_type = eff_pt.upper()
         if part_type not in enums.PartitionType.values():
-            raise ValueError(f'Invalid partition_type {partition_type!r}')
+            raise ValueError(f'Invalid partition_type {eff_pt!r}')
         clusters = list(cluster_fields or ())
         if '' in clusters:
             raise ValueError('cluster_fields cannot contain empty values')
@@ -267,13 +345,13 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
         if emit_asset:
             if uris:
                 kwargs.setdefault('inlets', _dedup_assets([Asset(uri=u) for u in uris]))
-            kwargs.setdefault('outlets', [_table_asset(destination_table, gcp_conn_id)])
+            kwargs.setdefault('outlets', [_table_asset(destination_table, conn_id)])
         super().__init__(**kwargs)
         self.destination_table_id = destination_table_id
         self.records = records
         self.source_uris = uris
         self.source_format = source_format
-        self.gcp_conn_id = gcp_conn_id
+        self.gcp_conn_id = conn_id
         self.write_disposition = wd
         self.create_disposition = cd
         self.schema_fields = [dict(f) for f in schema_fields] if schema_fields else None
@@ -307,11 +385,15 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
             return self.destination_table_id
 
         t0 = time.monotonic()
-        hook = BigQueryHook(gcp_conn_id=self.gcp_conn_id, use_legacy_sql=False)
-        client = hook.get_client()
+        hook = BigQueryHook(
+            gcp_conn_id=self.gcp_conn_id,
+            use_legacy_sql=False,
+            **({'location': self.location} if self.location is not None else {}),
+        )
+        loc = self.location if self.location is not None else hook.location
+        client = hook.get_client(location=loc)
         default_project = getattr(client, 'project', None) or hook.project_id
         dst = _qualify_table_id(self.destination_table_id, default_project)
-        loc = self.location if self.location is not None else hook.location
         cfg = _build_load_job_config(
             source_format=self.source_format,
             write_disposition=self.write_disposition,
