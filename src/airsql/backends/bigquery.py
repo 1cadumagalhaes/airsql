@@ -1,6 +1,7 @@
 """BigQuery backend with server-side query jobs, dry-run, and native MERGE."""
 
 import datetime
+import decimal
 import logging
 import re
 import string
@@ -43,6 +44,8 @@ _BQ_TYPES: tuple[tuple[type, str], ...] = (
     (bool, 'BOOL'),
     (int, 'INT64'),
     (float, 'FLOAT64'),
+    (decimal.Decimal, 'NUMERIC'),
+    (bytes, 'BYTES'),
     (datetime.datetime, 'TIMESTAMP'),
     (datetime.date, 'DATE'),
 )
@@ -166,11 +169,13 @@ class BigQueryBackend:
         self,
         conn_id: str,
         *,
+        location: str | None = None,
         job_timeout_ms: int | None = None,
         priority: Literal['INTERACTIVE', 'BATCH'] | None = None,
         maximum_bytes_billed: int | None = None,
     ) -> None:
         self.conn_id = conn_id
+        self.location = location
         self.job_timeout_ms = job_timeout_ms
         self.priority = priority
         self.maximum_bytes_billed = maximum_bytes_billed
@@ -204,24 +209,44 @@ class BigQueryBackend:
     def _get_hook(self) -> 'BigQueryHook':
         from airflow.providers.google.cloud.hooks.bigquery import BigQueryHook  # noqa: PLC0415
 
+        if self.location is not None:
+            return BigQueryHook(
+                gcp_conn_id=self.conn_id,
+                use_legacy_sql=False,
+                location=self.location,
+            )
         return BigQueryHook(gcp_conn_id=self.conn_id, use_legacy_sql=False)
 
-    def _ctx(self, target: 'Table') -> tuple[bq.Client, str, str]:
+    def _read_ctx(
+        self,
+        target: 'Table | None' = None,
+        *,
+        location: str | None = None,
+        project: str | None = None,
+    ) -> tuple[bq.Client, str]:
         hk = self._get_hook()
-        cl = hk.get_client(project_id=target.project or hk.project_id)
-        return (
-            cl,
-            target.bigquery_table_id(default_project=cl.project),
-            target.location or hk.location or _LOC,
+        loc = (
+            (target.location if target is not None else None)
+            or location
+            or self.location
+            or hk.location
+            or _LOC
         )
+        proj = (
+            (target.project if target is not None else None) or project or hk.project_id
+        )
+        cl = hk.get_client(project_id=proj, location=loc)
+        return cl, loc
+
+    def _ctx(self, target: 'Table') -> tuple[bq.Client, str, str]:
+        cl, loc = self._read_ctx(target)
+        return cl, target.bigquery_table_id(default_project=cl.project), loc
 
     def read_dataframe(
         self, sql: str, *, params: Mapping[str, Any] | None = None
     ) -> 'pd.DataFrame':
-        hk = self._get_hook()
-        job = hk.get_client(project_id=hk.project_id).query(
-            sql, job_config=self._qcfg(_qp(params))
-        )
+        cl, loc = self._read_ctx()
+        job = cl.query(sql, job_config=self._qcfg(_qp(params)), location=loc)
         return _bk.normalize_dataframe_dtypes(job.result(timeout=_TMO).to_dataframe())
 
     def read_records(
@@ -231,10 +256,8 @@ class BigQueryBackend:
         params: Mapping[str, Any] | None = None,
         as_dict: bool = True,
     ) -> list[dict[str, Any]] | list[tuple[Any, ...]]:
-        hk = self._get_hook()
-        job = hk.get_client(project_id=hk.project_id).query(
-            sql, job_config=self._qcfg(_qp(params))
-        )
+        cl, loc = self._read_ctx()
+        job = cl.query(sql, job_config=self._qcfg(_qp(params)), location=loc)
         res = job.result(timeout=_TMO)
         rows = list(res)
         if not rows:
@@ -257,10 +280,8 @@ class BigQueryBackend:
     def read_scalar(
         self, sql: str, *, params: Mapping[str, Any] | None = None
     ) -> object:
-        hk = self._get_hook()
-        job = hk.get_client(project_id=hk.project_id).query(
-            sql, job_config=self._qcfg(_qp(params))
-        )
+        cl, loc = self._read_ctx()
+        job = cl.query(sql, job_config=self._qcfg(_qp(params)), location=loc)
         res = job.result(timeout=_TMO)
         first = next(iter(res), None)
         if first is None:
@@ -274,10 +295,13 @@ class BigQueryBackend:
         *,
         dry_run: bool = False,
         params: Mapping[str, Any] | None = None,
+        location: str | None = None,
+        project: str | None = None,
     ) -> modes.OperationSummary:
-        t0, hk = time.monotonic(), self._get_hook()
-        job = hk.get_client(project_id=hk.project_id).query(
-            sql, job_config=self._qcfg(_qp(params), dry=dry_run)
+        t0 = time.monotonic()
+        cl, loc = self._read_ctx(location=location, project=project)
+        job = cl.query(
+            sql, job_config=self._qcfg(_qp(params), dry=dry_run), location=loc
         )
         if not dry_run:
             job.result(timeout=_TMO)
@@ -319,7 +343,13 @@ class BigQueryBackend:
     ) -> modes.OperationSummary:
         _ = timestamp_column
         if isinstance(mode, modes.ExecuteDDL):
-            return self.execute_ddl(sql, dry_run=dry_run, params=params)
+            return self.execute_ddl(
+                sql,
+                dry_run=dry_run,
+                params=params,
+                location=target.location,
+                project=target.project,
+            )
         t0, op, qp = time.monotonic(), type(mode).__name__.lower(), _qp(params)
         cl, tid, loc = self._ctx(target)
         if dry_run:

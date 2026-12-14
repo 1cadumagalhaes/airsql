@@ -72,6 +72,7 @@ class Backend(Protocol):
 def resolve_backend(
     conn_id: str,
     *,
+    location: str | None = None,
     lock_timeout: int | str | None = None,
     statement_timeout: int | str | None = None,
     job_timeout_ms: int | None = None,
@@ -87,6 +88,7 @@ def resolve_backend(
         mod = import_module('airsql.backends.bigquery')
         return mod.BigQueryBackend(
             conn_id,
+            location=location,
             job_timeout_ms=job_timeout_ms,
             priority=priority,
             maximum_bytes_billed=maximum_bytes_billed,

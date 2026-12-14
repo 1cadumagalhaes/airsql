@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import datetime
+import decimal
 import sys
 from types import SimpleNamespace
 from typing import Any, cast
 
+import airflow.providers.google.cloud.hooks.bigquery as bq_hook_mod
 import pandas as pd
 import pytest
 from airflow.sdk import Asset
@@ -186,6 +188,13 @@ class TestResolveBackend:
         backend = resolve_backend(conn_id)
         assert isinstance(backend, expected_cls)
 
+    def test_forwards_location_to_bigquery_backend(
+        self, conn_registry: dict[str, str]
+    ) -> None:
+        backend = resolve_backend('bigquery_conn', location='EU')
+        assert isinstance(backend, BigQueryBackend)
+        assert backend.location == 'EU'
+
     def test_rejects_unsupported_conn_type(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -231,8 +240,20 @@ class TestPostgresBackend:
 
         real_summary = bk.execute_ddl('CREATE TABLE t (id INT)', dry_run=False)
         assert real_summary.dry_run is False
+        assert real_summary.rows_extracted == 0
+        assert real_summary.rows_loaded == 0
         assert conn.executed == [('CREATE TABLE t (id INT)', None)]
         assert conn.commits == 1
+
+        conn.default_rowcount = 7
+        counted_summary = bk.execute_ddl('DELETE FROM t WHERE id > 0', dry_run=False)
+        assert counted_summary.rows_extracted == 7
+        assert counted_summary.rows_loaded == 7
+
+        conn.default_rowcount = -1
+        neg_summary = bk.execute_ddl('CREATE INDEX idx_t ON t (id)', dry_run=False)
+        assert neg_summary.rows_extracted == 0
+        assert neg_summary.rows_loaded == 0
 
     def test_execute_sql_to_table_dry_run_runs_explain_without_commit(
         self, monkeypatch: pytest.MonkeyPatch
@@ -2045,6 +2066,106 @@ class TestBigQueryBackend:
             sql_bk.execute_sql_to_table('SELECT 1 AS id', target, modes.FailIfExists())
         assert race_fail_client.deleted_tables == []
         assert 'test-project.ds.dst' in race_fail_client.tables
+
+    def test_bigquery_location_precedence_and_hook_omits_unset_location(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        hook_kwargs: list[dict[str, Any]] = []
+        client_calls: list[tuple[str | None, str | None]] = []
+
+        class _SpyHook:
+            def __init__(self, **kwargs: Any) -> None:
+                hook_kwargs.append(kwargs)
+                self.project_id = 'conn-project'
+                self.location = 'EU'
+                self._client = FakeBQClient(project='conn-project')
+
+            def get_client(
+                self, project_id: str | None = None, location: str | None = None
+            ) -> FakeBQClient:
+                client_calls.append((project_id, location))
+                return self._client
+
+        monkeypatch.setattr(bq_hook_mod, 'BigQueryHook', _SpyHook)
+
+        bk_default = BigQueryBackend('bigquery_conn')
+        hook_default = bk_default._get_hook()
+        assert 'location' not in hook_kwargs[-1]
+        assert hook_default.location == 'EU'
+
+        bk_explicit = BigQueryBackend('bigquery_conn', location='asia-east1')
+        bk_explicit._get_hook()
+        assert hook_kwargs[-1]['location'] == 'asia-east1'
+
+        # Read paths: self.location > hook.location > 'us-central1'
+        client_df = FakeBQClient()
+        client_df.default_df = pd.DataFrame({'id': [1]})
+        hook_eu = FakeBigQueryHook(location='EU', client=client_df)
+        get_client_locs: list[str | None] = []
+        orig_get_client = hook_eu.get_client
+
+        def _rec_get_client(
+            project_id: str | None = None, location: str | None = None
+        ) -> FakeBQClient:
+            get_client_locs.append(location)
+            return orig_get_client(project_id=project_id, location=location)
+
+        monkeypatch.setattr(hook_eu, 'get_client', _rec_get_client)
+        monkeypatch.setattr(bk_default, '_get_hook', lambda: hook_eu)
+
+        bk_default.read_dataframe('SELECT 1')
+        bk_default.read_records('SELECT 1')
+        bk_default.read_scalar('SELECT 1')
+        assert [loc for _, _, loc in client_df.queries] == ['EU', 'EU', 'EU']
+        assert get_client_locs == ['EU', 'EU', 'EU']
+
+        # Fallback to 'us-central1' when both self.location and hook.location are None
+        hook_none = FakeBigQueryHook(location=cast('str', None), client=FakeBQClient())
+        bk_none = BigQueryBackend('bigquery_conn')
+        monkeypatch.setattr(bk_none, '_get_hook', lambda: hook_none)
+        bk_none.read_scalar('SELECT 1')
+        assert hook_none.client.queries[-1][2] == 'us-central1'
+
+        # Precedence on execute_ddl & execute_sql_to_table(ExecuteDDL):
+        # target.location > explicit location > self.location > hook.location > 'us-central1'
+        ddl_client = FakeBQClient()
+        hook_ddl = FakeBigQueryHook(location='EU', client=ddl_client)
+        bk_loc = BigQueryBackend('bigquery_conn', location='US')
+        monkeypatch.setattr(bk_loc, '_get_hook', lambda: hook_ddl)
+
+        bk_loc.execute_ddl('CREATE TABLE ds.t1 (id INT64)')
+        assert ddl_client.queries[-1][2] == 'US'
+
+        bk_loc.execute_ddl('CREATE TABLE ds.t2 (id INT64)', location='asia-northeast1')
+        assert ddl_client.queries[-1][2] == 'asia-northeast1'
+
+        ddl_target = Table(
+            conn_id='bigquery_conn',
+            table_name='ds.t3',
+            project='target-proj',
+            location='southamerica-east1',
+        )
+        bk_loc.execute_sql_to_table(
+            'CREATE TABLE ds.t3 (id INT64)', ddl_target, modes.ExecuteDDL()
+        )
+        assert ddl_client.queries[-1][2] == 'southamerica-east1'
+
+    def test_query_parameters_handle_decimal_and_bytes(self) -> None:
+        params = _qp({
+            'price': decimal.Decimal('12.34'),
+            'payload': b'\x00\x01',
+            'prices': [decimal.Decimal('1.5'), decimal.Decimal('2.5')],
+            'blobs': [b'a', b'b'],
+        })
+        by_name = {p.name: p for p in params}
+        assert isinstance(by_name['price'], bq.ScalarQueryParameter)
+        assert by_name['price'].type_ == 'NUMERIC'
+        assert isinstance(by_name['payload'], bq.ScalarQueryParameter)
+        assert by_name['payload'].type_ == 'BYTES'
+        assert isinstance(by_name['prices'], bq.ArrayQueryParameter)
+        assert by_name['prices'].array_type == 'NUMERIC'
+        assert isinstance(by_name['blobs'], bq.ArrayQueryParameter)
+        assert by_name['blobs'].array_type == 'BYTES'
 
 
 class TestLineageFacets:
