@@ -132,9 +132,14 @@ jobs:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         VERSION: ${{ inputs.version }}
       run: |
+        EXTRA_FLAGS=()
+        if [[ "$VERSION" =~ (a|b|rc)[0-9]+$ ]]; then
+          EXTRA_FLAGS+=(--prerelease)
+        fi
         gh release create "v${VERSION}" \
           --title "Release v${VERSION}" \
           --notes-file "$RUNNER_TEMP/changelog.txt" \
+          ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} \
           ./dist/*
 
   publish:
