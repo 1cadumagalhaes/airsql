@@ -12,30 +12,102 @@ jobs:
     strategy:
       matrix:
         python-version: ["3.12", "3.13"]
-    
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
+
     steps:
     - uses: actions/checkout@v4
-    
+
     - name: Install uv
       uses: astral-sh/setup-uv@v4
       with:
         version: "latest"
-    
+
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
         python-version: ${{ matrix.python-version }}
-    
+
+    - name: Verify Python version
+      env:
+        EXPECTED_PYTHON: ${{ matrix.python-version }}
+      run: |
+        uv run python -c "
+        import os, sys
+        actual = f'{sys.version_info[0]}.{sys.version_info[1]}'
+        expected = os.environ['EXPECTED_PYTHON']
+        assert actual == expected, f'Expected Python {expected}, got {actual}'
+        print('Verified Python version:', actual)
+        "
+
     - name: Install dependencies
-      run: uv sync
-    
-    - name: Lint with ruff
+      run: uv sync --dev
+
+    - name: Lint and format check with ruff
       run: |
         uv run ruff check .
         uv run ruff format --check .
-    
+
+    - name: Type check with ty
+      run: uv run ty check
+
     - name: Build package
       run: uv build
 
-    - name: Run tests
-      run: uv run pytest -m "not integration"
+    - name: Smoke test built wheel
+      run: |
+        WHEEL_PATH=$(ls dist/*.whl | head -n 1)
+        uv run --isolated --no-project --with "$WHEEL_PATH" python -c "
+        import airsql
+        import airsql.operators
+        import airsql.sensors
+        import airsql.transfers
+        assert hasattr(airsql, '__all__') and 'sql' in airsql.__all__
+        assert hasattr(airsql, 'Table') and hasattr(airsql, 'File')
+        print('Wheel smoke test OK:', airsql.__version__)
+        "
+
+    - name: Run unit tests
+      run: uv run pytest -m "not integration" -q
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@v4
+      with:
+        version: "latest"
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install dependencies
+      run: uv sync --dev
+
+    - name: Build documentation
+      run: uv run zensical build --clean
+
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@v4
+      with:
+        version: "latest"
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install dependencies
+      run: uv sync --dev
+
+    - name: Run integration tests
+      run: uv run pytest tests/integration/ -q

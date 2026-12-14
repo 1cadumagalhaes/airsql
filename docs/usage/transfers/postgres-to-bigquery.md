@@ -26,24 +26,33 @@ transfer = PostgresToBigQueryOperator(
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `sql` | `str` | Yes* | SQL query to extract data |
-| `source_project_dataset_table` | `str` | Yes* | Source table (alternative to sql) |
-| `destination_project_dataset_table` | `str` | Yes | BigQuery destination (project.dataset.table) |
+| `source_project_dataset_table` | `str` | Yes* | Source table (alternative to `sql`) |
+| `where` | `str` | No | Optional `WHERE` filter applied to `source_project_dataset_table` |
+| `destination_project_dataset_table` | `str` | Yes | BigQuery destination (`project.dataset.table`) |
 | `postgres_conn_id` | `str` | Yes | PostgreSQL connection ID |
-| `gcp_conn_id` | `str` | No | GCP connection ID |
+| `gcp_conn_id` | `str` | No | GCP connection ID (default: `'google_cloud_default'`) |
 | `gcs_bucket` | `str` | Yes | GCS bucket for staging |
-| `gcs_temp_path` | `str` | No | GCS path for temp files |
-| `export_format` | `str` | No | Format: csv, jsonl (default: csv) |
+| `gcs_temp_path` | `str` | No | GCS path for temp files (defaults to attempt-scoped `temp/postgres_to_bq/{dag_id}/{task_id}/{run_id}/map_{map_index}/try_{try_number}/run_{nonce}/data.<ext>`) |
+| `export_format` | `str` | No | Format: `csv`, `jsonl`, or `parquet` (default: `'csv'`; Avro is unsupported) |
 | `schema_filename` | `str` | No | Path for BigQuery schema JSON |
-| `schema_overrides` | `dict[str, str]` | No | Override inferred BigQuery types by field name |
-| `pandas_chunksize` | `int` | No | Rows per chunk for large exports |
+| `schema_overrides` | `Mapping[str, str]` | No | Override inferred BigQuery types by field name |
+| `batch_size` | `int` | No | Rows per batch/chunk (default: `50000`) |
+| `pandas_chunksize` | `int` | No | Alias overriding `batch_size` when provided |
 | `shard_size_mb` | `float` | No | Maximum uploaded shard size when chunked extraction is enabled |
-| `use_copy` | `bool` | No | Use COPY for streaming (default: False) |
-| `write_disposition` | `str` | No | WRITE_TRUNCATE, WRITE_APPEND (default: WRITE_TRUNCATE) |
+| `use_copy` | `bool` | No | Use PostgreSQL `COPY` for streaming (default: `True`) |
+| `use_temp_file` | `bool` | No | Use temp file instead of in-memory streaming (default: `False`) |
+| `check_source_exists` | `bool` | No | Validate source exists before extracting (default: `True`) |
+| `write_disposition` | `str` | No | `WRITE_TRUNCATE` or `WRITE_APPEND` (default: `'WRITE_TRUNCATE'`) |
+| `create_disposition` | `str` | No | `CREATE_IF_NEEDED` or `CREATE_NEVER` (default: `'CREATE_IF_NEEDED'`) |
+| `create_if_empty` | `bool` | No | Create empty BigQuery table if 0 rows extracted (default: `False`) |
 | `partition_by` | `str` | No | Partition column for BigQuery |
-| `partition_type` | `str` | No | DAY, HOUR, MONTH, YEAR (default: DAY) |
-| `cluster_fields` | `List[str]` | No | Clustering fields |
-| `dataset_location` | `str` | No | BigQuery dataset location (default: us-central1) |
-| `dry_run` | `bool` | No | Simulate without writing |
+| `partition_type` | `str` | No | `DAY`, `HOUR`, `MONTH`, `YEAR` (default: `'DAY'`) |
+| `cluster_fields` | `Sequence[str]` | No | Clustering fields |
+| `dataset_location` | `str` | No | BigQuery dataset location (default: `'us-central1'`) |
+| `normalize_types` | `bool` | No | Normalize `timestamp` → `TIMESTAMP`, `numeric`/`decimal` → `FLOAT64`, `json`/`jsonb` → `STRING` (default: `False`) |
+| `emit_asset` | `bool` | No | Emit Airflow Asset `inlets`/`outlets` (default: `True`) |
+| `cleanup_temp_files` | `bool` | No | Clean up staged GCS files (default: `True`) |
+| `dry_run` | `bool` | No | Simulate without writing (default: `False`) |
 
 *Either `sql` or `source_project_dataset_table` is required.
 
@@ -251,12 +260,11 @@ export = PostgresToBigQueryOperator(
 For the lowest extraction memory footprint, combine chunking with `use_copy=True`
 when the query is compatible with PostgreSQL `COPY TO STDOUT`.
 
-## Timestamp Types
+## Timestamp & Type Mapping
 
-PostgreSQL `timestamp` and `timestamptz` columns map to BigQuery `TIMESTAMP`.
-When using `timestamptz`, PostgreSQL stores an instant in time; BigQuery
-`TIMESTAMP` also represents an absolute instant. If you need UTC wall-clock
-values from an expression, cast explicitly in SQL:
+By default (`normalize_types=False`), AirSQL preserves exact types: PostgreSQL `timestamptz` maps to BigQuery `TIMESTAMP`, `timestamp` maps to `DATETIME`, `int8`/`bigint` map to `BIGINT`, and `numeric`/`decimal` map to `NUMERIC`. Set `normalize_types=True` to coerce `timestamp` → `TIMESTAMP`, `numeric`/`decimal` → `FLOAT64`, and `json`/`jsonb` → `STRING`.
+
+If you need UTC wall-clock values from an expression, cast explicitly in SQL:
 
 ```sql
 created_at AT TIME ZONE 'UTC' AS created_at

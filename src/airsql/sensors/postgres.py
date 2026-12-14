@@ -16,16 +16,22 @@ class PostgresSqlSensor(RetryingSqlSensor):
     def __init__(
         self,
         *,
-        retries: int = 1,
+        poke_retries: int | None = None,
+        retries: int | None = None,
         conn_id: str = 'postgres_default',
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
-        super().__init__(retries=retries, conn_id=conn_id, **kwargs)
+        super().__init__(
+            poke_retries=poke_retries,
+            retries=retries,
+            conn_id=conn_id,
+            **kwargs,
+        )
 
     def poke(self, context: 'Context') -> bool:
         """Execute the sensor check and skip once retries are exhausted."""
-        self.poke_count += 1
-        return self._evaluate_poke(passed=bool(super().poke(context)))
+        attempt = self._next_poke_count(context)
+        return self._evaluate_poke(passed=bool(super().poke(context)), attempt=attempt)
 
     def _get_hook(self) -> PostgresHook:
         return PostgresHook(postgres_conn_id=self.conn_id)

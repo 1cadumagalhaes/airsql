@@ -15,7 +15,7 @@ from airsql import Table
 append_task = SQLAppendOperator(
     task_id='append_daily_data',
     sql="SELECT * FROM source WHERE date = '{{ ds }}'",
-    output_table=Table('postgres_conn', 'warehouse.daily_events'),
+    output_table=Table(conn_id='postgres_conn', table_name='warehouse.daily_events'),
     source_conn='postgres_conn',
 )
 
@@ -40,7 +40,7 @@ from airsql import sql, Table
 
 
 @sql.append(
-    output_table=Table('postgres_conn', 'warehouse.daily_events'),
+    output_table=Table(conn_id='postgres_conn', table_name='warehouse.daily_events'),
     source_conn='postgres_conn',
 )
 def append_daily_data():
@@ -56,7 +56,7 @@ append_task = append_daily_data()
 
 ```python
 @sql.append(
-    output_table=Table('postgres_conn', 'analytics.events_archive'),
+    output_table=Table(conn_id='postgres_conn', table_name='analytics.events_archive'),
     source_conn='postgres_conn',
 )
 def archive_events():
@@ -70,7 +70,10 @@ def archive_events():
 ### Multi-Source Append
 
 ```python
-@sql.append(output_table=Table('bigquery_conn', 'warehouse.combined_data'))
+@sql.append(
+    output_table=Table(conn_id='bigquery_conn', table_name='warehouse.combined_data'),
+    source_conn='postgres_conn',
+)
 def combine_sources(source_a, source_b):
     return """
     SELECT * FROM {{ source_a }}
@@ -80,8 +83,8 @@ def combine_sources(source_a, source_b):
 
 
 task = combine_sources(
-    source_a=Table('postgres_conn', 'public.data_v1'),
-    source_b=Table('postgres_conn', 'public.data_v2'),
+    source_a=Table(conn_id='postgres_conn', table_name='public.data_v1'),
+    source_b=Table(conn_id='postgres_conn', table_name='public.data_v2'),
 )
 ```
 
@@ -89,7 +92,8 @@ task = combine_sources(
 
 ```python
 @sql.append(
-    output_table=Table('postgres_conn', 'staging.incoming'),
+    output_table=Table(conn_id='postgres_conn', table_name='staging.incoming'),
+    source_conn='postgres_conn',
     sql_file='sql/incremental_load.sql',
 )
 def incremental_load(batch_id):
@@ -100,7 +104,7 @@ def incremental_load(batch_id):
 
 ```python
 @sql.append(
-    output_table=Table('postgres_conn', 'archive.data'),
+    output_table=Table(conn_id='postgres_conn', table_name='archive.data'),
     source_conn='postgres_conn',
     dry_run=True,
 )
@@ -121,10 +125,10 @@ def test_append():
 When using tables marked as `temporary=True`, they are automatically dropped after the append operation:
 
 ```python
-temp_table = Table('postgres_conn', 'temp.staging', temporary=True)
+temp_table = Table(conn_id='postgres_conn', table_name='temp.staging', temporary=True)
 
 
-@sql.append(output_table=temp_table)
+@sql.append(output_table=temp_table, source_conn='postgres_conn')
 def stage_data():
     return 'SELECT * FROM raw_data WHERE processed = false'
 ```

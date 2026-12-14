@@ -25,8 +25,9 @@ wait_for_data = PostgresSqlSensor(
 |-----------|------|----------|-------------|
 | `task_id` | `str` | Yes | Unique task identifier |
 | `sql` | `str` | Yes | SQL query to check condition |
-| `conn_id` | `str` | Yes | PostgreSQL connection ID |
-| `retries` | `int` | No | Number of retries before failing (default: 1) |
+| `conn_id` | `str` | No | PostgreSQL connection ID (default: `'postgres_default'`) |
+| `poke_retries` | `int` | No | Failed pokes before skipping with `AirflowSkipException` (defaults to `retries` or `1`, tracked via task-scoped XCom) |
+| `retries` | `int` | No | Airflow task retries |
 | `poke_interval` | `int` | No | Seconds between checks (default: 60) |
 | `timeout` | `int` | No | Maximum seconds to wait |
 
@@ -127,7 +128,7 @@ sensor = PostgresSqlSensor(
 ## Integration in DAG
 
 ```python
-from airflow.decorators import dag
+from airflow.sdk import dag
 from airsql.sensors import PostgresSqlSensor
 from airsql import sql, Table
 
@@ -141,7 +142,10 @@ def pipeline():
         conn_id='postgres_default',
     )
 
-    @sql.query(output_table=Table('postgres_conn', 'warehouse.processed'))
+    @sql.query(
+        output_table=Table(conn_id='postgres_conn', table_name='warehouse.processed'),
+        source_conn='postgres_conn',
+    )
     def process():
         return "SELECT * FROM raw_data WHERE date = '{{ ds }}'"
 

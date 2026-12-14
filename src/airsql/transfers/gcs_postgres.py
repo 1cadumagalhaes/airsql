@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from airflow.sdk import BaseOperator
 
 from airsql import modes
+from airsql._lineage import build_openlineage_facets
 from airsql.transfers import _common as cmn
 from airsql.transfers._pg_copy import load_gcs_to_postgres
 
@@ -58,7 +59,7 @@ class GCSToPostgresOperator(BaseOperator):
         self,
         target_table_name: str,
         bucket_name: str,
-        object_name: str,
+        object_name: str | Sequence[str],
         postgres_conn_id: str,
         gcp_conn_id: str = 'google_cloud_default',
         conflict_columns: Sequence[str] | None = None,
@@ -78,14 +79,29 @@ class GCSToPostgresOperator(BaseOperator):
         audit_cols_to_exclude: Iterable[str] | None = None,
         dry_run: bool = False,
         batch_size: int | None = 50_000,
+        emit_asset: bool = True,
         *args: Any,  # noqa: ANN401
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         super().__init__(*args, **kwargs)
         if batch_size is not None and batch_size < 1:
             raise ValueError('batch_size must be greater than zero')
+        if conflict_columns is not None and not conflict_columns:
+            raise ValueError('conflict_columns must not be empty')
+        if delete_where is not None and not delete_where.strip():
+            raise ValueError('delete_where must not be empty')
+        if partition_column is not None and not partition_column.strip():
+            raise ValueError('partition_column must not be empty')
+        if not object_name or (
+            not isinstance(object_name, str)
+            and any(not o or not isinstance(o, str) for o in object_name)
+        ):
+            raise ValueError('object_name must not be empty')
         self.target_table_name, self.bucket_name = target_table_name, bucket_name
-        self.object_name, self.postgres_conn_id = object_name, postgres_conn_id
+        self.object_name: str | list[str] = (
+            object_name if isinstance(object_name, str) else list(object_name)
+        )
+        self.postgres_conn_id = postgres_conn_id
         self.gcp_conn_id, self.partition_column = gcp_conn_id, partition_column
         self.conflict_columns = list(conflict_columns) if conflict_columns else None
         self.replace, self.delete_where = replace, delete_where
@@ -99,8 +115,32 @@ class GCSToPostgresOperator(BaseOperator):
         self.postgres_type_overrides = dict(postgres_type_overrides or {})
         self.audit_cols_to_exclude = audit_cols_to_exclude
         self._dry_run, self.batch_size = dry_run, batch_size or 50_000
+        self.emit_asset = emit_asset
         self.last_summary: modes.OperationSummary | None = None
         self.strategy, self.table_creation = _strategy(self), _creation(self)
+        if emit_asset:
+            if not self.inlets:
+                objs = (
+                    [self.object_name]
+                    if isinstance(self.object_name, str)
+                    else self.object_name
+                )
+                self.inlets = [cmn.gcs_asset(bucket_name, o) for o in objs]
+            if not self.outlets:
+                self.outlets = [
+                    cmn.table_asset('postgres', postgres_conn_id, target_table_name)
+                ]
+
+    def get_openlineage_facets_on_start(self) -> object:
+        """Return OpenLineage facets from operator inlets and outlets."""
+        return build_openlineage_facets(self.inlets or [], self.outlets or [])
+
+    def get_openlineage_facets_on_complete(
+        self, task_instance: object = None
+    ) -> object:
+        """Return OpenLineage facets on task completion."""
+        _ = task_instance
+        return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
     def execute(self, context: Context) -> str:
         """Execute the GCS-to-PostgreSQL load or exit early in dry-run mode."""

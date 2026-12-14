@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from airsql.enums import BigQueryExportFormat, PostgresExportFormat
+from airsql.enums import PostgresExportFormat
 
 DEFAULT_AUDIT_EXCLUDE_COLS: frozenset[str] = frozenset({
     'created_at',
@@ -38,11 +38,16 @@ class Merge:
 
 
 @dataclass(frozen=True, slots=True)
+class DeleteInsert:
+    where: str
+
+
+@dataclass(frozen=True, slots=True)
 class ExecuteDDL:
     pass
 
 
-type WriteMode = Append | Replace | FailIfExists | Merge | ExecuteDDL
+type WriteMode = Append | Replace | FailIfExists | Merge | DeleteInsert | ExecuteDDL
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,14 +126,7 @@ class CopyStream:
     shard_size_mb: float | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class ArrowExport:
-    fmt: PostgresExportFormat | BigQueryExportFormat = BigQueryExportFormat.PARQUET
-    batch_size: int = 50_000
-    shard_size_mb: float | None = None
-
-
-type ExportEngine = CopyStream | ArrowExport
+type ExportEngine = CopyStream
 
 
 @dataclass(frozen=True, slots=True)

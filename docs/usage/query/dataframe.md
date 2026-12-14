@@ -90,8 +90,8 @@ def analyze_user_behavior(users_table, events_table):
 
 # Use with different database tables
 analysis = analyze_user_behavior(
-    users_table=Table('postgres_conn', 'public.users'),
-    events_table=Table('bigquery_conn', 'analytics.user_events'),
+    users_table=Table(conn_id='postgres_conn', table_name='public.users'),
+    events_table=Table(conn_id='bigquery_conn', table_name='analytics.user_events'),
 )
 ```
 
@@ -106,7 +106,7 @@ def complex_analysis(start_date, end_date):
 ### Using in TaskFlow API
 
 ```python
-from airflow.decorators import dag, task
+from airflow.sdk import dag, task
 from airsql import sql
 
 
@@ -152,8 +152,8 @@ def compare_databases(source_a, source_b):
 
 
 result = compare_databases(
-    source_a=Table('postgres_prod', 'public.orders'),
-    source_b=Table('postgres_staging', 'public.orders'),
+    source_a=Table(conn_id='postgres_prod', table_name='public.orders'),
+    source_b=Table(conn_id='postgres_staging', table_name='public.orders'),
 )
 ```
 

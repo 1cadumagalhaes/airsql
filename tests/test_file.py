@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from datetime import UTC, date, datetime
+from pathlib import Path
+from types import SimpleNamespace
 
+import minijinja
 import pytest
+from airflow.sdk import DAG
 
+import airsql.operators as ops_mod
 from airsql.decorators import sql
-from airsql.file import File, render_sql_template, resolve_sql_path
+from airsql.file import MINIJINJA_ENV, File, render_sql_template, resolve_sql_path
+from airsql.operators import BaseSQLOperator, SQLAppendOperator
 from airsql.table import Table
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 class TestFileResolutionAndRendering:
@@ -86,3 +89,176 @@ class TestFileResolutionAndRendering:
             op.sql
             == "SELECT * FROM raw.events WHERE region = 'latam' AND ds = '2026-01-10'"
         )
+
+    def test_minijinja_normalizes_table_path_dates_and_containers(
+        self, tmp_path: Path
+    ) -> None:
+        src = Table(conn_id='postgres_conn', table_name='public.orders')
+        sql_path = tmp_path / 'sub' / 'q.sql'
+        raw = (
+            'SELECT {{ table }} AS tbl, '
+            "'{{ path }}' AS p, "
+            "'{{ run_date }}' AS d, "
+            "'{{ run_dt }}' AS dt, "
+            '{{ flags[1] }} AS flag, '
+            '{{ tags | sort | join(",") }} AS tags, '
+            '{{ pair.0 }}-{{ pair.1 }} AS pair'
+        )
+        rendered = render_sql_template(
+            raw,
+            {
+                'table': src,
+                'path': sql_path,
+                'run_date': date(2026, 1, 15),
+                'run_dt': datetime(2026, 1, 15, 8, 30, tzinfo=UTC),
+                'flags': {1: True},
+                'tags': {'b', 'a'},
+                'pair': ('x', 2),
+            },
+        )
+        assert f"'{sql_path}'" in rendered
+        assert 'SELECT public.orders AS tbl' in rendered
+        assert "'2026-01-15' AS d" in rendered
+        assert "'2026-01-15 08:30:00+00:00' AS dt" in rendered
+        assert 'True AS flag' in rendered
+        assert 'a,b AS tags' in rendered
+        assert 'x-2 AS pair' in rendered
+
+    def test_minijinja_control_flow_filters_and_no_html_escaping(self) -> None:
+        raw = (
+            '{% if include_where %}'
+            'SELECT \'{{ label | default("anon") }}\' AS lbl, '
+            "'{{ tag }}' AS t, "
+            '\'{{ ds | replace("-", "") }}\' AS ymd '
+            'FROM tbl WHERE id IN ('
+            '{% for item in items %}{{ item }}{% if not loop.last %}, {% endif %}{% endfor %}'
+            ')'
+            '{% endif %}'
+        )
+        rendered = render_sql_template(
+            raw,
+            {
+                'include_where': True,
+                'tag': "<tag> & O'Brien",
+                'ds': '2026-01-15',
+                'items': [10, 20, 30],
+            },
+        )
+        assert (
+            rendered
+            == "SELECT 'anon' AS lbl, '<tag> & O'Brien' AS t, '20260115' AS ymd FROM tbl WHERE id IN (10, 20, 30)"
+        )
+
+    def test_operator_minijinja_and_dag_env_and_no_jinja2_references(self) -> None:
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        standalone = SQLAppendOperator(
+            task_id='standalone_op',
+            sql=(
+                "SELECT '{{ task.entidade }}' AS ent, "
+                '\'{{ ds | replace("-", "") }}\' AS ds_nodash, '
+                "'{{ params.name }}' AS name, "
+                "'{{ params.tag }}' AS tag"
+            ),
+            output_table=dst,
+            source_conn='postgres_conn',
+            entidade='orders',
+        )
+        standalone.render_template_fields({
+            'task': standalone,
+            'ds': '2026-01-15',
+            'params': {'name': "O'Brien", 'tag': '<tag>'},
+        })
+        assert (
+            standalone.sql
+            == "SELECT 'orders' AS ent, '20260115' AS ds_nodash, 'O'Brien' AS name, '<tag>' AS tag"
+        )
+
+        with DAG(
+            dag_id='dag_custom_filter',
+            schedule=None,
+            start_date=datetime(2026, 1, 1, tzinfo=UTC),
+            user_defined_filters={'shout': str.upper},
+        ):
+            dag_op = SQLAppendOperator(
+                task_id='dag_op',
+                sql="SELECT '{{ name | shout }}' AS name",
+                output_table=dst,
+                source_conn='postgres_conn',
+            )
+        dag_op.render_template_fields({'name': 'airsql'})
+        assert dag_op.sql == "SELECT 'AIRSQL' AS name"
+
+        custom_env = SimpleNamespace(
+            from_string=lambda s: SimpleNamespace(render=lambda ctx: f'{s}:{ctx["v"]}')
+        )
+        explicit_op = SQLAppendOperator(
+            task_id='explicit_env_op',
+            sql='Q',
+            output_table=dst,
+            source_conn='postgres_conn',
+        )
+        explicit_op.render_template_fields({'v': 'ok'}, jinja_env=custom_env)
+        assert explicit_op.sql == 'Q:ok'
+
+        root = Path(__file__).resolve().parents[1]
+        for rel_path in ('src/airsql/file.py', 'src/airsql/operators.py'):
+            source = (root / rel_path).read_text(encoding='utf-8')
+            assert 'jinja2' not in source
+
+    def test_native_table_str_and_attributes_in_file_and_base_operator(
+        self, tmp_path: Path
+    ) -> None:
+        tbl = Table(conn_id='postgres_conn', table_name='public.orders')
+        sql_file = tmp_path / 'table_attrs.sql'
+        sql_file.write_text(
+            "SELECT * FROM {{ tbl }} WHERE meta = '{{ tbl.conn_id }}:{{ tbl.table_name }}'",
+            encoding='utf-8',
+        )
+
+        f = File('table_attrs.sql', variables={'tbl': tbl}, base_path=tmp_path)
+        assert (
+            f.render()
+            == "SELECT * FROM public.orders WHERE meta = 'postgres_conn:public.orders'"
+        )
+
+        bq_tbl = Table(conn_id='bigquery_conn', table_name='ds.events', project='p1')
+        op = BaseSQLOperator(
+            task_id='base_tbl_render',
+            sql="SELECT * FROM {{ tbl }} WHERE meta = '{{ tbl.conn_id }}:{{ tbl.table_name }}'",
+            source_conn='bigquery_conn',
+            template_vars={'tbl': bq_tbl},
+        )
+        op.render_template_fields({})
+        assert (
+            op.sql
+            == "SELECT * FROM `p1.ds.events` WHERE meta = 'bigquery_conn:ds.events'"
+        )
+
+    def test_strict_shared_minijinja_rejects_undefined_and_preserves_empty_passthrough(
+        self,
+    ) -> None:
+        assert not hasattr(ops_mod, '_MINIJINJA_ENV')
+        assert MINIJINJA_ENV.undefined_behavior == 'strict'
+
+        # Empty variables/context preserves Airflow-templated strings untouched
+        raw = "SELECT * FROM tbl WHERE ds = '{{ ds }}'"
+        assert render_sql_template(raw, None) == raw
+        assert render_sql_template(raw, {}) == raw
+
+        standalone = BaseSQLOperator(
+            task_id='empty_ctx', sql=raw, source_conn='postgres_conn'
+        )
+        standalone.render_template_fields({})
+        assert standalone.sql == raw
+
+        # Non-empty variables raise TemplateError on undefined variable
+        with pytest.raises(minijinja.TemplateError, match='missing_var'):
+            render_sql_template('SELECT {{ missing_var }}', {'present': 1})
+
+        bad_op = BaseSQLOperator(
+            task_id='bad_var',
+            sql='SELECT {{ typo_var }}',
+            source_conn='postgres_conn',
+        )
+        with pytest.raises(minijinja.TemplateError, match='typo_var'):
+            bad_op.render_template_fields({'ds': '2026-01-15'})

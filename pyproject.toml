@@ -3,7 +3,8 @@ name = "airsql"
 version = "0.18.1"
 description = "A decorator-based SQL execution framework for Airflow"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "1cadumagalhaes", email = "github@cadumagalhaes.dev" }]
 maintainers = [{ name = "1cadumagalhaes", email = "github@cadumagalhaes.dev" }]
 requires-python = ">=3.12"
@@ -11,7 +12,6 @@ keywords = ["airflow", "sql", "etl", "data-engineering", "bigquery", "postgres"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
@@ -25,26 +25,29 @@ dependencies = [
     "apache-airflow-providers-postgres>=6.5.4",
     "apache-airflow-providers-google>=19.5.0",
     "pandas>=3.0.1",
-    "numpy<2.4",
     "pydantic>=2.12.5",
-    "jinja2>=3.1.6",
+    "minijinja>=3.1.0",
     "pyarrow>=23.0.1",
     "sqlalchemy>=2.0.0",
-    "psycopg[binary,pool]>=3.1.0",
+    "psycopg[binary,pool]>=3.3.0",
     "db-dtypes>=1.4.4",
 ]
 
 
+[project.optional-dependencies]
+openlineage = ["apache-airflow-providers-openlineage>=2.0.0"]
+
 [dependency-groups]
 dev = [
-    "apache-airflow[google,standard]>=3.1.7",
-    "mkdocstrings-python>=2.0.3",
-    "pygments>=2.19.2",
-    "pymdown-extensions>=10.21",
-    "pytest>=9.0.2",
-    "ruff>=0.11.13",
-    "testcontainers[postgres]>=4.14.1",
-    "zensical>=0.0.24",
+    "apache-airflow[google,standard]>=3.4.1",
+    "mkdocstrings-python>=2.0.11",
+    "pygments>=2.21.0",
+    "pymdown-extensions>=14.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+    "testcontainers[postgres]>=4.15.0",
+    "ty>=1.4.0",
+    "zensical>=0.1.6",
 ]
 
 [project.urls]
@@ -58,7 +61,7 @@ Changelog = "https://github.com/1cadumagalhaes/airsql/releases"
 airsql = "airsql:main"
 
 [build-system]
-requires = ["uv_build>=0.7.4,<0.8"]
+requires = ["uv_build>=0.13.0,<0.14"]
 build-backend = "uv_build"
 
 

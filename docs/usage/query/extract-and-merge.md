@@ -13,7 +13,7 @@ from airsql import sql, Table
 
 
 @sql.extract_and_merge(
-    output_table=Table('postgres_conn', 'public.users'),
+    output_table=Table(conn_id='postgres_conn', table_name='public.users'),
     conflict_columns=['id'],
     source_conn='bigquery_conn',
 )
@@ -38,7 +38,7 @@ merge_task = sync_users()
 | `source_conn` | `str` | Yes | Connection ID for source database |
 | `timestamp_column` | `str` | No | Column to populate with current timestamp |
 | `sql_file` | `str` | No | Path to SQL file |
-| `pre_truncate` | `bool` | No | If True, truncate before merge |
+| `update_where` | `str` | No | Optional `DO UPDATE ... WHERE` predicate to filter updates |
 | `dry_run` | `bool` | No | If True, simulate without writing |
 | `**template_vars` | `Any` | No | Variables passed to Jinja template |
 
@@ -48,7 +48,7 @@ merge_task = sync_users()
 
 ```python
 @sql.extract_and_merge(
-    output_table=Table('postgres_conn', 'inventory.products'),
+    output_table=Table(conn_id='postgres_conn', table_name='inventory.products'),
     conflict_columns=['sku'],
     source_conn='bigquery_conn',
 )
@@ -64,7 +64,7 @@ def sync_products():
 
 ```python
 @sql.extract_and_merge(
-    output_table=Table('postgres_conn', 'analytics.daily_metrics'),
+    output_table=Table(conn_id='postgres_conn', table_name='analytics.daily_metrics'),
     conflict_columns=['metric_date', 'metric_name'],
     update_columns=['metric_value'],
     source_conn='bigquery_conn',
@@ -86,7 +86,7 @@ Only update specific columns on conflict:
 
 ```python
 @sql.extract_and_merge(
-    output_table=Table('postgres_conn', 'public.users'),
+    output_table=Table(conn_id='postgres_conn', table_name='public.users'),
     conflict_columns=['user_id', 'event_date'],
     update_columns=['event_count', 'last_updated'],
     source_conn='bigquery_conn',
@@ -104,28 +104,11 @@ def merge_user_events():
     """
 ```
 
-### Pre-Truncate Before Merge
-
-```python
-@sql.extract_and_merge(
-    output_table=Table('postgres_conn', 'reporting.current_state'),
-    conflict_columns=['entity_id'],
-    source_conn='bigquery_conn',
-    pre_truncate=True,
-)
-def rebuild_current_state():
-    return """
-    SELECT entity_id, state_value, updated_at
-    FROM entity_snapshot
-    WHERE is_current = true
-    """
-```
-
 ### With Timestamp Tracking
 
 ```python
 @sql.extract_and_merge(
-    output_table=Table('postgres_conn', 'audit.change_log'),
+    output_table=Table(conn_id='postgres_conn', table_name='audit.change_log'),
     conflict_columns=['change_id'],
     timestamp_column='loaded_at',
     source_conn='bigquery_conn',
@@ -142,7 +125,7 @@ def sync_changes():
 
 ```python
 @sql.extract_and_merge(
-    output_table=Table('postgres_conn', 'public.users'),
+    output_table=Table(conn_id='postgres_conn', table_name='public.users'),
     conflict_columns=['id'],
     sql_file='sql/user_merge.sql',
     source_conn='bigquery_conn',
@@ -155,7 +138,7 @@ def merge_users(run_date):
 
 ```python
 @sql.extract_and_merge(
-    output_table=Table('postgres_conn', 'test.preview'),
+    output_table=Table(conn_id='postgres_conn', table_name='test.preview'),
     conflict_columns=['id'],
     source_conn='bigquery_conn',
     dry_run=True,
@@ -171,12 +154,12 @@ def preview_merge():
 3. Performs a merge/upsert operation:
    - If conflict columns match: UPDATE specified columns
    - If no match: INSERT new row
-4. Returns a summary string with row count
+4. Returns the destination table reference as a string
 
 ## TaskFlow Integration
 
 ```python
-from airflow.decorators import dag
+from airflow.sdk import dag
 from airsql import sql, Table
 
 
@@ -184,14 +167,17 @@ from airsql import sql, Table
 def my_dag():
 
     @sql.extract_and_merge(
-        output_table=Table('postgres_conn', 'warehouse.dimensions'),
+        output_table=Table(conn_id='postgres_conn', table_name='warehouse.dimensions'),
         conflict_columns=['dim_id'],
         source_conn='bigquery_conn',
     )
     def sync_dimensions():
         return "SELECT * FROM dim_updates WHERE date = '{{ ds }}'"
 
-    @sql.query(output_table=Table('postgres_conn', 'reports.fact_table'))
+    @sql.query(
+        output_table=Table(conn_id='postgres_conn', table_name='reports.fact_table'),
+        source_conn='postgres_conn',
+    )
     def process_facts():
         return "SELECT * FROM source_facts WHERE date = '{{ ds }}'"
 

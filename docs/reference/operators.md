@@ -84,3 +84,27 @@ description: "API reference for the operator classes, for wiring tasks with >> i
       show_root_heading: false
       show_source: false
       members: false
+
+## SQLRecordsOperator
+
+::: airsql.operators.SQLRecordsOperator
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## SQLScalarOperator
+
+::: airsql.operators.SQLScalarOperator
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## SQLDeleteInsertOperator
+
+::: airsql.operators.SQLDeleteInsertOperator
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false

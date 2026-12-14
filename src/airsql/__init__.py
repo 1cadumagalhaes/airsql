@@ -15,6 +15,7 @@ from airsql.decorators import sql
 from airsql.enums import PostgresPartitionType
 from airsql.file import File
 from airsql.modes import (
+    DeleteInsert,
     LoadStrategy,
     OperationSummary,
     SourceSpec,
@@ -22,6 +23,7 @@ from airsql.modes import (
     WriteMode,
 )
 from airsql.table import Table
+from airsql.transfers._predicates import lookback_where
 
 with contextlib.suppress(ImportError):
     import airflow.sdk.serde as _airflow_serde
@@ -37,6 +39,7 @@ except PackageNotFoundError:
     __version__ = 'unknown'
 
 __all__ = [
+    'DeleteInsert',
     'File',
     'LoadStrategy',
     'OperationSummary',
@@ -45,6 +48,7 @@ __all__ = [
     'Table',
     'TableCreation',
     'WriteMode',
+    'lookback_where',
     'sql',
 ]
 

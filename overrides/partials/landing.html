@@ -44,7 +44,7 @@
   "meta": ["v0.18.1", "MIT", "Airflow 3", "Python ≥ 3.12"],
   "h1": "SQL como uma função Python.",
   "lead": "O AirSQL transforma uma função decorada em uma task do Airflow que lê, grava e move dados entre PostgreSQL, BigQuery e GCS — sem o boilerplate de operadores e sem SQL escondido em argumentos.",
-  "links": [["getting-started/", "Começar"], ["usage/query/", "Uso"], ["reference/", "Referência da API"], ["https://github.com/1cadumagalhaes/airsql", "GitHub"]],
+  "links": [["pt/getting-started/", "Começar"], ["pt/usage/query/", "Uso"], ["pt/reference/", "Referência da API"], ["https://github.com/1cadumagalhaes/airsql", "GitHub"]],
   "counts": [["12", "operações de escrita"], ["4", "rotas de transferência"], ["2", "tipos de sensor"], ["3", "plataformas, uma API"]],
   "compare_title": "O mesmo upsert, escrito duas vezes",
   "compare_sub": "À esquerda, Airflow puro: você escreve o ON CONFLICT e torce para as colunas continuarem em sincronia. À direita, a operação é o nome.",
@@ -79,7 +79,7 @@
   "sensors_note": "Os dois aceitam a mesma conexão e o mesmo SQL que você já usa no resto da DAG.",
   "close_title": "Instale, escreva uma função.",
   "close_sub": "Requer Airflow 3. Airflow 2 fica fora até a linha v2 separar o core.",
-  "close_links": [["getting-started/", "Começando"], ["examples/", "Exemplos"], ["changelog/", "Changelog"]]
+  "close_links": [["pt/getting-started/", "Começando"], ["pt/examples/", "Exemplos"], ["pt/changelog/", "Changelog"]]
 } %}
 
 {%- set c = pt if page and page.url == "pt/" else en %}
@@ -174,7 +174,7 @@ body:has(.lp) .md-footer {
         <pre class="lp-code"><code><span class="t-imp">from</span> airsql <span class="t-imp">import</span> sql, Table
 
 <span class="t-dec">@sql.merge(</span>
-<span class="t-dec">    output_table=Table(</span><span class="t-str">"pg_conn"</span><span class="t-dec">, </span><span class="t-str">"public.users"</span><span class="t-dec">),</span>
+<span class="t-dec">    output_table=Table(conn_id=</span><span class="t-str">"pg_conn"</span><span class="t-dec">, table_name=</span><span class="t-str">"public.users"</span><span class="t-dec">),</span>
 <span class="t-dec">    conflict_columns=[</span><span class="t-str">"id"</span><span class="t-dec">],</span>
 <span class="t-dec">    update_columns=[</span><span class="t-str">"name"</span><span class="t-dec">, </span><span class="t-str">"email"</span><span class="t-dec">],</span>
 <span class="t-dec">)</span>
@@ -223,7 +223,7 @@ sync_users = SQLExecuteQueryOperator(
         <pre class="lp-code"><code><span class="t-imp">from</span> airsql <span class="t-imp">import</span> sql, Table
 
 <span class="t-dec">@sql.merge(</span>
-<span class="t-dec">    output_table=Table(</span><span class="t-str">"pg_conn"</span><span class="t-dec">, </span><span class="t-str">"public.users"</span><span class="t-dec">),</span>
+<span class="t-dec">    output_table=Table(conn_id=</span><span class="t-str">"pg_conn"</span><span class="t-dec">, table_name=</span><span class="t-str">"public.users"</span><span class="t-dec">),</span>
 <span class="t-dec">    conflict_columns=[</span><span class="t-str">"id"</span><span class="t-dec">],</span>
 <span class="t-dec">    update_columns=[</span><span class="t-str">"name"</span><span class="t-dec">, </span><span class="t-str">"email"</span><span class="t-dec">],</span>
 <span class="t-dec">)</span>

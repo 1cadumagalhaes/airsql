@@ -5,9 +5,10 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from jinja2 import Environment, select_autoescape
+from minijinja import Environment
 
 _DEFAULT_SQL_DIRS: tuple[str, ...] = ('dags/git_sql', 'sql', 'dags/sql')
+MINIJINJA_ENV = Environment(undefined_behavior='strict')
 
 
 def _detect_caller_dir() -> Path | None:
@@ -62,14 +63,9 @@ def render_sql_template(
     """Render SQL template text in a single Jinja pass without HTML escaping."""
     if not variables:
         return template_text
-    env = Environment(
-        autoescape=select_autoescape(
-            enabled_extensions=(),
-            default_for_string=False,
-            default=False,
-        )
+    return MINIJINJA_ENV.render_str(
+        template_text, **{str(k): v for k, v in variables.items()}
     )
-    return env.from_string(template_text).render(**dict(variables))
 
 
 class File:

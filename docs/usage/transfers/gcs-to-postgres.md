@@ -30,15 +30,26 @@ import_data = GCSToPostgresOperator(
 | `object_name` | `str` | Yes | GCS object path |
 | `postgres_conn_id` | `str` | Yes | PostgreSQL connection ID |
 | `gcp_conn_id` | `str` | No | GCP connection ID |
-| `conflict_columns` | `List[str]` | No | Columns for upsert conflict resolution |
-| `replace` | `bool` | No | Replace table content (default: False) |
-| `create_if_missing` | `bool` | No | Create table if missing (default: False) |
-| `create_if_empty` | `bool` | No | Create empty table if source empty |
-| `grant_table_privileges` | `bool` | No | Grant ALL privileges to PUBLIC (default: True) |
-| `source_schema` | `dict` | No | Source column types for type coercion |
-| `postgres_type_overrides` | `dict[str, str]` | No | Per-column PostgreSQL type hints used when creating destination tables |
-| `batch_size` | `int` | No | Rows read and loaded per batch for append/replace imports (default: 50000) |
-| `dry_run` | `bool` | No | Simulate without writing |
+| `conflict_columns` | `Sequence[str]` | No | Columns for upsert conflict resolution |
+| `replace` | `bool` | No | Replace table content (default: `False`) |
+| `delete_where` | `str` | No | SQL `WHERE` predicate for delete-insert strategy |
+| `partition_column` | `str` | No | Column for day-bucket partition swap (`DATE`, `TIMESTAMP`, `TIMESTAMPTZ`) |
+| `create_if_missing` | `bool` | No | Create table if missing (default: `False`) |
+| `create_if_empty` | `bool` | No | Create empty table if source empty (default: `False`) |
+| `evolve_schema` | `bool` | No | Add missing columns to an existing target table (default: `False`) |
+| `primary_key` | `Sequence[str]` | No | Primary key columns when creating a table |
+| `update_where` | `str` | No | Optional `WHERE` predicate on `ON CONFLICT DO UPDATE` |
+| `lock_timeout` | `int \| str` | No | PostgreSQL `lock_timeout` for the session |
+| `statement_timeout` | `int \| str` | No | PostgreSQL `statement_timeout` for the session |
+| `grant_table_privileges` | `bool` | No | Opt-in grant `ALL` privileges to `PUBLIC` (default: `False`) |
+| `audit_cols_to_exclude` | `Iterable[str]` | No | Audit columns excluded from upsert updates |
+| `source_schema` | `Mapping[str, str]` | No | Source column types for type coercion |
+| `postgres_type_overrides` | `Mapping[str, str]` | No | Per-column PostgreSQL type hints used when creating destination tables |
+| `batch_size` | `int` | No | Rows read and loaded per batch for append/replace imports (default: `50000`) |
+| `emit_asset` | `bool` | No | Emit Airflow Asset `inlets`/`outlets` (default: `True`) |
+| `dry_run` | `bool` | No | Simulate without writing (default: `False`) |
+
+Supported file formats are `parquet`, `csv`, and `jsonl` (Avro files are rejected).
 
 ## Examples
 
@@ -198,10 +209,7 @@ import_task = GCSToPostgresOperator(
 5. Handles JSON columns automatically
 6. Inserts, replaces, partition-exchanges, or upserts data into PostgreSQL
 
-AirSQL uses typed row insertion for PostgreSQL writes instead of relying on
-`pandas.to_sql` for the critical load paths. This preserves nullable integers,
-booleans, floats, and PyArrow-backed scalar values when loading Parquet or other
-typed files into PostgreSQL columns.
+AirSQL streams writes to PostgreSQL using PostgreSQL `COPY` (`COPY FROM STDIN` via psycopg3) instead of relying on `pandas.to_sql` or row-by-row insertion for critical load paths. This preserves nullable integers, booleans, floats, and PyArrow-backed scalar values when loading Parquet, CSV, or JSONL files into PostgreSQL columns.
 
 ## Supported Formats
 
@@ -232,10 +240,9 @@ import_task = GCSToPostgresOperator(
 
 Upsert mode is optimized for larger batches:
 
-1. Incoming rows are deduplicated by `conflict_columns`, keeping the last row.
-2. Rows are loaded into a temporary staging table using typed row insertion.
-3. AirSQL inserts from staging into the target table with `ON CONFLICT`.
-4. Existing rows are only updated when selected values are actually different.
+1. Rows are streamed into a temporary staging table using PostgreSQL `COPY`.
+2. AirSQL deduplicates staging rows in SQL with `DISTINCT ON` by `conflict_columns` (keeping the last row in load order) and inserts into the target table with `ON CONFLICT`.
+3. Existing rows are only updated when selected values are actually different.
 
 For unchanged rows, AirSQL adds an `IS DISTINCT FROM` guard to avoid unnecessary
 physical updates. This reduces WAL, dead tuples, index churn, and autovacuum work

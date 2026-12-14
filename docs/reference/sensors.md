@@ -20,3 +20,11 @@ description: "API reference for the PostgreSQL and BigQuery sensors, including t
       show_root_heading: false
       show_source: false
       members: false
+
+## BigQueryTableExistenceSensor
+
+::: airsql.sensors.bigquery.BigQueryTableExistenceSensor
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false

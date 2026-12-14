@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-from airflow.sdk import Asset
+from airflow.sdk import DAG, Asset, task
+from google.cloud import bigquery as bq
 
 from airsql import modes
 from airsql.backends.bigquery import BigQueryBackend
@@ -16,6 +19,7 @@ from airsql.operators import (
     DataFrameMergeOperator,
     SQLAppendOperator,
     SQLCheckOperator,
+    SQLDeleteInsertOperator,
     SQLMergeOperator,
     SQLReplaceOperator,
     SQLToTableOperator,
@@ -109,17 +113,22 @@ class TestSQLDecorators:
 
         etl_load_task = cast('Any', etl_load)
         outlets = etl_load_task.kwargs['outlets']
-        assert outlets == [Asset(uri='airsql://postgres/public.dst')]
+        assert outlets == [Asset(uri='airsql://postgres/postgres_conn/public.dst')]
 
         res = etl_load_task.function()
         assert res == 'public.dst'
         assert pg_conn.commits == 0
-        assert pg_conn.executed == [("EXPLAIN SELECT '2026-01-15' AS ds", None)]
+        assert pg_conn.rollbacks == 1
+        assert pg_conn.executed == [
+            ('SET LOCAL TRANSACTION READ ONLY', None),
+            ("EXPLAIN SELECT '2026-01-15' AS ds", None),
+        ]
 
     def test_extract_and_merge_carries_outlets_and_honors_dry_run(
         self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
     ) -> None:
         dst = Table(conn_id='bigquery_conn', table_name='ds.dst')
+        src_tbl = Table(conn_id='bigquery_conn', table_name='ds.src')
         monkeypatch.setattr(
             'airsql.decorators.get_current_context',
             lambda: {'ds': '2026-01-15', 'params': {}},
@@ -135,6 +144,8 @@ class TestSQLDecorators:
             output_table=dst,
             conflict_columns=['id'],
             source_conn='bigquery_conn',
+            source_table=src_tbl,
+            update_where='target.val <> source.val',
             dry_run=True,
         )
         def etl_merge() -> str:
@@ -142,7 +153,10 @@ class TestSQLDecorators:
 
         etl_merge_task = cast('Any', etl_merge)
         assert etl_merge_task.kwargs['outlets'] == [
-            Asset(uri='airsql://bigquery/ds.dst')
+            Asset(uri='airsql://bigquery/bigquery_conn/ds.dst')
+        ]
+        assert etl_merge_task.kwargs['inlets'] == [
+            Asset(uri='airsql://bigquery/bigquery_conn/ds.src')
         ]
         res = etl_merge_task.function()
         assert res == 'ds.dst'
@@ -258,3 +272,280 @@ class TestSQLDecorators:
 
         op = fn()
         assert op.task_id == 'custom_id'
+
+    def test_delete_insert_update_where_inlets_records_and_scalar_decorators(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+        sample_df: pd.DataFrame,
+    ) -> None:
+        src = Table(conn_id='postgres_conn', table_name='public.src')
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+
+        @sql.delete_insert(
+            output_table=dst,
+            delete_where="dt = '2026-01-15'",
+            source_conn='postgres_conn',
+            source_table=src,
+            query_params={'dt': '2026-01-15'},
+            lock_timeout=1500,
+        )
+        def di_fn() -> str:
+            return 'SELECT * FROM {{ source_table }} WHERE dt = %(dt)s'
+
+        op_di = di_fn()
+        assert isinstance(op_di, SQLDeleteInsertOperator)
+        assert op_di.mode == modes.DeleteInsert(where="dt = '2026-01-15'")
+        assert op_di.inlets == [src.as_asset()]
+        assert op_di.query_params == {'dt': '2026-01-15'}
+        assert op_di.lock_timeout == 1500
+
+        @sql.merge(
+            output_table=dst,
+            conflict_columns=['id'],
+            source_conn='postgres_conn',
+            update_where='target.v <> EXCLUDED.v',
+        )
+        def m_fn() -> str:
+            return 'SELECT 1 AS id, 2 AS v'
+
+        op_m = m_fn()
+        assert isinstance(op_m, SQLMergeOperator)
+        assert op_m.mode == modes.Merge(('id',), None, False, 'target.v <> EXCLUDED.v')
+
+        @sql.merge_dataframe(
+            output_table=dst,
+            conflict_columns=['id'],
+            dataframe=sample_df,
+            update_where='target.name <> EXCLUDED.name',
+        )
+        def mdf_fn() -> None:
+            return None
+
+        op_mdf = mdf_fn()
+        assert isinstance(op_mdf, DataFrameMergeOperator)
+        assert op_mdf.pre_truncate is False
+        assert op_mdf.mode == modes.Merge(
+            ('id',), None, False, 'target.name <> EXCLUDED.name'
+        )
+
+        @sql.merge_dataframe(
+            output_table=dst,
+            conflict_columns=['id'],
+            dataframe=sample_df,
+            pre_truncate=True,
+            update_where='target.name <> EXCLUDED.name',
+        )
+        def mdf_trunc_fn() -> None:
+            return None
+
+        op_mdf_trunc = mdf_trunc_fn()
+        assert isinstance(op_mdf_trunc, DataFrameMergeOperator)
+        assert op_mdf_trunc.pre_truncate is True
+        assert op_mdf_trunc.mode == modes.Merge(
+            ('id',), None, True, 'target.name <> EXCLUDED.name'
+        )
+
+        monkeypatch.setattr(
+            'airsql.decorators.get_current_context',
+            lambda: {'ds': '2026-01-15', 'params': {}},
+        )
+        desc = [SimpleNamespace(name='id'), SimpleNamespace(name='name')]
+        pg_conn = FakePGConn(
+            query_handler=lambda s, p: {
+                'description': desc,
+                'rows': [(1, 'alice')],
+            }
+        )
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, pg_conn),
+        )
+
+        @sql.records(
+            source_conn='postgres_conn',
+            source_table=src,
+            as_dict=False,
+            query_params={'id': 1},
+        )
+        def rec_fn() -> str:
+            return 'SELECT id, name FROM {{ source_table }} WHERE id = %(id)s'
+
+        rec_task = cast('Any', rec_fn)
+        assert rec_task.kwargs['inlets'] == [src.as_asset()]
+        assert rec_task.function() == [(1, 'alice')]
+        assert pg_conn.executed[-1] == (
+            'SELECT id, name FROM public.src WHERE id = %(id)s',
+            {'id': 1},
+        )
+
+        @sql.scalar(source_conn='postgres_conn', source_table=src)
+        def sc_fn() -> str:
+            return 'SELECT id FROM {{ source_table }}'
+
+        sc_task = cast('Any', sc_fn)
+        assert sc_task.kwargs['inlets'] == [src.as_asset()]
+        assert sc_task.function() == 1
+
+    def test_decorator_forwards_maximum_bytes_billed_and_check_query_params(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        dst = Table(conn_id='bigquery_conn', table_name='ds.dst')
+
+        @sql.append(
+            output_table=dst,
+            source_conn='bigquery_conn',
+            maximum_bytes_billed=9_000_000,
+        )
+        def bq_fn() -> str:
+            return 'SELECT 1'
+
+        op = bq_fn()
+        assert isinstance(op, SQLAppendOperator)
+        assert op.maximum_bytes_billed == 9_000_000
+
+        @sql.check(
+            conn_id='postgres_conn',
+            query_params={'ds': '{{ ds }}'},
+        )
+        def chk_fn() -> str:
+            return 'SELECT COUNT(*) FROM public.t WHERE dt = %(ds)s'
+
+        chk_op = chk_fn()
+        assert isinstance(chk_op, SQLCheckOperator)
+        assert chk_op.query_params == {'ds': '{{ ds }}'}
+        assert chk_op.parameters == {'ds': '{{ ds }}'}
+        chk_op.render_template_fields({'ds': '2026-01-15'})
+        assert chk_op.parameters == {'ds': '2026-01-15'}
+
+        # extract_and_merge renders templated update_where
+        bq_hook = FakeBigQueryHook()
+        schema = [
+            bq.SchemaField('id', 'INT64'),
+            bq.SchemaField('dt', 'STRING'),
+        ]
+        bq_hook.client.tables['test-project.ds.dst'] = bq.Table(
+            'test-project.ds.dst', schema=schema
+        )
+        bq_hook.client.default_schema = schema
+        monkeypatch.setattr(
+            'airsql.decorators.get_current_context',
+            lambda: {'ds': '2026-01-15', 'params': {}},
+        )
+        monkeypatch.setattr(BigQueryBackend, '_get_hook', lambda self: bq_hook)
+
+        @sql.extract_and_merge(
+            output_table=dst,
+            conflict_columns=['id'],
+            source_conn='bigquery_conn',
+            update_where="target.dt = '{{ ds }}'",
+        )
+        def em_fn() -> str:
+            return "SELECT 1 AS id, '2026-01-15' AS dt"
+
+        cast('Any', em_fn).function()
+        merge_sql = bq_hook.client.queries[-1][0]
+        assert "target.dt = '2026-01-15'" in merge_sql
+
+    def test_load_and_merge_dataframe_lazy_evaluation_and_plain_xcom_arg(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+        sample_df: pd.DataFrame,
+    ) -> None:
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        pg_conn = FakePGConn(
+            query_handler=lambda sql_text, _: (
+                {'rows': [('id', 'integer'), ('name', 'text'), ('value', 'integer')]}
+                if 'information_schema.columns' in sql_text
+                else {'rowcount': len(sample_df)}
+            )
+        )
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, pg_conn),
+        )
+
+        executed_bodies: list[str] = []
+
+        with DAG(
+            'test_dec_lazy_dag',
+            schedule=None,
+            start_date=datetime(2026, 1, 1, tzinfo=UTC),
+        ):
+
+            @task
+            def upstream_df() -> pd.DataFrame:
+                return sample_df
+
+            xcom_arg = upstream_df()
+
+            @sql.load_dataframe(output_table=dst)
+            def lazy_load(df_in: Any) -> pd.DataFrame:
+                executed_bodies.append('load')
+                return df_in
+
+            @sql.merge_dataframe(
+                output_table=dst,
+                conflict_columns=['id'],
+                dataframe=xcom_arg,
+            )
+            def lazy_merge() -> None:
+                executed_bodies.append('merge_body_unused')
+
+            op_load = lazy_load(xcom_arg)
+            op_merge = lazy_merge()
+
+        # Decorating and invoking at DAG parse time MUST NOT execute the producer body
+        assert executed_bodies == []
+        assert isinstance(op_load, DataFrameLoadOperator)
+        assert isinstance(op_merge, DataFrameMergeOperator)
+        assert 'upstream_df' in op_load.upstream_task_ids
+        assert 'upstream_df' in op_merge.upstream_task_ids
+
+        ctx_load = cast(
+            'Any',
+            {
+                'ti': SimpleNamespace(
+                    task=op_load,
+                    dag_id='test_dec_lazy_dag',
+                    xcom_pull=lambda **kw: sample_df,
+                ),
+                'ds': '2026-01-15',
+                'params': {},
+            },
+        )
+        op_load.render_template_fields(ctx_load)
+        assert executed_bodies == []
+        op_load.execute(ctx_load)
+        assert executed_bodies == ['load']
+        assert len(pg_conn.copy_statements) == 1
+
+        ctx_merge = cast(
+            'Any',
+            {
+                'ti': SimpleNamespace(
+                    task=op_merge,
+                    dag_id='test_dec_lazy_dag',
+                    xcom_pull=lambda **kw: sample_df,
+                ),
+                'ds': '2026-01-15',
+                'params': {},
+            },
+        )
+        op_merge.render_template_fields(ctx_merge)
+        op_merge.execute(ctx_merge)
+        assert len(pg_conn.copy_statements) == 2
+
+        @sql.load_dataframe(output_table=dst)
+        def bad_load() -> str:
+            executed_bodies.append('bad')
+            return 'not-a-df'
+
+        op_bad = bad_load()
+        assert executed_bodies == ['load']
+        with pytest.raises(TypeError, match='pandas DataFrame'):
+            op_bad.execute({})
+        assert executed_bodies == ['load', 'bad']

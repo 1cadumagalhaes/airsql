@@ -111,7 +111,9 @@ def create_view_from_table(source_table):
     """
 
 
-task = create_view_from_table(source_table=Table('postgres_conn', 'public.users'))
+task = create_view_from_table(
+    source_table=Table(conn_id='postgres_conn', table_name='public.users')
+)
 ```
 
 ### With Template Variables
@@ -157,7 +159,7 @@ Optionally track outputs for data lineage:
 ```python
 @sql.ddl(
     source_conn='postgres_conn',
-    output_table=Table('postgres_conn', 'views.active_users'),
+    output_table=Table(conn_id='postgres_conn', table_name='views.active_users'),
 )
 def create_tracked_view():
     return """

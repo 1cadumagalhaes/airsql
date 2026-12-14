@@ -36,6 +36,10 @@ class Backend(Protocol):
     dialect: Literal['postgres', 'bigquery']
 
     def read_dataframe(self, sql: str, *, params: _P = None) -> _DF: ...
+    def read_records(
+        self, sql: str, *, params: _P = None, as_dict: bool = True
+    ) -> list[dict[str, Any]] | list[tuple[Any, ...]]: ...
+    def read_scalar(self, sql: str, *, params: _P = None) -> object: ...
     def execute_ddl(
         self, sql: str, *, dry_run: bool = False, params: _P = None
     ) -> _S: ...
@@ -48,6 +52,7 @@ class Backend(Protocol):
         dry_run: bool = False,
         timestamp_column: str | None = None,
         params: _P = None,
+        on_table_created: Callable[[], None] | None = None,
     ) -> _S: ...
     def write_dataframe(
         self,
@@ -57,26 +62,43 @@ class Backend(Protocol):
         *,
         dry_run: bool = False,
         timestamp_column: str | None = None,
+        on_table_created: Callable[[], None] | None = None,
     ) -> _S: ...
     def drop_table(self, target: _T) -> None: ...
+    def table_exists(self, table: _T) -> bool: ...
     def get_table_schema(self, target: _T) -> dict[str, str]: ...
 
 
-def resolve_backend(conn_id: str) -> Backend:
+def resolve_backend(
+    conn_id: str,
+    *,
+    lock_timeout: int | str | None = None,
+    statement_timeout: int | str | None = None,
+    job_timeout_ms: int | None = None,
+    priority: Literal['INTERACTIVE', 'BATCH'] | None = None,
+    maximum_bytes_billed: int | None = None,
+) -> Backend:
     """Resolve the appropriate backend instance for an Airflow connection ID."""
     try:
         ct = (BaseHook.get_connection(conn_id).conn_type or '').lower()
     except _ERR as exc:
         raise ValueError(f"Failed to get connection '{conn_id}': {exc}.") from exc
     if ct in _BQ:
-        mod, cls = 'bigquery', 'BigQueryBackend'
-    elif ct in _PG:
-        mod, cls = 'postgres', 'PostgresBackend'
-    else:
-        raise ValueError(
-            f"Unsupported connection type '{ct or 'unknown'}' for '{conn_id}'."
+        mod = import_module('airsql.backends.bigquery')
+        return mod.BigQueryBackend(
+            conn_id,
+            job_timeout_ms=job_timeout_ms,
+            priority=priority,
+            maximum_bytes_billed=maximum_bytes_billed,
         )
-    return getattr(import_module(f'airsql.backends.{mod}'), cls)(conn_id)
+    if ct in _PG:
+        mod = import_module('airsql.backends.postgres')
+        return mod.PostgresBackend(
+            conn_id, lock_timeout=lock_timeout, statement_timeout=statement_timeout
+        )
+    raise ValueError(
+        f"Unsupported connection type '{ct or 'unknown'}' for '{conn_id}'."
+    )
 
 
 def normalize_dataframe_dtypes(df: _DF) -> _DF:
@@ -107,7 +129,9 @@ def normalize_dataframe_dtypes(df: _DF) -> _DF:
     return df
 
 
-def _resolve_ts_col(schema: dict[str, str], df: _DF, ts_col: str | None) -> str | None:
+def _resolve_ts_col(
+    schema: Mapping[str, str], df: _DF, ts_col: str | None
+) -> str | None:
     cands = ([ts_col] if ts_col else []) + list(_TS)
     smap = {c.lower(): c for c in schema}
     for cand in cands:
@@ -119,7 +143,12 @@ def _resolve_ts_col(schema: dict[str, str], df: _DF, ts_col: str | None) -> str 
 
 
 def apply_automatic_timestamps(
-    backend: Backend, df: _DF, target: _T, timestamp_column: str | None = None
+    backend: Backend,
+    df: _DF,
+    target: _T,
+    timestamp_column: str | None = None,
+    *,
+    schema: Mapping[str, str] | None = None,
 ) -> _DF:
     """Populate automatic timestamp column when inside a task or explicitly set."""
     import pandas as pd  # noqa: PLC0415
@@ -129,10 +158,11 @@ def apply_automatic_timestamps(
             get_current_context()
         except (RuntimeError, ImportError):
             return df
-    try:
-        schema = backend.get_table_schema(target)
-    except (*_ERR, ValueError):
-        return df
+    if schema is None:
+        try:
+            schema = backend.get_table_schema(target)
+        except (*_ERR, ValueError):
+            return df
     if (col := _resolve_ts_col(schema, df, timestamp_column)) is None:
         return df
     out = df.copy()
@@ -161,3 +191,53 @@ def resolve_update_columns(
     if target_cols:
         _missing_cols(update_columns, target_cols, 'target table')
     return list(update_columns)
+
+
+def validate_matched_columns(
+    source_cols: list[str],
+    target_cols: list[str],
+    *,
+    is_empty: bool = False,
+    target_label: object = '',
+) -> list[str]:
+    """Return matched projection and fail when source has no common target columns."""
+    if not target_cols:
+        return list(source_cols)
+    tgt_set = set(target_cols)
+    common = [c for c in source_cols if c in tgt_set]
+    if (not is_empty or source_cols) and not common:
+        raise ValueError(
+            f'No incoming columns match target table {target_label}'.rstrip()
+        )
+    return common
+
+
+def validate_merge_columns(
+    source_cols: list[str],
+    target_cols: list[str],
+    conflict_columns: tuple[str, ...],
+    update_columns: tuple[str, ...] | None,
+    *,
+    is_empty: bool = False,
+    target_label: object = '',
+) -> tuple[list[str], list[str]]:
+    """Validate common, conflict, and update columns before destructive DML."""
+    if not conflict_columns:
+        raise ValueError('conflict_columns must not be empty')
+    common = validate_matched_columns(
+        source_cols, target_cols, is_empty=is_empty, target_label=target_label
+    )
+    src_set = set(source_cols)
+    if miss_src := [c for c in conflict_columns if c not in src_set]:
+        raise ValueError(f'Conflict columns not found in source DataFrame: {miss_src}')
+    if target_cols:
+        tgt_set = set(target_cols)
+        if miss_tgt := [c for c in conflict_columns if c not in tgt_set]:
+            raise ValueError(f'Conflict columns not found in target table: {miss_tgt}')
+    upd = resolve_update_columns(
+        common if target_cols else source_cols,
+        target_cols,
+        conflict_columns,
+        update_columns,
+    )
+    return common, upd

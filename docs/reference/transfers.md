@@ -36,3 +36,35 @@ description: "API reference for the transfer operators across BigQuery, PostgreS
       show_root_heading: false
       show_source: false
       members: false
+
+## BigQueryCopyTableOperator
+
+::: airsql.transfers.bigquery_ops.BigQueryCopyTableOperator
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## BigQueryLoadRecordsOperator
+
+::: airsql.transfers.bigquery_ops.BigQueryLoadRecordsOperator
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## MultiTransferOperator
+
+::: airsql.transfers.multi.MultiTransferOperator
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## lookback_where
+
+::: airsql.transfers._common.lookback_where
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false

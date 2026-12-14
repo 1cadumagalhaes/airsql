@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 import pandas as pd
 import pytest
 from airflow.sdk.bases.hook import BaseHook
-from google.api_core.exceptions import NotFound
+from google.api_core.exceptions import Conflict, NotFound
 from google.cloud import bigquery as bq
 from psycopg.sql import Composable
 
@@ -110,7 +110,7 @@ class FakeCursor:
 
 
 class FakePGConn:
-    """In-memory psycopg3 connection recording commits, queries, and COPYs."""
+    """In-memory psycopg3 connection recording commits, rollbacks, queries, and COPYs."""
 
     def __init__(self, query_handler: Any = None) -> None:
         self.query_handler = query_handler
@@ -122,6 +122,8 @@ class FakePGConn:
         self.copy_in_rowcount: int = -1
         self.default_rowcount: int = 0
         self.commits = 0
+        self.rollbacks = 0
+        self.closes = 0
 
     def __enter__(self) -> FakePGConn:
         return self
@@ -134,6 +136,12 @@ class FakePGConn:
 
     def commit(self) -> None:
         self.commits += 1
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
+
+    def close(self) -> None:
+        self.closes += 1
 
 
 class FakePostgresHook:
@@ -179,15 +187,19 @@ class FakeBQJob:
         df: pd.DataFrame | None = None,
         schema: list[bq.SchemaField] | None = None,
         total_bytes_processed: int = 1024,
+        num_dml_affected_rows: int | None = None,
         error: Exception | None = None,
     ) -> None:
         self.schema = schema or []
         self.total_bytes_processed = total_bytes_processed
+        self.num_dml_affected_rows = num_dml_affected_rows
         self._result = FakeBQResult(rows=rows, df=df)
         self._error = error
 
-    def result(self, timeout: int | None = None) -> FakeBQResult:
-        _ = timeout
+    def result(
+        self, timeout: float | None = None, *, max_results: int | None = None
+    ) -> FakeBQResult:
+        _ = (timeout, max_results)
         if self._error is not None:
             raise self._error
         return self._result
@@ -208,6 +220,7 @@ class FakeBQClient:
         self.default_rows: list[tuple[Any, ...]] = []
         self.default_df: pd.DataFrame = pd.DataFrame()
         self.default_schema: list[bq.SchemaField] = []
+        self._creation_seq: int = 0
 
     def query(
         self,
@@ -255,9 +268,16 @@ class FakeBQClient:
         return ds
 
     def create_table(self, tbl: bq.Table, exists_ok: bool = True) -> bq.Table:
-        _ = exists_ok
+        key = f'{tbl.project}.{tbl.dataset_id}.{tbl.table_id}'
+        if not exists_ok and key in self.tables:
+            raise Conflict(f'Table {key} already exists')
+        self._creation_seq += 1
+        tbl._properties.setdefault(
+            'creationTime', str(1700000000000 + self._creation_seq)
+        )
+        tbl._properties.setdefault('numRows', '0')
         self.created_tables.append(tbl)
-        self.tables[f'{tbl.project}.{tbl.dataset_id}.{tbl.table_id}'] = tbl
+        self.tables[key] = tbl
         return tbl
 
     def delete_table(self, table_id: str, not_found_ok: bool = True) -> None:

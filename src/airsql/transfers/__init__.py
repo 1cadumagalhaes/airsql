@@ -5,12 +5,26 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from airsql.transfers._predicates import lookback_where
+    from airsql.transfers.bigquery_ops import (
+        BigQueryCopyTableOperator,
+        BigQueryLoadRecordsOperator,
+    )
     from airsql.transfers.bigquery_postgres import BigQueryToPostgresOperator
     from airsql.transfers.gcs_postgres import GCSToPostgresOperator
+    from airsql.transfers.multi import MultiTransferOperator
     from airsql.transfers.postgres_bigquery import PostgresToBigQueryOperator
     from airsql.transfers.postgres_gcs import PostgresToGCSOperator
 
 _EXPORTS: dict[str, tuple[str, str]] = {
+    'BigQueryCopyTableOperator': (
+        'airsql.transfers.bigquery_ops',
+        'BigQueryCopyTableOperator',
+    ),
+    'BigQueryLoadRecordsOperator': (
+        'airsql.transfers.bigquery_ops',
+        'BigQueryLoadRecordsOperator',
+    ),
     'BigQueryToPostgresOperator': (
         'airsql.transfers.bigquery_postgres',
         'BigQueryToPostgresOperator',
@@ -18,6 +32,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     'GCSToPostgresOperator': (
         'airsql.transfers.gcs_postgres',
         'GCSToPostgresOperator',
+    ),
+    'MultiTransferOperator': (
+        'airsql.transfers.multi',
+        'MultiTransferOperator',
     ),
     'PostgresToBigQueryOperator': (
         'airsql.transfers.postgres_bigquery',
@@ -27,13 +45,21 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         'airsql.transfers.postgres_gcs',
         'PostgresToGCSOperator',
     ),
+    'lookback_where': (
+        'airsql.transfers._predicates',
+        'lookback_where',
+    ),
 }
 
 __all__ = [
+    'BigQueryCopyTableOperator',
+    'BigQueryLoadRecordsOperator',
     'BigQueryToPostgresOperator',
     'GCSToPostgresOperator',
+    'MultiTransferOperator',
     'PostgresToBigQueryOperator',
     'PostgresToGCSOperator',
+    'lookback_where',
 ]
 
 

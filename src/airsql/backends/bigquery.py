@@ -1,14 +1,15 @@
 """BigQuery backend with server-side query jobs, dry-run, and native MERGE."""
 
 import datetime
+import logging
 import re
 import string
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, assert_never
 from uuid import uuid4
 
-from google.api_core.exceptions import NotFound
+from google.api_core.exceptions import Conflict, NotFound
 from google.cloud import bigquery as bq
 
 from airsql import backends as _bk
@@ -22,9 +23,29 @@ if TYPE_CHECKING:
 
 _TMO = 600
 _LOC = 'us-central1'
+_logger = logging.getLogger(__name__)
 _IDENT_RE = re.compile(r'^[A-Za-z0-9_.\-]+$')
 _NOT_MATCHED = string.Template('WHEN NOT MATCHED THEN INSERT ($cols) VALUES ($vals)')
 _MATCHED = string.Template('WHEN MATCHED$cond THEN UPDATE SET $assignments')
+_SELECT_ALL = string.Template('SELECT * FROM $src')
+_DELETE_INSERT_TX = string.Template(
+    'BEGIN TRANSACTION;\n'
+    'DELETE FROM $tid WHERE $where;\n'
+    'INSERT INTO $tid $src;\n'
+    'COMMIT TRANSACTION;'
+)
+_PRE_TRUNCATE_MERGE_TX = string.Template(
+    'BEGIN TRANSACTION;\nDELETE FROM $tid WHERE TRUE;\n$merge;\nCOMMIT TRANSACTION;'
+)
+
+
+_BQ_TYPES: tuple[tuple[type, str], ...] = (
+    (bool, 'BOOL'),
+    (int, 'INT64'),
+    (float, 'FLOAT64'),
+    (datetime.datetime, 'TIMESTAMP'),
+    (datetime.date, 'DATE'),
+)
 
 
 def _q(name: str) -> str:
@@ -33,34 +54,51 @@ def _q(name: str) -> str:
     return f'`{name}`'
 
 
-def _qp(params: Mapping[str, Any] | None) -> list[bq.ScalarQueryParameter]:
+def _bq_type(val: object) -> str:
+    return next((t for c, t in _BQ_TYPES if isinstance(val, c)), 'STRING')
+
+
+def _pd_to_bq_type(series: 'pd.Series') -> str:
+    import pandas as pd  # noqa: PLC0415
+
+    dt = series.dtype
+    if pd.api.types.is_bool_dtype(dt):
+        return 'BOOL'
+    if pd.api.types.is_integer_dtype(dt):
+        return 'INT64'
+    if pd.api.types.is_float_dtype(dt):
+        return 'FLOAT64'
+    if pd.api.types.is_datetime64_any_dtype(dt):
+        return 'TIMESTAMP' if getattr(dt, 'tz', None) is not None else 'DATETIME'
+    if pd.api.types.is_object_dtype(dt):
+        first = next((v for v in series if v is not None), None)
+        if isinstance(first, datetime.date) and not isinstance(
+            first, datetime.datetime
+        ):
+            return 'DATE'
+    return 'STRING'
+
+
+def _df_schema_fields(df: 'pd.DataFrame', target: 'Table') -> list[bq.SchemaField]:
+    if target.schema_fields:
+        return [bq.SchemaField.from_api_repr(f) for f in target.schema_fields]
+    return [bq.SchemaField(str(c), _pd_to_bq_type(df[c])) for c in df.columns]
+
+
+def _qp(
+    params: Mapping[str, Any] | None,
+) -> list[bq.ScalarQueryParameter | bq.ArrayQueryParameter]:
     if not params:
         return []
-    tm, sqp = (
-        (
-            (bool, 'BOOL'),
-            (int, 'INT64'),
-            (float, 'FLOAT64'),
-            (datetime.datetime, 'TIMESTAMP'),
-            (datetime.date, 'DATE'),
-        ),
-        bq.ScalarQueryParameter,
-    )
-    return [
-        sqp(k, next((t for c, t in tm if isinstance(v, c)), 'STRING'), v)
-        for k, v in params.items()
-    ]
-
-
-def _qcfg(
-    qp: list[bq.ScalarQueryParameter] | None = None, *, dry: bool = False
-) -> bq.QueryJobConfig:
-    return bq.QueryJobConfig(
-        use_legacy_sql=False,
-        dry_run=dry,
-        use_query_cache=not dry,
-        query_parameters=qp or [],
-    )
+    out: list[bq.ScalarQueryParameter | bq.ArrayQueryParameter] = []
+    for k, v in params.items():
+        if isinstance(v, (list, tuple)):
+            first = next((item for item in v if item is not None), None)
+            elem_type = _bq_type(first) if first is not None else 'STRING'
+            out.append(bq.ArrayQueryParameter(k, elem_type, list(v)))
+        else:
+            out.append(bq.ScalarQueryParameter(k, _bq_type(v), v))
+    return out
 
 
 def _jkw(t: 'Table', disp: str) -> dict[str, Any]:
@@ -74,6 +112,16 @@ def _jkw(t: 'Table', disp: str) -> dict[str, Any]:
     }
 
 
+def _job_metrics(job: bq.QueryJob | bq.LoadJob) -> tuple[int | None, int | None]:
+    nb = getattr(job, 'total_bytes_processed', None)
+    dml = getattr(job, 'num_dml_affected_rows', None)
+    if dml is not None:
+        _logger.info('BigQuery job affected %d DML rows', dml)
+    else:
+        _logger.debug('BigQuery job did not report num_dml_affected_rows')
+    return nb, dml
+
+
 def _sum(
     op: str,
     t0: float,
@@ -83,9 +131,12 @@ def _sum(
     *,
     dry: bool = False,
     nb: int | None = None,
+    warnings: tuple[str, ...] = (),
 ) -> modes.OperationSummary:
     dur = time.monotonic() - t0
-    return modes.OperationSummary(op, rows, ld, 0, dur, None, fmt, (), (), dry, nb)
+    return modes.OperationSummary(
+        op, rows, ld, 0, dur, None, fmt, (), warnings, dry, nb
+    )
 
 
 def _merge_sql(
@@ -111,8 +162,44 @@ class BigQueryBackend:
 
     dialect: Literal['postgres', 'bigquery'] = 'bigquery'
 
-    def __init__(self, conn_id: str) -> None:
+    def __init__(
+        self,
+        conn_id: str,
+        *,
+        job_timeout_ms: int | None = None,
+        priority: Literal['INTERACTIVE', 'BATCH'] | None = None,
+        maximum_bytes_billed: int | None = None,
+    ) -> None:
         self.conn_id = conn_id
+        self.job_timeout_ms = job_timeout_ms
+        self.priority = priority
+        self.maximum_bytes_billed = maximum_bytes_billed
+
+    def _qcfg(
+        self,
+        qp: Sequence[bq.ScalarQueryParameter | bq.ArrayQueryParameter] | None = None,
+        *,
+        dry: bool = False,
+        destination: str | None = None,
+        jkw: Mapping[str, Any] | None = None,
+    ) -> bq.QueryJobConfig:
+        kw: dict[str, Any] = {
+            'use_legacy_sql': False,
+            'dry_run': dry,
+            'use_query_cache': not dry,
+            'query_parameters': list(qp) if qp else [],
+        }
+        if destination is not None:
+            kw['destination'] = destination
+        if jkw:
+            kw.update(jkw)
+        if self.job_timeout_ms is not None:
+            kw['job_timeout_ms'] = self.job_timeout_ms
+        if self.priority is not None:
+            kw['priority'] = self.priority
+        if self.maximum_bytes_billed is not None:
+            kw['maximum_bytes_billed'] = self.maximum_bytes_billed
+        return bq.QueryJobConfig(**kw)
 
     def _get_hook(self) -> 'BigQueryHook':
         from airflow.providers.google.cloud.hooks.bigquery import BigQueryHook  # noqa: PLC0415
@@ -133,9 +220,53 @@ class BigQueryBackend:
     ) -> 'pd.DataFrame':
         hk = self._get_hook()
         job = hk.get_client(project_id=hk.project_id).query(
-            sql, job_config=_qcfg(_qp(params))
+            sql, job_config=self._qcfg(_qp(params))
         )
         return _bk.normalize_dataframe_dtypes(job.result(timeout=_TMO).to_dataframe())
+
+    def read_records(
+        self,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        as_dict: bool = True,
+    ) -> list[dict[str, Any]] | list[tuple[Any, ...]]:
+        hk = self._get_hook()
+        job = hk.get_client(project_id=hk.project_id).query(
+            sql, job_config=self._qcfg(_qp(params))
+        )
+        res = job.result(timeout=_TMO)
+        rows = list(res)
+        if not rows:
+            return []
+        if not as_dict:
+            return [tuple(r.values() if hasattr(r, 'values') else r) for r in rows]
+        schema = getattr(res, 'schema', None) or getattr(job, 'schema', None) or []
+        cols = [f.name for f in schema]
+        return [
+            dict(r.items())
+            if hasattr(r, 'items')
+            else (
+                dict(zip(cols, r, strict=False))
+                if cols
+                else {str(i): v for i, v in enumerate(r)}
+            )
+            for r in rows
+        ]
+
+    def read_scalar(
+        self, sql: str, *, params: Mapping[str, Any] | None = None
+    ) -> object:
+        hk = self._get_hook()
+        job = hk.get_client(project_id=hk.project_id).query(
+            sql, job_config=self._qcfg(_qp(params))
+        )
+        res = job.result(timeout=_TMO)
+        first = next(iter(res), None)
+        if first is None:
+            return None
+        vals = tuple(first.values()) if hasattr(first, 'values') else tuple(first)
+        return vals[0] if vals else None
 
     def execute_ddl(
         self,
@@ -146,22 +277,34 @@ class BigQueryBackend:
     ) -> modes.OperationSummary:
         t0, hk = time.monotonic(), self._get_hook()
         job = hk.get_client(project_id=hk.project_id).query(
-            sql, job_config=_qcfg(_qp(params), dry=dry_run)
+            sql, job_config=self._qcfg(_qp(params), dry=dry_run)
         )
         if not dry_run:
             job.result(timeout=_TMO)
-        return _sum('ddl', t0, 'sql', dry=dry_run, nb=job.total_bytes_processed)
+        nb, dml = _job_metrics(job)
+        rows = dml or 0
+        return _sum('ddl', t0, 'sql', rows, rows, dry=dry_run, nb=nb)
 
     def drop_table(self, target: 'Table') -> None:
         cl, tid, _ = self._ctx(target)
         cl.delete_table(tid, not_found_ok=True)
 
+    def table_exists(self, table: 'Table') -> bool:
+        cl, tid, _ = self._ctx(table)
+        return self._exists(cl, tid)
+
     def get_table_schema(self, target: 'Table') -> dict[str, str]:
         cl, tid, _ = self._ctx(target)
+        _, schema = self._inspect_table(cl, tid)
+        return schema
+
+    @staticmethod
+    def _inspect_table(cl: bq.Client, tid: str) -> tuple[bool, dict[str, str]]:
         try:
-            return {f.name: f.field_type for f in cl.get_table(tid).schema}
+            tbl = cl.get_table(tid)
         except NotFound:
-            return {}
+            return False, {}
+        return True, {f.name: f.field_type for f in tbl.schema}
 
     def execute_sql_to_table(
         self,
@@ -172,6 +315,7 @@ class BigQueryBackend:
         dry_run: bool = False,
         timestamp_column: str | None = None,
         params: Mapping[str, Any] | None = None,
+        on_table_created: Callable[[], None] | None = None,
     ) -> modes.OperationSummary:
         _ = timestamp_column
         if isinstance(mode, modes.ExecuteDDL):
@@ -179,20 +323,26 @@ class BigQueryBackend:
         t0, op, qp = time.monotonic(), type(mode).__name__.lower(), _qp(params)
         cl, tid, loc = self._ctx(target)
         if dry_run:
-            job = cl.query(sql, job_config=_qcfg(qp, dry=True), location=loc)
+            job = cl.query(sql, job_config=self._qcfg(qp, dry=True), location=loc)
             return _sum(op, t0, 'sql', dry=True, nb=job.total_bytes_processed)
         if isinstance(mode, modes.Merge):
-            pr = cl.query(sql, job_config=_qcfg(qp, dry=True), location=loc)
+            pr = cl.query(sql, job_config=self._qcfg(qp, dry=True), location=loc)
             sc = [f.name for f in pr.schema] if pr.schema else []
-            nb = self._merge(cl, target, tid, mode, loc, f'({sql})', sc, qp)
+            nb, dml = self._merge(cl, target, tid, mode, loc, f'({sql})', sc, qp)
         else:
-            kw = _jkw(target, self._disp(mode))
-            cfg = bq.QueryJobConfig(
-                destination=tid, use_legacy_sql=False, query_parameters=qp, **kw
+            nb, dml = self._exec_sql_write(
+                (cl, tid, loc), sql, target, mode, qp, on_table_created
             )
-            fn = lambda: cl.query(sql, job_config=cfg, location=loc)  # noqa: E731
-            nb = self._with_ds(cl, tid, loc, fn).total_bytes_processed
-        return _sum(op, t0, 'sql', nb=nb)
+        warnings: tuple[str, ...] = ()
+        if dml is None:
+            rows = 0
+            warnings = (
+                'BigQuery job did not report num_dml_affected_rows; '
+                'affected row count is unreported (0).',
+            )
+        else:
+            rows = dml
+        return _sum(op, t0, 'sql', rows, rows, nb=nb, warnings=warnings)
 
     def write_dataframe(
         self,
@@ -202,34 +352,334 @@ class BigQueryBackend:
         *,
         dry_run: bool = False,
         timestamp_column: str | None = None,
+        on_table_created: Callable[[], None] | None = None,
     ) -> modes.OperationSummary:
         if isinstance(mode, modes.ExecuteDDL):
             raise TypeError('ExecuteDDL mode is not supported for write_dataframe')
         t0, op = time.monotonic(), type(mode).__name__.lower()
         if dry_run:
             return _sum(op, t0, 'dataframe', len(df), dry=True)
-        prep = _bk.apply_automatic_timestamps(self, df, target, timestamp_column)
-        cl, tid, loc = self._ctx(target)
-        if isinstance(mode, modes.Merge):
-            tmp, cols = f'{tid}_tmp_{uuid4().hex[:12]}', [str(c) for c in prep.columns]
-            try:
-                self._load_df(cl, prep, target, tmp, 'WRITE_TRUNCATE', loc)
-                self._merge(cl, target, tid, mode, loc, _q(tmp), cols)
-            finally:
-                cl.delete_table(tmp, not_found_ok=True)
+        orig_cols = [str(c) for c in df.columns]
+        if not orig_cols:
+            raise ValueError('Source DataFrame has no columns')
+        ctx = self._ctx(target)
+        existed, schema = self._inspect_table(ctx[0], ctx[1])
+        if isinstance(mode, modes.FailIfExists) and existed:
+            raise ValueError(f'Table {target} already exists')
+        if not isinstance(mode, modes.FailIfExists) and not (
+            isinstance(mode, modes.Replace) and not mode.truncate
+        ):
+            _bk.validate_matched_columns(
+                orig_cols, list(schema), is_empty=df.empty, target_label=target
+            )
+        prep = _bk.apply_automatic_timestamps(
+            self, df, target, timestamp_column, schema=schema
+        )
+        nb, dml, is_dml_query = self._exec_write_df(
+            ctx,
+            prep,
+            target,
+            mode,
+            existed=existed,
+            on_table_created=on_table_created,
+        )
+        warnings: tuple[str, ...] = ()
+        if is_dml_query and dml is None:
+            ld = 0
+            warnings = (
+                'BigQuery DML job did not report num_dml_affected_rows; '
+                'rows_loaded is unreported (0).',
+            )
         else:
-            self._load_df(cl, prep, target, tid, self._disp(mode), loc)
-        return _sum(op, t0, 'dataframe', len(prep), len(prep))
+            ld = dml if dml is not None else 0
+        return _sum(op, t0, 'dataframe', len(prep), ld, nb=nb, warnings=warnings)
+
+    def _exec_write_df(
+        self,
+        ctx: tuple[bq.Client, str, str],
+        prep: 'pd.DataFrame',
+        target: 'Table',
+        mode: modes.WriteMode,
+        *,
+        existed: bool,
+        on_table_created: Callable[[], None] | None,
+    ) -> tuple[int | None, int | None, bool]:
+        cl, tid, loc = ctx
+        if isinstance(mode, modes.Merge):
+            cols = [str(c) for c in prep.columns]
+
+            def _run_merge(tmp: str) -> tuple[int | None, int | None]:
+                if mode.pre_truncate and len(prep) == 0:
+                    raise ValueError(
+                        'Refusing to pre_truncate target with 0 rows in source DataFrame'
+                    )
+                return self._merge(cl, target, tid, mode, loc, _q(tmp), cols)
+
+            nb, dml = self._with_staged_df(cl, prep, target, tid, loc, _run_merge)
+            return nb, dml, True
+        claim_schema = (
+            _df_schema_fields(prep, target)
+            if not existed
+            and (isinstance(mode, modes.FailIfExists) or on_table_created is not None)
+            and (target.schema_fields or target.partition_by or target.cluster_by)
+            else None
+        )
+        claimed_tbl, exists_now = self._claim_if_needed(
+            ctx,
+            target,
+            mode,
+            existed=existed,
+            on_table_created=on_table_created,
+            schema=claim_schema,
+        )
+        if claimed_tbl is None and isinstance(mode, modes.DeleteInsert) and exists_now:
+            nb, dml = self._with_staged_df(
+                cl,
+                prep,
+                target,
+                tid,
+                loc,
+                lambda tmp: self._delete_insert_tx(
+                    cl, tid, mode.where, _SELECT_ALL.substitute(src=_q(tmp)), loc
+                ),
+            )
+            return nb, dml, True
+        disp = self._disp(mode)
+        try:
+            job = self._load_df(cl, prep, target, tid, disp, loc)
+        except Exception:
+            self._cleanup_claimed_shell(cl, tid, claimed_tbl)
+            raise
+        self._notify_if_created(cl, tid, claimed_tbl, on_table_created)
+        nb, _ = _job_metrics(job)
+        out_rows = getattr(job, 'output_rows', None)
+        dml = (
+            out_rows
+            if isinstance(out_rows, int) and not isinstance(out_rows, bool)
+            else len(prep)
+        )
+        return nb, dml, False
+
+    def _with_staged_df[R](
+        self,
+        cl: bq.Client,
+        df: 'pd.DataFrame',
+        target: 'Table',
+        tid: str,
+        loc: str,
+        fn: Callable[[str], R],
+    ) -> R:
+        tmp = f'{tid}_tmp_{uuid4().hex[:12]}'
+        try:
+            self._load_df(cl, df, target, tmp, 'WRITE_TRUNCATE', loc)
+            return fn(tmp)
+        finally:
+            cl.delete_table(tmp, not_found_ok=True)
+
+    def _delete_insert_tx(
+        self,
+        cl: bq.Client,
+        tid: str,
+        where: str,
+        source_sql: str,
+        loc: str,
+        qp: Sequence[bq.ScalarQueryParameter | bq.ArrayQueryParameter] | None = None,
+    ) -> tuple[int | None, int | None]:
+        stmt = _DELETE_INSERT_TX.substitute(tid=_q(tid), where=where, src=source_sql)
+        job = cl.query(stmt, job_config=self._qcfg(qp), location=loc)
+        job.result(timeout=_TMO)
+        return _job_metrics(job)
 
     @staticmethod
     def _disp(mode: modes.WriteMode) -> str:
-        if isinstance(mode, (modes.Append, modes.FailIfExists)):
-            return 'WRITE_APPEND' if isinstance(mode, modes.Append) else 'WRITE_EMPTY'
+        if isinstance(mode, (modes.Append, modes.DeleteInsert)):
+            return 'WRITE_APPEND'
+        if isinstance(mode, modes.FailIfExists):
+            return 'WRITE_EMPTY'
         if isinstance(mode, modes.Replace):
             return 'WRITE_TRUNCATE'
         if isinstance(mode, (modes.Merge, modes.ExecuteDDL)):
             raise TypeError(f'{type(mode).__name__} does not use write_disposition')
         assert_never(mode)
+
+    @staticmethod
+    def _ensure_ds(cl: bq.Client, tid: str, loc: str) -> None:
+        parts = tid.split('.')
+        ds = bq.Dataset('.'.join(parts[:2]) if len(parts) == 3 else parts[0])  # noqa: PLR2004
+        ds.location = loc
+        cl.create_dataset(ds, exists_ok=True)
+
+    def _sql_claim_schema(
+        self,
+        cl: bq.Client,
+        sql: str,
+        target: 'Table',
+        loc: str,
+        qp: Sequence[bq.ScalarQueryParameter | bq.ArrayQueryParameter],
+    ) -> list[bq.SchemaField] | None:
+        if target.schema_fields:
+            return [bq.SchemaField.from_api_repr(f) for f in target.schema_fields]
+        if not target.partition_by and not target.cluster_by:
+            return None
+        dry = cl.query(sql, job_config=self._qcfg(qp, dry=True), location=loc)
+        return list(dry.schema) if dry.schema else None
+
+    def _exec_sql_write(
+        self,
+        ctx: tuple[bq.Client, str, str],
+        sql: str,
+        target: 'Table',
+        mode: modes.WriteMode,
+        qp: Sequence[bq.ScalarQueryParameter | bq.ArrayQueryParameter],
+        on_table_created: Callable[[], None] | None,
+    ) -> tuple[int | None, int | None]:
+        cl, tid, loc = ctx
+        check_exists = (
+            isinstance(mode, (modes.FailIfExists, modes.DeleteInsert))
+            or on_table_created is not None
+        )
+        existed = self._exists(cl, tid) if check_exists else False
+        if isinstance(mode, modes.FailIfExists) and existed:
+            raise ValueError(f'Table {target} already exists')
+        need_schema = not existed and (
+            isinstance(mode, modes.FailIfExists) or on_table_created is not None
+        )
+        claim_schema = (
+            self._sql_claim_schema(cl, sql, target, loc, qp) if need_schema else None
+        )
+        claimed_tbl, exists_now = self._claim_if_needed(
+            ctx,
+            target,
+            mode,
+            existed=existed,
+            on_table_created=on_table_created,
+            schema=claim_schema,
+        )
+        if claimed_tbl is None and isinstance(mode, modes.DeleteInsert) and exists_now:
+            return self._delete_insert_tx(
+                cl, tid, mode.where, sql.strip().rstrip(';'), loc, qp
+            )
+        metrics = self._query_to_table(
+            ctx, sql, target, self._disp(mode), qp, claimed_tbl=claimed_tbl
+        )
+        self._notify_if_created(cl, tid, claimed_tbl, on_table_created)
+        return metrics
+
+    def _claim_table(
+        self,
+        cl: bq.Client,
+        target: 'Table',
+        tid: str,
+        loc: str,
+        *,
+        schema: Sequence[bq.SchemaField] | None = None,
+    ) -> bq.Table | None:
+        table_obj = bq.Table(tid, schema=list(schema) if schema else None)
+        if target.partition_by:
+            pt = (
+                target.partition_type.value
+                if target.partition_type
+                else bq.TimePartitioningType.DAY
+            )
+            table_obj.time_partitioning = bq.TimePartitioning(
+                field=target.partition_by, type_=pt
+            )
+        if target.cluster_by:
+            table_obj.clustering_fields = list(target.cluster_by)
+        try:
+            return cl.create_table(table_obj, exists_ok=False)
+        except NotFound:
+            self._ensure_ds(cl, tid, loc)
+            try:
+                return cl.create_table(table_obj, exists_ok=False)
+            except Conflict:
+                return None
+        except Conflict:
+            return None
+
+    def _claim_if_needed(
+        self,
+        ctx: tuple[bq.Client, str, str],
+        target: 'Table',
+        mode: modes.WriteMode,
+        *,
+        existed: bool,
+        on_table_created: Callable[[], None] | None,
+        schema: Sequence[bq.SchemaField] | None = None,
+    ) -> tuple[bq.Table | None, bool]:
+        if isinstance(mode, modes.FailIfExists):
+            if existed:
+                raise ValueError(f'Table {target} already exists')
+            claimed_tbl = self._claim_table(
+                ctx[0], target, ctx[1], ctx[2], schema=schema
+            )
+            if claimed_tbl is None:
+                raise ValueError(f'Table {target} already exists')
+            return claimed_tbl, False
+        if existed or on_table_created is None:
+            return None, existed
+        claimed_tbl = self._claim_table(ctx[0], target, ctx[1], ctx[2], schema=schema)
+        if claimed_tbl is not None:
+            return claimed_tbl, False
+        return None, True
+
+    @staticmethod
+    def _was_replaced_since_claim(
+        cl: bq.Client, tid: str, claimed_tbl: bq.Table
+    ) -> bool:
+        try:
+            cur_tbl = cl.get_table(tid)
+        except NotFound:
+            return True
+        return cur_tbl.created != claimed_tbl.created
+
+    @staticmethod
+    def _cleanup_claimed_shell(
+        cl: bq.Client, tid: str, claimed_tbl: bq.Table | None
+    ) -> None:
+        if claimed_tbl is None:
+            return
+        try:
+            cur_tbl = cl.get_table(tid)
+        except NotFound:
+            return
+        if cur_tbl.created == claimed_tbl.created and (cur_tbl.num_rows or 0) == 0:
+            cl.delete_table(tid, not_found_ok=True)
+
+    def _notify_if_created(
+        self,
+        cl: bq.Client,
+        tid: str,
+        claimed_tbl: bq.Table | None,
+        on_table_created: Callable[[], None] | None,
+    ) -> None:
+        if (
+            claimed_tbl is not None
+            and on_table_created is not None
+            and not self._was_replaced_since_claim(cl, tid, claimed_tbl)
+        ):
+            on_table_created()
+
+    def _query_to_table(
+        self,
+        ctx: tuple[bq.Client, str, str],
+        sql: str,
+        target: 'Table',
+        disp: str,
+        qp: Sequence[bq.ScalarQueryParameter | bq.ArrayQueryParameter],
+        *,
+        claimed_tbl: bq.Table | None,
+    ) -> tuple[int | None, int | None]:
+        cl, tid, loc = ctx
+        cfg = self._qcfg(qp, destination=tid, jkw=_jkw(target, disp))
+        try:
+            job = self._with_ds(
+                cl, tid, loc, lambda: cl.query(sql, job_config=cfg, location=loc)
+            )
+        except Exception:
+            self._cleanup_claimed_shell(cl, tid, claimed_tbl)
+            raise
+        return _job_metrics(job)
 
     def _with_ds[JobT: (bq.QueryJob, bq.LoadJob)](
         self, cl: bq.Client, tid: str, loc: str, fn: Callable[[], JobT]
@@ -238,10 +688,7 @@ class BigQueryBackend:
             job = fn()
             job.result(timeout=_TMO)
         except NotFound:
-            parts = tid.split('.')
-            ds = bq.Dataset('.'.join(parts[:2]) if len(parts) == 3 else parts[0])  # noqa: PLR2004
-            ds.location = loc
-            cl.create_dataset(ds, exists_ok=True)
+            self._ensure_ds(cl, tid, loc)
             job = fn()
             job.result(timeout=_TMO)
         return job
@@ -254,12 +701,14 @@ class BigQueryBackend:
         tid: str,
         disp: str,
         loc: str,
-    ) -> None:
+    ) -> bq.LoadJob:
         sf = target.schema_fields
-        schema = [bq.SchemaField(f['name'], f['type']) for f in sf] if sf else None
+        schema = [bq.SchemaField.from_api_repr(f) for f in sf] if sf else None
         cfg = bq.LoadJobConfig(schema=schema, **_jkw(target, disp))
         ld = cl.load_table_from_dataframe
-        self._with_ds(cl, tid, loc, lambda: ld(df, tid, job_config=cfg, location=loc))
+        return self._with_ds(
+            cl, tid, loc, lambda: ld(df, tid, job_config=cfg, location=loc)
+        )
 
     def _merge(
         self,
@@ -270,23 +719,27 @@ class BigQueryBackend:
         loc: str,
         src: str,
         scols: list[str],
-        qp: list[bq.ScalarQueryParameter] | None = None,
-    ) -> int | None:
-        if mode.pre_truncate and self._exists(cl, tid):
-            self._trunc(cl, tid, loc)
+        qp: Sequence[bq.ScalarQueryParameter | bq.ArrayQueryParameter] | None = None,
+    ) -> tuple[int | None, int | None]:
+        if not mode.conflict_columns:
+            raise ValueError('conflict_columns must not be empty')
         schema = self.get_table_schema(target)
         t_cols = list(schema)
         ins = (
             [c for c in scols if c in schema] if schema and scols else (scols or t_cols)
         )
+        if not ins:
+            raise ValueError('No insertable columns resolved for MERGE')
         src_u = ins if qp is not None else scols
         upd = _bk.resolve_update_columns(
             src_u, t_cols, mode.conflict_columns, mode.update_columns
         )
         stmt = _merge_sql(tid, src, ins, mode.conflict_columns, upd, mode.update_where)
-        job = cl.query(stmt, job_config=_qcfg(qp), location=loc)
+        if mode.pre_truncate and self._exists(cl, tid):
+            stmt = _PRE_TRUNCATE_MERGE_TX.substitute(tid=_q(tid), merge=stmt)
+        job = cl.query(stmt, job_config=self._qcfg(qp), location=loc)
         job.result(timeout=_TMO)
-        return job.total_bytes_processed
+        return _job_metrics(job)
 
     def _exists(self, cl: bq.Client, tid: str) -> bool:
         try:
@@ -294,11 +747,6 @@ class BigQueryBackend:
         except NotFound:
             return False
         return True
-
-    def _trunc(self, cl: bq.Client, tid: str, loc: str) -> None:
-        cl.query(f'TRUNCATE TABLE {_q(tid)}', job_config=_qcfg(), location=loc).result(
-            timeout=_TMO
-        )
 
 
 __all__ = ['BigQueryBackend']

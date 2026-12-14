@@ -5,6 +5,8 @@ from __future__ import annotations
 import fnmatch
 import importlib
 import logging
+import re
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
@@ -14,10 +16,14 @@ from airflow.providers.google.cloud.hooks.gcs import GCSHook
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 from airflow.sdk import Asset
 from airflow.sdk.exceptions import AirflowException
+from google.api_core.exceptions import NotFound, PreconditionFailed
 from google.cloud import bigquery
 from google.cloud.exceptions import GoogleCloudError
 from psycopg import Error as PsycopgError
 from psycopg import sql
+
+from airsql.table import build_asset_uri
+from airsql.transfers._predicates import lookback_where
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -35,15 +41,71 @@ _logger, _BQ_3, _BQ_2 = logging.getLogger(__name__), 3, 2
 SUPPORTED_FORMATS = frozenset({'parquet', 'csv', 'jsonl'})
 JSON_COLUMN_TYPES = frozenset({'JSON', 'JSONB'})
 POSTGRES_IDENTIFIER_MAX_LENGTH = 63
-_S1 = 'INT64:BIGINT,INTEGER:BIGINT,FLOAT:DOUBLE PRECISION,FLOAT64:DOUBLE PRECISION,NUMERIC:NUMERIC,BIGNUMERIC:NUMERIC,BOOLEAN:BOOLEAN,BOOL:BOOLEAN,STRING:TEXT,BYTES:BYTEA,DATE:DATE,DATETIME:TIMESTAMP,TIME:TIME,TIMESTAMP:TIMESTAMPTZ,JSON:JSONB'
-_S2 = 'int2:INTEGER,smallint:INTEGER,int4:INTEGER,integer:INTEGER,int8:BIGINT,bigint:BIGINT,float4:FLOAT64,real:FLOAT64,float8:FLOAT64,double precision:FLOAT64,numeric:NUMERIC,decimal:NUMERIC,bool:BOOLEAN,boolean:BOOLEAN,timestamptz:TIMESTAMP,timestamp:DATETIME,date:DATE,time:TIME,timetz:TIME,json:JSON,jsonb:JSON,bytea:BYTES,text:STRING,varchar:STRING,bpchar:STRING,char:STRING,character:STRING,character varying:STRING,uuid:STRING,inet:STRING,cidr:STRING,macaddr:STRING'
+_BQ_TABLE_RE = re.compile(
+    r'^[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_][A-Za-z0-9_-]*){1,2}$'
+)
+_SAFE_SEG_RE = re.compile(r'[^A-Za-z0-9._-]+')
 
+BQ_TO_PG_TYPE_MAP: dict[str, str] = {
+    'INT64': 'BIGINT',
+    'INTEGER': 'BIGINT',
+    'FLOAT': 'DOUBLE PRECISION',
+    'FLOAT64': 'DOUBLE PRECISION',
+    'NUMERIC': 'NUMERIC',
+    'BIGNUMERIC': 'NUMERIC',
+    'BOOLEAN': 'BOOLEAN',
+    'BOOL': 'BOOLEAN',
+    'STRING': 'TEXT',
+    'BYTES': 'BYTEA',
+    'DATE': 'DATE',
+    'DATETIME': 'TIMESTAMP',
+    'TIME': 'TIME',
+    'TIMESTAMP': 'TIMESTAMPTZ',
+    'JSON': 'JSONB',
+}
 
-def _kv(s: str) -> dict[str, str]:
-    return {a: b for p in s.split(',') for a, _, b in (p.partition(':'),)}
+PG_TO_BQ_TYPE_MAP: dict[str, str] = {
+    'int2': 'INTEGER',
+    'smallint': 'INTEGER',
+    'int4': 'INTEGER',
+    'integer': 'INTEGER',
+    'int8': 'BIGINT',
+    'bigint': 'BIGINT',
+    'float4': 'FLOAT64',
+    'real': 'FLOAT64',
+    'float8': 'FLOAT64',
+    'double precision': 'FLOAT64',
+    'numeric': 'NUMERIC',
+    'decimal': 'NUMERIC',
+    'bool': 'BOOLEAN',
+    'boolean': 'BOOLEAN',
+    'timestamptz': 'TIMESTAMP',
+    'timestamp': 'DATETIME',
+    'date': 'DATE',
+    'time': 'TIME',
+    'timetz': 'TIME',
+    'json': 'JSON',
+    'jsonb': 'JSON',
+    'bytea': 'BYTES',
+    'text': 'STRING',
+    'varchar': 'STRING',
+    'bpchar': 'STRING',
+    'char': 'STRING',
+    'character': 'STRING',
+    'character varying': 'STRING',
+    'uuid': 'STRING',
+    'inet': 'STRING',
+    'cidr': 'STRING',
+    'macaddr': 'STRING',
+}
 
-
-BQ_TO_PG_TYPE_MAP, PG_TO_BQ_TYPE_MAP = _kv(_S1), _kv(_S2)
+_NORM_PG_TO_BQ: dict[str, str] = {
+    'timestamp': 'TIMESTAMP',
+    'numeric': 'FLOAT64',
+    'decimal': 'FLOAT64',
+    'json': 'STRING',
+    'jsonb': 'STRING',
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,13 +131,23 @@ def quote_pg_table(schema: str | None, table: str) -> sql.Identifier:
 
 
 def quote_bq_table(table: str) -> sql.SQL:
-    if '`' in table or ';' in table:
+    if not isinstance(table, str) or '--' in table or not _BQ_TABLE_RE.fullmatch(table):
         raise ValueError(f'Invalid BigQuery table identifier: {table!r}')
     return raw_sql(f'`{table}`')
 
 
-def table_asset(dialect: Literal['postgres', 'bigquery'], table: str) -> Asset:
-    return Asset(f'airsql://{dialect}/{table}')
+def table_asset(
+    dialect: Literal['postgres', 'bigquery'],
+    conn_id: str,
+    table: str,
+    *,
+    project: str | None = None,
+) -> Asset:
+    return Asset(build_asset_uri(dialect, conn_id, table, project=project))
+
+
+def gcs_asset(bucket: str, object_name: str) -> Asset:
+    return Asset(f'gs://{bucket}/{object_name}')
 
 
 def detect_file_format(filename: str) -> str:
@@ -140,7 +212,10 @@ def ensure_bq_dataset(
         src, c = empty
         specs = inspect_pg_columns(PostgresHook(c['postgres_conn_id']), src)
         ov, jm = c['schema_overrides'], c['export_format'] == 'jsonl'
-        sd = build_bq_schema(specs, schema_overrides=ov, json_mode=jm)
+        nt = bool(c.get('normalize_types', False))
+        sd = build_bq_schema(
+            specs, schema_overrides=ov, json_mode=jm, normalize_types=nt
+        )
         fr = bigquery.SchemaField.from_api_repr
         bt = bigquery.Table(f'{p}.{d}.{t}', schema=[fr(f) for f in sd])
         if pb := c['partition_by']:
@@ -172,12 +247,19 @@ def build_bq_schema(
     *,
     schema_overrides: Mapping[str, str] | None = None,
     json_mode: bool = False,
+    normalize_types: bool = False,
 ) -> list[dict[str, str]]:
     ov = {k: v.upper() for k, v in (schema_overrides or {}).items()}
     mg, out = PG_TO_BQ_TYPE_MAP.get, []
     for s in specs:
         el, nm = s.elem_typname, s.name
-        df = 'JSON' if (el and json_mode) else mg((el or s.typname).lower(), 'STRING')
+        pg_t = (el or s.typname).lower()
+        if el and json_mode:
+            df = 'JSON'
+        elif normalize_types and pg_t in _NORM_PG_TO_BQ:
+            df = _NORM_PG_TO_BQ[pg_t]
+        else:
+            df = mg(pg_t, 'STRING')
         m = 'REPEATED' if (el and not json_mode and nm not in ov) else 'NULLABLE'
         out.append({'name': nm, 'type': ov.get(nm, df), 'mode': m})
     return out
@@ -239,8 +321,148 @@ def cleanup_gcs_prefix(
             lg.warning('Failed to clean up gs://%s/%s: %s', bkt, pat, exc)
 
 
+def sanitize_gcs_segment(value: object, fallback: str) -> str:
+    if value is None:
+        return fallback
+    raw = str(value).strip()
+    if not raw:
+        return fallback
+    cleaned = _SAFE_SEG_RE.sub('_', raw).replace('--', '_').strip('.')
+    return cleaned or fallback
+
+
+def _ctx_lookup(merged: Mapping[str, Any], key: str, *sources: object) -> object:
+    if (val := merged.get(key)) is not None:
+        return val
+    for src in sources:
+        if src is not None and (attr := getattr(src, key, None)) is not None:
+            return attr
+    return None
+
+
+def build_attempt_temp_path(
+    prefix: str,
+    op_dag_id: str | None,
+    op_task_id: str,
+    context: Mapping[str, Any],
+    ext: str,
+    *,
+    item_index: int | None = None,
+) -> str:
+    ti = context.get('ti') or context.get('task_instance')
+    dag = context.get('dag')
+    dag_run = context.get('dag_run')
+    dag_id = sanitize_gcs_segment(
+        _ctx_lookup(context, 'dag_id', ti, dag) or op_dag_id, 'default_dag'
+    )
+    task_id = sanitize_gcs_segment(
+        _ctx_lookup(context, 'task_id', ti) or op_task_id, 'default_task'
+    )
+    run_id = sanitize_gcs_segment(
+        _ctx_lookup(context, 'run_id', ti, dag_run) or context.get('ts_nodash'),
+        'no_run',
+    )
+    map_index = sanitize_gcs_segment(_ctx_lookup(context, 'map_index', ti), '-1')
+    try_number = sanitize_gcs_segment(_ctx_lookup(context, 'try_number', ti), '1')
+    nonce = uuid.uuid4().hex[:8]
+    base = (
+        f'{prefix}/{dag_id}/{task_id}/{run_id}/map_{map_index}/try_{try_number}/'
+        f'run_{nonce}'
+    )
+    if item_index is not None:
+        return f'{base}/item_{item_index:03d}/data.{ext}'
+    return f'{base}/data.{ext}'
+
+
+def gcs_object_exists(hook: GCSHook, bkt: str, obj: str) -> bool:
+    if callable(exists_fn := getattr(hook, 'exists', None)):
+        return bool(exists_fn(bucket_name=bkt, object_name=obj))
+    return obj in (hook.list(bucket_name=bkt, prefix=obj) or [])
+
+
+def snapshot_gcs_objects(hook: GCSHook, bkt: str, pattern: str) -> dict[str, object]:
+    if '*' in pattern:
+        listed = hook.list(bucket_name=bkt, prefix=pattern.split('*', 1)[0]) or []
+        matched = sorted(fnmatch.filter(listed, pattern))
+    elif gcs_object_exists(hook, bkt, pattern):
+        matched = [pattern]
+    else:
+        matched = []
+    gcn = getattr(hook, 'get_conn', None)
+    snap: dict[str, object] = {}
+    for obj in matched:
+        blob = gcn().bucket(bkt).get_blob(obj) if callable(gcn) else None
+        snap[obj] = getattr(blob, 'generation', None) if blob is not None else None
+    return snap
+
+
+def _delete_owned_object(
+    hook: GCSHook, bkt: str, name: str, gen: object, lg: LoggerLike
+) -> None:
+    if gen is None:
+        lg.warning(
+            'Skipping cleanup of gs://%s/%s: missing generation precondition',
+            bkt,
+            name,
+        )
+        return
+    gcn = getattr(hook, 'get_conn', None)
+    client = gcn() if callable(gcn) else None
+    bucket_fn = getattr(client, 'bucket', None) if client is not None else None
+    bucket_obj = bucket_fn(bkt) if callable(bucket_fn) else None
+    blob_fn = getattr(bucket_obj, 'blob', None) if bucket_obj is not None else None
+    blob = blob_fn(name) if callable(blob_fn) else None
+    del_fn = getattr(blob, 'delete', None) if blob is not None else None
+    if not callable(del_fn):
+        lg.warning(
+            'Skipping cleanup of gs://%s/%s: generation-matched delete unavailable',
+            bkt,
+            name,
+        )
+        return
+    lg.info('Cleaning up GCS object: gs://%s/%s', bkt, name)
+    del_fn(if_generation_match=gen)
+
+
+def cleanup_gcs_owned(
+    gcs: GCSHook | str,
+    bkt: str,
+    owned: Mapping[str, object],
+    log: LoggerLike | None = None,
+) -> None:
+    if not owned:
+        return
+    hook = GCSHook(gcp_conn_id=gcs) if isinstance(gcs, str) else gcs
+    lg: LoggerLike = log or _logger
+    for name, gen in owned.items():
+        try:
+            _delete_owned_object(hook, bkt, name, gen, lg)
+        except (NotFound, PreconditionFailed) as exc:
+            lg.warning(
+                'Skipping cleanup of gs://%s/%s (missing or generation mismatch): %s',
+                bkt,
+                name,
+                exc,
+            )
+        except (GoogleCloudError, AirflowException, OSError, PsycopgError) as exc:
+            lg.warning('Failed to clean up gs://%s/%s: %s', bkt, name, exc)
+
+
+def owned_gcs_objects(
+    pre: Mapping[str, object], post: Mapping[str, object]
+) -> dict[str, object]:
+    return {name: gen for name, gen in post.items() if name not in pre}
+
+
 def run_source_sensor(
-    d: str, ctx: Context, tid: str, cid: str, src: str, chk: str | None = None
+    d: str,
+    ctx: Context,
+    tid: str,
+    cid: str,
+    src: str,
+    chk: str | None = None,
+    *,
+    maximum_bytes_billed: int | None = None,
 ) -> None:
     q = chk or sql.SQL('SELECT 1 FROM ({}) AS _q LIMIT 1').format(
         raw_sql(src)
@@ -251,5 +473,43 @@ def run_source_sensor(
         ('BigQuerySqlSensor' if is_b else 'PostgresSqlSensor'),
     )
     cls = getattr(importlib.import_module(f'airsql.sensors.{mod}'), nm)
-    kw = {'retries': 1, 'poke_interval': 30, 'timeout': 300}
+    kw: dict[str, Any] = {'retries': 1, 'poke_interval': 30, 'timeout': 300}
+    if is_b and maximum_bytes_billed is not None:
+        kw['maximum_bytes_billed'] = maximum_bytes_billed
     cls(task_id=f'{tid}_source_check', conn_id=cid, sql=q, **kw).execute(ctx)
+
+
+__all__ = [
+    'BQ_TO_PG_TYPE_MAP',
+    'JSON_COLUMN_TYPES',
+    'PG_TO_BQ_TYPE_MAP',
+    'POSTGRES_IDENTIFIER_MAX_LENGTH',
+    'SUPPORTED_FORMATS',
+    'LoggerLike',
+    'PgColumnSpec',
+    'build_attempt_temp_path',
+    'build_bq_schema',
+    'build_pg_source_sql',
+    'cleanup_gcs_owned',
+    'cleanup_gcs_prefix',
+    'detect_file_format',
+    'ensure_bq_dataset',
+    'gcs_asset',
+    'gcs_object_exists',
+    'get_total_gcs_size_mb',
+    'inspect_bigquery_schema',
+    'inspect_pg_columns',
+    'lookback_where',
+    'owned_gcs_objects',
+    'parse_pg_table',
+    'quote_bq_table',
+    'quote_pg_table',
+    'raw_sql',
+    'resolve_gcs_objects',
+    'run_source_sensor',
+    'sanitize_gcs_segment',
+    'snapshot_gcs_objects',
+    'split_bq_table',
+    'table_asset',
+    'validate_source',
+]

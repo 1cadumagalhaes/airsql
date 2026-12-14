@@ -19,6 +19,9 @@ Transfer operators handle ETL workflows with built-in validation, automatic form
 | [`PostgresToBigQueryOperator`](postgres-to-bigquery.md) | PostgreSQL | BigQuery | Transfer via GCS |
 | [`PostgresToGCSOperator`](postgres-to-gcs.md) | PostgreSQL | GCS | Export to files |
 | [`GCSToPostgresOperator`](gcs-to-postgres.md) | GCS | PostgreSQL | Import from files |
+| `MultiTransferOperator` | Mixed | Mixed | Batch heterogeneous transfers in one task |
+| `BigQueryCopyTableOperator` | BigQuery | BigQuery | Direct BigQuery-to-BigQuery table copy |
+| `BigQueryLoadRecordsOperator` | Records / GCS | BigQuery | Load Python records or GCS URIs into BigQuery |
 
 ## Quick Example
 
@@ -51,9 +54,9 @@ transfer = PostgresToBigQueryOperator(
 )
 ```
 
-### Automatic Cleanup
+### Automatic Cleanup & Attempt-Scoped Staging
 
-Temporary GCS files are automatically cleaned up:
+When `gcs_temp_path` is omitted, staging routes write to an attempt-scoped path (`temp/<route>/<dag_id>/<task_id>/<run_id>/map_<map_index>/try_<try_number>/data.<ext>`) and clean up temporary GCS files automatically when `cleanup_temp_files=True`:
 
 ```python
 transfer = BigQueryToPostgresOperator(
@@ -77,19 +80,26 @@ transfer = PostgresToGCSOperator(
     task_id='export',
     sql='SELECT * FROM data',
     postgres_conn_id='postgres_default',
-    bucket='export-bucket',
-    filename='data.csv',
+    bucket_name='export-bucket',
+    object_name='data.csv',
     retries=3,
     retry_delay=timedelta(minutes=5),
 )
 ```
+
+### Supported Formats, Assets, and Helpers
+
+- **Supported formats**: `parquet`, `csv`, and `jsonl` (Avro is not supported and is rejected).
+- **Asset & OpenLineage emission**: `emit_asset=True` (default) populates Airflow `inlets`/`outlets` and OpenLineage facets.
+- **Incremental predicates**: Use `lookback_where(column, lookback_days=..., start_date=..., end_date=..., dialect=...)` from `airsql.transfers` to build safe incremental `where` filters for PostgreSQL or BigQuery.
+- **Batch & BigQuery-native operators**: Use `MultiTransferOperator` to run multiple heterogeneous transfers sequentially in one task (`on_item_failure='fail_fast' | 'continue'`), `BigQueryCopyTableOperator` for direct BigQuery table copies, and `BigQueryLoadRecordsOperator` to load in-memory records or GCS URIs directly into BigQuery.
 
 ## Transfer Patterns
 
 ### Full Pipeline: PostgreSQL to BigQuery
 
 ```python
-from airflow.decorators import dag
+from airflow.sdk import dag
 from airsql.transfers import PostgresToBigQueryOperator
 from airsql.sensors import BigQuerySqlSensor
 
@@ -120,7 +130,7 @@ etl_pipeline()
 ### Full Pipeline: BigQuery to PostgreSQL
 
 ```python
-from airflow.decorators import dag
+from airflow.sdk import dag
 from airsql.transfers import BigQueryToPostgresOperator
 from airsql.sensors import PostgresSqlSensor
 

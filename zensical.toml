@@ -54,7 +54,14 @@ nav = [
     ]}
   ]},
   { Examples = "examples/index.md" },
-  { "API Reference" = "reference/index.md" },
+  { "API Reference" = [
+    "reference/index.md",
+    { "Core" = "reference/core.md" },
+    { "Decorators" = "reference/decorators.md" },
+    { "Operators" = "reference/operators.md" },
+    { "Sensors" = "reference/sensors.md" },
+    { "Transfers" = "reference/transfers.md" }
+  ]},
   { About = "about/index.md" }
 ]
 
@@ -76,6 +83,7 @@ features = [
     "navigation.top",
     "navigation.footer",
     "toc.follow",
+    "content.action.copy",
     "content.code.copy",
     "content.code.annotate",
     "search.highlight",
@@ -179,3 +187,56 @@ lang = "pt"
 name = "English"
 link = "/airsql/"
 lang = "en"
+
+[project.plugins.llmstxt]
+full_output = "llms-full.txt"
+markdown_description = "AirSQL is a decorator-based SQL execution and transfer framework for Apache Airflow 3 (Airflow 2.x is unsupported). Connections are referenced by Airflow conn_id across PostgreSQL, BigQuery, and Google Cloud Storage; the API evolves rapidly."
+
+[project.plugins.llmstxt.sections]
+"Getting Started" = [
+  { "index.md" = "AirSQL overview, PostgreSQL/BigQuery/GCS capabilities, and Airflow 3 compatibility" },
+  { "getting-started.md" = "Install airsql for Airflow 3, define Table, and run a first @sql.dataframe DAG" },
+  { "core-concepts.md" = "Table metadata, Airflow conn_id resolution, dynamic_params, and execution model" },
+]
+"Query Decorators" = [
+  { "usage/index.md" = "Overview of AirSQL decorators, SQL sensors, and cross-database transfer operators" },
+  { "usage/query/index.md" = "Overview of @sql.* decorators with source_conn, output_table, sql_file, and dry_run" },
+  { "usage/query/dataframe.md" = "@sql.dataframe (SQLDataFrameOperator) returns a pandas DataFrame from source_conn" },
+  { "usage/query/query.md" = "@sql.query (SQLQueryOperator) creates or writes output_table with pre_truncate and dry_run_flag" },
+  { "usage/query/append.md" = "@sql.append (SQLAppendOperator) inserts query rows into an existing output_table" },
+  { "usage/query/replace.md" = "@sql.replace (SQLReplaceOperator) swaps output_table contents while keeping its schema" },
+  { "usage/query/truncate.md" = "@sql.truncate (SQLTruncateOperator) truncates output_table before loading query results" },
+  { "usage/query/merge.md" = "@sql.merge (SQLMergeOperator) upserts query rows into output_table on conflict_columns" },
+  { "usage/query/load-dataframe.md" = "@sql.load_dataframe (DataFrameLoadOperator) loads a DataFrame into output_table with if_exists and timestamp_column" },
+  { "usage/query/merge-dataframe.md" = "@sql.merge_dataframe (DataFrameMergeOperator) upserts a DataFrame into output_table on conflict_columns and update_columns" },
+  { "usage/query/extract-and-load.md" = "@sql.extract_and_load transfers query results from source_conn to output_table across connections with if_exists" },
+  { "usage/query/extract-and-merge.md" = "@sql.extract_and_merge merges query results from source_conn into cross-connection output_table on conflict_columns and update_columns" },
+  { "usage/query/check.md" = "@sql.check (SQLCheckOperator) turns a SQL assertion on source_conn into a data-quality gate" },
+  { "usage/query/ddl.md" = "@sql.ddl runs CREATE, ALTER, and DROP statements via source_conn or output_table" },
+]
+"Sensors" = [
+  { "usage/sensors/index.md" = "Overview of SQL sensors (PostgresSqlSensor, BigQuerySqlSensor, BigQueryTableExistenceSensor) for polling conditions" },
+  { "usage/sensors/postgres.md" = "PostgresSqlSensor polls sql on conn_id with poke_interval, poke_retries, and timeout" },
+  { "usage/sensors/bigquery.md" = "BigQuerySqlSensor and BigQueryTableExistenceSensor with location, maximum_bytes_billed, and deferrable mode" },
+]
+"Transfers" = [
+  { "usage/transfers/index.md" = "Overview of GCS-staged transfer operators across PostgreSQL, BigQuery, and Google Cloud Storage" },
+  { "usage/transfers/bigquery-to-postgres.md" = "BigQueryToPostgresOperator stages BigQuery via gcs_bucket into PostgreSQL destination_table with conflict_columns and export_format" },
+  { "usage/transfers/postgres-to-bigquery.md" = "PostgresToBigQueryOperator stages PostgreSQL queries in gcs_bucket and loads BigQuery with export_format, dataset_location, and cluster_fields" },
+  { "usage/transfers/postgres-to-gcs.md" = "PostgresToGCSOperator streams PostgreSQL queries to bucket/filename as CSV or JSONL via PostgreSQL COPY" },
+  { "usage/transfers/gcs-to-postgres.md" = "GCSToPostgresOperator loads bucket_name/object_name CSV, JSONL, or Parquet files into PostgreSQL with conflict_columns and batch_size" },
+]
+"Examples & Reference" = [
+  { "examples/index.md" = "End-to-end Airflow 3 DAG examples combining @sql.* decorators, sensors, and transfers" },
+  { "reference/index.md" = "API reference index for core classes, decorators, operators, sensors, and transfers" },
+  { "reference/core.md" = "Table and File core configuration and connection utilities API reference" },
+  { "reference/decorators.md" = "SQLDecorators (@sql.*) API reference and decorator parameters" },
+  { "reference/operators.md" = "BaseSQLOperator and SQL/DataFrame operator classes API reference" },
+  { "reference/sensors.md" = "PostgresSqlSensor and BigQuerySqlSensor API reference" },
+  { "reference/transfers.md" = "PostgresToGCSOperator, GCSToPostgresOperator, PostgresToBigQueryOperator, BigQueryToPostgresOperator, BigQueryCopyTableOperator, BigQueryLoadRecordsOperator, MultiTransferOperator, and lookback_where API reference" },
+]
+"Optional" = [
+  { "changelog.md" = "Release notes, v2 breaking changes, and Airflow 3 migration history" },
+  { "about/index.md" = "Project background, design goals, and MIT license" },
+  { "pt/index.md" = "Portuguese overview page for AirSQL" },
+]

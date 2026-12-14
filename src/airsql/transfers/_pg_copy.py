@@ -5,16 +5,20 @@ from __future__ import annotations
 import csv
 import datetime
 import hashlib
+import inspect
 import io
 import json
 import logging
+import math
+import re
 import tempfile
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath
-from typing import IO, TYPE_CHECKING, Any, assert_never
+from typing import IO, TYPE_CHECKING, Any, assert_never, cast
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -22,6 +26,8 @@ import pyarrow.csv as pacsv
 import pyarrow.parquet as pq
 from airflow.providers.google.cloud.hooks.gcs import GCSHook
 from airflow.providers.postgres.hooks.postgres import PostgresHook
+from google.api_core.exceptions import PreconditionFailed
+from google.cloud.storage.fileio import BlobWriter
 from psycopg.sql import SQL, Identifier, Literal
 from pyarrow import types as pt
 
@@ -45,29 +51,79 @@ if TYPE_CHECKING:
     type _Gcs = tuple[GCSHook, str, str, str, bool]
 
 _logger, _RW, _CHUNK = logging.getLogger(__name__), cmn.raw_sql, 4 * 1024 * 1024
-_IS = 'int2,int4,int8,smallint,integer,bigint,serial,bigserial,smallserial'
-_INT_PG = frozenset(_IS.split(','))
-_FLOAT_PG = frozenset([
-    'float4',
-    'float8',
-    'real',
-    'double precision',
-    'numeric',
-    'decimal',
-])
-_BOOL_PG, _TEXT_PG = (
-    frozenset({'bool', 'boolean'}),
-    frozenset(['uuid', 'inet', 'cidr', 'macaddr']),
+_I64_MIN, _I64_MAX = -(1 << 63), (1 << 63) - 1
+_PART_KEY_MAX_LEN = 18
+_MIN_QUOTED_LEN = 2
+_PART_ROW_BOUND_IDX = 2
+_ARROW_CAST_ERRS = (
+    pa.ArrowInvalid,
+    pa.ArrowTypeError,
+    pa.ArrowNotImplementedError,
 )
+_INT_PG = frozenset({
+    'int2',
+    'int4',
+    'int8',
+    'smallint',
+    'integer',
+    'bigint',
+    'serial',
+    'bigserial',
+    'smallserial',
+})
+_NUMERIC_PG = frozenset({'numeric', 'decimal'})
+_FLOAT_PG = frozenset({'float4', 'float8', 'real', 'double precision'})
+_BOOL_PG = frozenset({'bool', 'boolean'})
+_TEMPORAL_PG = frozenset({'date', 'time', 'timetz', 'timestamp', 'timestamptz'})
+_TEXT_PG = frozenset({'uuid', 'inet', 'cidr', 'macaddr'})
+_TS_TYPES = frozenset({
+    'TIMESTAMP',
+    'TIMESTAMPTZ',
+    'TIMESTAMP WITH TIME ZONE',
+    'TIMESTAMP WITHOUT TIME ZONE',
+})
 _MIME = {'csv': 'text/csv', 'jsonl': 'application/x-ndjson'}
 _NESTED = (pa.StructType, pa.ListType, pa.LargeListType, pa.MapType)
-_OPS = 'LoadAppend:append,LoadReplace:replace,LoadDeleteInsert:delete_insert,LoadUpsert:upsert,LoadPartitionSwap:partition_swap'
-_OP: dict[str, str] = {a: b for p in _OPS.split(',') for a, _, b in (p.partition(':'),)}
-_AP = 'is_int64:BIGINT,is_uint32:BIGINT,is_uint64:BIGINT,is_integer:INTEGER,is_floating:DOUBLE PRECISION,is_decimal:NUMERIC,is_boolean:BOOLEAN,is_date:DATE,is_time:TIME,is_binary:BYTEA,is_large_binary:BYTEA'
-_ARROW_PG = tuple(
-    (getattr(pt, k), v) for k, _, v in (x.partition(':') for x in _AP.split(','))
+_PART_TRANS = str.maketrans({' ': '_', '-': '', ':': '', '+': '', '.': ''})
+_OP: dict[type[modes.LoadStrategy], str] = {
+    modes.LoadAppend: 'append',
+    modes.LoadReplace: 'replace',
+    modes.LoadDeleteInsert: 'delete_insert',
+    modes.LoadUpsert: 'upsert',
+    modes.LoadPartitionSwap: 'partition_swap',
+}
+_ARROW_PG: tuple[tuple[Callable[[pa.DataType], bool], str], ...] = (
+    (pt.is_int64, 'BIGINT'),
+    (pt.is_uint32, 'BIGINT'),
+    (pt.is_uint64, 'BIGINT'),
+    (pt.is_integer, 'INTEGER'),
+    (pt.is_floating, 'DOUBLE PRECISION'),
+    (pt.is_decimal, 'NUMERIC'),
+    (pt.is_boolean, 'BOOLEAN'),
+    (pt.is_date, 'DATE'),
+    (pt.is_time, 'TIME'),
+    (pt.is_binary, 'BYTEA'),
+    (pt.is_large_binary, 'BYTEA'),
 )
-_PQ_SUB = 'SELECT cns.nspname, c.relname FROM pg_inherits JOIN pg_class c ON c.oid=inhrelid JOIN pg_namespace cns ON cns.oid=c.relnamespace JOIN pg_class p ON p.oid=inhparent JOIN pg_namespace pns ON pns.oid=p.relnamespace WHERE pns.nspname=%s AND p.relname=%s AND c.relname=%s'
+_PQ_SUB = (
+    'SELECT n.nspname, c.relname, pg_get_expr(c.relpartbound, c.oid) '
+    'FROM pg_inherits i '
+    'JOIN pg_class c ON c.oid = i.inhrelid '
+    'JOIN pg_namespace n ON n.oid = c.relnamespace '
+    'WHERE i.inhparent = to_regclass(%s)'
+)
+_CSV_SCAN_CHUNK = 64 * 1024
+_ASCII_WS = b' \t\r\n'
+_PART_BOUND_RE = re.compile(
+    r'FOR\s+VALUES\s+FROM\s+\((.+?)\)\s+TO\s+\((.+?)\)',
+    re.IGNORECASE,
+)
+_DESTRUCTIVE_STRATEGIES = (
+    modes.LoadReplace,
+    modes.LoadDeleteInsert,
+    modes.LoadUpsert,
+    modes.LoadPartitionSwap,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +133,7 @@ class ExportResult:
     export_format: str
     schema_filename: str | None
     summary: _Sum
+    uploaded_objects: Mapping[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,18 +160,140 @@ def _hooks(
     return pg, gcs
 
 
+def _supports_kwarg(fn: object, kwarg: str) -> bool:
+    if not callable(fn):
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kwarg in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _gcs_blob(h: GCSHook, b: str, o: str) -> tuple[Any, Any]:
+    gc = getattr(h, 'get_conn', None)
+    if not callable(gc):
+        return None, None
+    client = gc()
+    bucket_fn = getattr(client, 'bucket', None)
+    if not callable(bucket_fn):
+        return None, None
+    bucket_obj = bucket_fn(b)
+    blob_fn = getattr(bucket_obj, 'blob', None)
+    blob = blob_fn(o) if callable(blob_fn) else None
+    return bucket_obj, blob
+
+
+def _open_blob_stream(
+    h: GCSHook, b: str, o: str, m: str, *, create_only: bool
+) -> tuple[Any, IO[bytes]] | None:
+    _, blob = _gcs_blob(h, b, o)
+    open_fn = getattr(blob, 'open', None) if blob is not None else None
+    if not callable(open_fn):
+        return None
+    open_kw: dict[str, Any] = {}
+    if 'w' in m and create_only and _supports_kwarg(open_fn, 'if_generation_match'):
+        open_kw['if_generation_match'] = 0
+    s = open_fn(m, **open_kw)
+    return (blob, cast('IO[bytes]', s)) if isinstance(s, io.IOBase) else None
+
+
+def _is_blob_writer(stream: object) -> bool:
+    return isinstance(stream, BlobWriter) or type(stream).__name__ == 'BlobWriter'
+
+
+def _close_unused_stream(stream: object) -> None:
+    term = getattr(stream, 'terminate', None)
+    if callable(term):
+        term()
+        return
+    close_fn = getattr(stream, 'close', None)
+    if callable(close_fn):
+        close_fn()
+
+
+def _open_stream_if_allowed(
+    h: GCSHook,
+    b: str,
+    o: str,
+    m: str,
+    *,
+    vt: bool,
+    create_only: bool,
+    receipt: dict[str, object] | None,
+) -> tuple[Any, IO[bytes]] | None:
+    if vt:
+        return None
+    opened = _open_blob_stream(h, b, o, m, create_only=create_only)
+    if opened is None:
+        return None
+    _, s = opened
+    if receipt is not None and 'w' in m and _is_blob_writer(s):
+        _close_unused_stream(s)
+        return None
+    return opened
+
+
+def _upload_file_to_gcs(
+    h: GCSHook,
+    b: str,
+    o: str,
+    file_obj: IO[bytes],
+    *,
+    mime: str = '',
+    create_only: bool = False,
+    filename: str | None = None,
+) -> object:
+    _, blob = _gcs_blob(h, b, o)
+    upload_fn = getattr(blob, 'upload_from_file', None) if blob is not None else None
+    if callable(upload_fn):
+        kw: dict[str, Any] = {}
+        if mime and _supports_kwarg(upload_fn, 'content_type'):
+            kw['content_type'] = mime
+        if create_only and _supports_kwarg(upload_fn, 'if_generation_match'):
+            kw['if_generation_match'] = 0
+        file_obj.seek(0)
+        upload_fn(file_obj, **kw)
+        return getattr(blob, 'generation', None)
+    if filename is not None:
+        h.upload(bucket_name=b, object_name=o, filename=filename, mime_type=mime)
+    else:
+        file_obj.seek(0)
+        h.upload(bucket_name=b, object_name=o, data=file_obj.read(), mime_type=mime)
+    return getattr(blob, 'generation', None) if blob is not None else None
+
+
 @contextmanager
 def _open_gcs(
-    h: GCSHook, b: str, o: str, m: str, mime: str = '', *, vt: bool = False
+    h: GCSHook,
+    b: str,
+    o: str,
+    m: str,
+    mime: str = '',
+    *,
+    vt: bool = False,
+    create_only: bool = False,
+    receipt: dict[str, object] | None = None,
 ) -> Generator[IO[bytes]]:
-    gc = getattr(h, 'get_conn', None)
     if (
-        not vt
-        and callable(gc)
-        and isinstance(s := gc().bucket(b).blob(o).open(m), io.IOBase)
-    ):
-        with s:
-            yield s
+        opened := _open_stream_if_allowed(
+            h, b, o, m, vt=vt, create_only=create_only, receipt=receipt
+        )
+    ) is not None:
+        blob, s = opened
+        try:
+            with s:
+                yield s
+        except PreconditionFailed:
+            raise
+        except Exception:
+            if receipt is not None and 'w' in m:
+                receipt[o] = getattr(blob, 'generation', None)
+            raise
+        if receipt is not None and 'w' in m:
+            receipt[o] = getattr(blob, 'generation', None)
         return
     with tempfile.NamedTemporaryFile(suffix=Path(o).suffix or '.dat') as tmp:
         if m == 'rb':
@@ -127,7 +306,11 @@ def _open_gcs(
         else:
             yield tmp
             tmp.flush()
-            h.upload(bucket_name=b, object_name=o, filename=tmp.name, mime_type=mime)
+            gen = _upload_file_to_gcs(
+                h, b, o, tmp, mime=mime, create_only=create_only, filename=tmp.name
+            )
+            if receipt is not None:
+                receipt[o] = gen
 
 
 def _timeouts(cur: _Cur, lto: int | str | None, sto: int | str | None) -> None:
@@ -137,12 +320,35 @@ def _timeouts(cur: _Cur, lto: int | str | None, sto: int | str | None) -> None:
         cur.execute("SELECT set_config('lock_timeout', %s, true)", (str(lto),))
 
 
+def _trunc_utf8(text: str, max_bytes: int) -> str:
+    raw = text.encode('utf-8')
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode('utf-8', errors='ignore')
+
+
 def _temp_name(prefix: str, base: str, salt: str = '') -> str:
     h = hashlib.sha1(
         f'{time.time_ns()}:{salt}'.encode(), usedforsecurity=False
     ).hexdigest()[:12]
     ml = max(1, cmn.POSTGRES_IDENTIFIER_MAX_LENGTH - len(prefix) - len(h) - 2)
-    return f'{prefix}_{base[:ml]}_{h}'
+    return f'{prefix}_{_trunc_utf8(base, ml)}_{h}'
+
+
+def _partition_name(table: str, key_str: str) -> str:
+    norm = f'neg_{key_str[1:]}' if key_str.startswith('-') else key_str
+    clean = norm.translate(_PART_TRANS)
+    digest = hashlib.sha256(key_str.encode('utf-8')).hexdigest()[:8]
+    full = f'{table}_{clean}_{digest}'
+    if len(full.encode('utf-8')) <= cmn.POSTGRES_IDENTIFIER_MAX_LENGTH:
+        return full
+    tail = (
+        f'_{clean}_{digest}'
+        if len(clean.encode('utf-8')) <= _PART_KEY_MAX_LEN
+        else f'_{digest}'
+    )
+    budget = max(1, cmn.POSTGRES_IDENTIFIER_MAX_LENGTH - len(tail.encode('utf-8')))
+    return f'{_trunc_utf8(table, budget)}{tail}'
 
 
 def _pg_col_type(
@@ -207,100 +413,413 @@ def _map_py(arr: pa.Array[Any], fn: Callable[[Any], str]) -> pa.Array[Any]:
     return pa.array(vals, type=pa.string())
 
 
+def _parse_str_decimal(val: str, target_label: str) -> Decimal | None:
+    s = val.strip()
+    if not s:
+        return None
+    try:
+        d = Decimal(s)
+    except InvalidOperation as exc:
+        raise ValueError(f'Invalid {target_label} value {val!r}') from exc
+    if not d.is_finite():
+        raise ValueError(f'Non-finite value {val!r} invalid for {target_label}')
+    return d
+
+
+def _parse_decimal(val: object, target_label: str) -> Decimal | None:
+    d: Decimal | None = None
+    if isinstance(val, str):
+        return _parse_str_decimal(val, target_label)
+    if isinstance(val, int) and not isinstance(val, bool):
+        d = Decimal(val)
+    elif isinstance(val, float):
+        if math.isnan(val):
+            return None
+        if math.isfinite(val):
+            d = Decimal(str(val))
+    elif isinstance(val, Decimal) and val.is_finite():
+        d = val
+    elif val is not None:
+        raise ValueError(f'Invalid {target_label} value {val!r}')
+    if val is not None and d is None:
+        raise ValueError(f'Non-finite value {val!r} invalid for {target_label}')
+    return d
+
+
+def _to_exact_int64(val: object) -> int | None:
+    d = _parse_decimal(val, 'integer')
+    if d is None:
+        return None
+    if d != d.to_integral_value():
+        raise ValueError(
+            f'Fractional value {val!r} cannot be loaded into integer column'
+        )
+    n = int(d)
+    if n < _I64_MIN or n > _I64_MAX:
+        raise ValueError(f'Integer value {val!r} overflows 64-bit signed range')
+    return n
+
+
+def _to_exact_decimal_str(val: object) -> str | None:
+    d = _parse_decimal(val, 'numeric')
+    if d is None:
+        return None
+    return val.strip() if isinstance(val, str) else str(d)
+
+
 def _cast_int64(arr: pa.Array[Any]) -> pa.Array[Any]:
     t = arr.type
-    if pt.is_integer(t):
+    if pt.is_integer(t) and not pt.is_uint64(t):
         return arr
-    if pt.is_floating(t):
-        isn = pc.call_function('is_nan', [arr])
-        return pc.cast(
-            pc.call_function('if_else', [isn, None, arr]), pa.int64(), safe=False
-        )
-    if pt.is_string(t) or pt.is_large_string(t):
-        try:
-            return pc.cast(arr, pa.int64())
-        except pa.ArrowInvalid:
-            return pc.cast(pc.cast(arr, pa.float64()), pa.int64(), safe=False)
-    return arr
+    return pa.array([_to_exact_int64(v) for v in arr.to_pylist()], type=pa.int64())
+
+
+def _cast_numeric(arr: pa.Array[Any]) -> pa.Array[Any]:
+    t = arr.type
+    if pt.is_decimal(t) or (pt.is_integer(t) and not pt.is_uint64(t)):
+        return arr
+    return pa.array(
+        [_to_exact_decimal_str(v) for v in arr.to_pylist()], type=pa.string()
+    )
 
 
 def _cast_str(arr: pa.Array[Any], pg_lower: str) -> pa.Array[Any]:
-    if pg_lower in _INT_PG:
-        return _cast_int64(arr)
     if pg_lower in _FLOAT_PG:
         return pc.cast(arr, pa.float64())
-    if pg_lower not in _BOOL_PG:
-        return arr
-    return pc.cast(pc.call_function('utf8_lower', [arr]), pa.bool_())
+    if pg_lower in _BOOL_PG:
+        return pc.cast(pc.call_function('utf8_lower', [arr]), pa.bool_())
+    return arr
+
+
+def _dumps_json_scalar(val: object) -> str:
+    if val is None:
+        out = 'null'
+    elif isinstance(val, bool):
+        out = 'true' if val else 'false'
+    elif isinstance(val, int):
+        out = str(val)
+    elif isinstance(val, Decimal):
+        if not val.is_finite():
+            raise ValueError(f'Non-finite Decimal value {val!r} is not valid JSON')
+        out = str(val)
+    elif isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError(f'Non-finite float value {val!r} is not valid JSON')
+        out = json.dumps(val)
+    elif isinstance(val, (datetime.datetime, datetime.date)):
+        out = json.dumps(val.isoformat())
+    else:
+        out = json.dumps(val)
+    return out
+
+
+def _dumps_json_lossless(val: object) -> str:
+    if isinstance(val, dict):
+        items = (
+            f'{json.dumps(k if isinstance(k, str) else str(k))}: '
+            f'{_dumps_json_lossless(v)}'
+            for k, v in val.items()
+        )
+        return '{' + ', '.join(items) + '}'
+    if isinstance(val, (list, tuple)):
+        return '[' + ', '.join(_dumps_json_lossless(item) for item in val) + ']'
+    return _dumps_json_scalar(val)
 
 
 def _normalize_arrow_column(arr: pa.Array[Any], pg_type: str) -> pa.Array[Any]:
     t, pg_lower = arr.type, pg_type.lower()
-    if isinstance(t, _NESTED):
-        return _map_py(arr, json.dumps)
-    if pt.is_binary(t) or pt.is_large_binary(t):
-        return _map_py(arr, lambda v: f'\\x{v.hex()}')
-    if pt.is_string(t) or pt.is_large_string(t):
-        return _cast_str(arr, pg_lower)
-    return _cast_int64(arr) if pg_lower in _INT_PG else arr
+    out: pa.Array[Any] = arr
+    if pt.is_null(t):
+        out = pa.nulls(len(arr), type=pa.string())
+    elif isinstance(t, _NESTED):
+        out = _map_py(arr, _dumps_json_lossless)
+    elif pt.is_binary(t) or pt.is_large_binary(t):
+        out = _map_py(arr, lambda v: f'\\x{v.hex()}')
+    elif pg_lower in _INT_PG:
+        out = _cast_int64(arr)
+    elif pg_lower in _NUMERIC_PG:
+        out = _cast_numeric(arr)
+    elif pt.is_string(t) or pt.is_large_string(t):
+        out = _cast_str(arr, pg_lower)
+    return out
 
 
-def _rows_to_batch(rows: list[dict[str, Any]]) -> pa.RecordBatch:
+def _jsonl_col_array(vals: list[Any]) -> pa.Array[Any]:
+    if all(v is None for v in vals):
+        return pa.nulls(len(vals), type=pa.null())
+    if any(isinstance(v, Decimal) for v in vals) and all(
+        v is None or (isinstance(v, (int, Decimal)) and not isinstance(v, bool))
+        for v in vals
+    ):
+        norm = [Decimal(v) if isinstance(v, int) else v for v in vals]
+        try:
+            return pa.array(norm)
+        except (
+            pa.ArrowInvalid,
+            pa.ArrowTypeError,
+            pa.ArrowNotImplementedError,
+            OverflowError,
+        ):
+            return pa.array(
+                [None if v is None else str(v) for v in vals], type=pa.string()
+            )
+    try:
+        return pa.array(vals)
+    except (
+        pa.ArrowInvalid,
+        pa.ArrowTypeError,
+        pa.ArrowNotImplementedError,
+        OverflowError,
+        TypeError,
+    ):
+        return pa.array([None if v is None else str(v) for v in vals], type=pa.string())
+
+
+def _rows_to_batch(
+    rows: list[dict[str, Any]], fallback_cols: _Seq | None = None
+) -> pa.RecordBatch:
     keys = list(dict.fromkeys(k for r in rows for k in r))
-    return pa.RecordBatch.from_pydict({k: [r.get(k) for r in rows] for k in keys})
+    if not keys and fallback_cols:
+        keys = list(fallback_cols)
+    arrs = [_jsonl_col_array([r.get(k) for r in rows]) for k in keys]
+    return pa.record_batch(arrs, names=keys)
 
 
-def _jsonl_batches(stream: IO[bytes], bsz: int) -> Iterator[pa.RecordBatch]:
-    rows, j = [], json.dumps
+def _jsonl_records(stream: IO[bytes]) -> Iterator[dict[str, Any]]:
     for line in stream:
         if s := line.strip():
-            d = json.loads(s)
-            rows.append({
-                k: j(v) if isinstance(v, (dict, list)) else v for k, v in d.items()
-            })
-            if len(rows) >= bsz:
-                yield _rows_to_batch(rows)
-                rows = []
+            d = json.loads(s, parse_float=Decimal)
+            if not isinstance(d, dict):
+                raise ValueError('JSONL lines must be JSON objects')
+            yield {
+                k: _dumps_json_lossless(v) if isinstance(v, (dict, list)) else v
+                for k, v in d.items()
+            }
+
+
+def _jsonl_batches(
+    stream: IO[bytes], bsz: int, fallback_cols: _Seq | None = None
+) -> Iterator[pa.RecordBatch]:
+    rows: list[dict[str, Any]] = []
+    for rec in _jsonl_records(stream):
+        rows.append(rec)
+        if len(rows) >= bsz:
+            yield _rows_to_batch(rows, fallback_cols)
+            rows = []
     if rows:
-        yield _rows_to_batch(rows)
+        yield _rows_to_batch(rows, fallback_cols)
+
+
+def _merge_field_type(name: str, schemas: list[pa.Schema]) -> pa.DataType:
+    types = [
+        f.type
+        for sch in schemas
+        if (idx := sch.get_field_index(name)) != -1
+        and not pt.is_null((f := sch.field(idx)).type)
+    ]
+    if not types:
+        return pa.null()
+    if len(types) == 1:
+        return types[0]
+    try:
+        merged = pa.unify_schemas(
+            [pa.schema([(name, t)]) for t in types], promote_options='permissive'
+        )
+        return merged.field(0).type
+    except _ARROW_CAST_ERRS:
+        return pa.string()
+
+
+def _unify_schemas(schemas: list[pa.Schema]) -> pa.Schema:
+    try:
+        return pa.unify_schemas(schemas, promote_options='permissive')
+    except _ARROW_CAST_ERRS:
+        names = list(dict.fromkeys(f.name for sch in schemas for f in sch))
+        return pa.schema([(n, _merge_field_type(n, schemas)) for n in names])
 
 
 def _arrow_batches(
-    stream: IO[bytes], fmt: str, bsz: int
+    stream: IO[bytes], fmt: str, bsz: int, fallback_cols: _Seq | None = None
 ) -> tuple[pa.Schema, Iterator[pa.RecordBatch]]:
     if fmt == 'parquet':
         pf = pq.ParquetFile(stream)
         return pf.schema_arrow, pf.iter_batches(batch_size=bsz)
     if fmt == 'csv':
-        if not (hdr := stream.readline()):
+        start_pos = stream.tell()
+        if not (hdr := _read_csv_header(stream)):
             return pa.schema([]), iter(())
-        cols = next(csv.reader([hdr.decode('utf-8-sig')]))
-        stream.seek(0)
+        cols = next(csv.reader([hdr.decode('utf-8-sig')]), [])
+        if not cols:
+            return pa.schema([]), iter(())
+        stream.seek(start_pos)
         opts = pacsv.ConvertOptions(column_types={c: pa.string() for c in cols})
         r = pacsv.open_csv(stream, convert_options=opts)
         return r.schema, r
-    gen = _jsonl_batches(stream, bsz)
+    gen = _jsonl_batches(stream, bsz, fallback_cols)
     if (first := next(gen, None)) is None:
         return pa.schema([]), iter(())
     return first.schema, (b for it in ([first], gen) for b in it)
 
 
-def _inspect_schema(
+def _merge_opt_schema(acc: pa.Schema | None, nxt: pa.Schema) -> pa.Schema:
+    if acc is None:
+        return nxt
+    return _unify_schemas([acc, nxt])
+
+
+def _inspect_jsonl_shard(stream: IO[bytes], bsz: int) -> tuple[pa.Schema, bool]:
+    unified: pa.Schema | None = None
+    has_records = False
+    rows: list[dict[str, Any]] = []
+    for rec in _jsonl_records(stream):
+        has_records = True
+        rows.append(rec)
+        if len(rows) >= bsz:
+            batch = _rows_to_batch(rows)
+            if len(batch.schema) > 0:
+                unified = _merge_opt_schema(unified, batch.schema)
+            rows = []
+    if rows:
+        batch = _rows_to_batch(rows)
+        if len(batch.schema) > 0:
+            unified = _merge_opt_schema(unified, batch.schema)
+    return unified or pa.schema([]), has_records
+
+
+def _find_header_end(chunk: bytes, in_quote: bool) -> tuple[int, bool]:
+    pos = 0
+    while True:
+        q = chunk.find(b'"', pos)
+        nl = chunk.find(b'\n', pos)
+        if not in_quote and nl != -1 and (q == -1 or nl < q):
+            return nl + 1, False
+        if q == -1:
+            return -1, in_quote
+        in_quote = not in_quote
+        pos = q + 1
+
+
+def _read_csv_header(stream: IO[bytes]) -> bytes:
+    buf = bytearray()
+    in_quote = False
+    while chunk := stream.read(_CSV_SCAN_CHUNK):
+        end, in_quote = _find_header_end(chunk, in_quote)
+        if end != -1:
+            buf.extend(chunk[:end])
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _csv_has_data_rows(stream: IO[bytes]) -> bool:
+    in_quote = False
+    while chunk := stream.read(_CSV_SCAN_CHUNK):
+        end, in_quote = _find_header_end(chunk, in_quote)
+        if end != -1:
+            if chunk[end:].strip(_ASCII_WS):
+                return True
+            break
+    else:
+        return False
+    while chunk := stream.read(_CSV_SCAN_CHUNK):
+        if chunk.strip(_ASCII_WS):
+            return True
+    return False
+
+
+def _inspect_one_shard(stream: IO[bytes], fmt: str, bsz: int) -> tuple[pa.Schema, bool]:
+    if fmt == 'jsonl':
+        return _inspect_jsonl_shard(stream, bsz)
+    if fmt == 'csv':
+        if not (hdr := _read_csv_header(stream)):
+            return pa.schema([]), False
+        cols = next(csv.reader([hdr.decode('utf-8-sig')]), [])
+        sch = pa.schema([(h, pa.string()) for h in cols])
+        stream.seek(0)
+        return sch, bool(cols) and _csv_has_data_rows(stream)
+    sch, it = _arrow_batches(stream, fmt, bsz)
+    return sch, len(sch) > 0 and any(b.num_rows > 0 for b in it)
+
+
+def _inspect_shards(
     hook: GCSHook, bkt: str, objs: _Seq, fmt: str, bsz: int
-) -> tuple[pa.Schema, bool]:
+) -> tuple[pa.Schema, bool, list[tuple[str, pa.Schema]]]:
+    non_empty: list[tuple[str, pa.Schema]] = []
+    unified: pa.Schema | None = None
+    fallback: pa.Schema | None = None
     for obj in objs:
         with _open_gcs(hook, bkt, obj, 'rb') as stream:
-            if fmt == 'csv':
-                if not (hdr := stream.readline()):
-                    continue
-                cols = next(csv.reader([hdr.decode('utf-8-sig')]))
-                return pa.schema([(h, pa.string()) for h in cols]), bool(stream.read(1))
-            schema, it = _arrow_batches(stream, fmt, bsz)
-            first = next(it, None)
-            hr = bool(first is not None and first.num_rows > 0)
-            if hr or len(schema) > 0:
-                return schema, hr
-    return pa.schema([]), False
+            sch, has_rows = _inspect_one_shard(stream, fmt, bsz)
+        if len(sch) > 0:
+            fallback = _merge_opt_schema(fallback, sch)
+        if has_rows:
+            non_empty.append((obj, sch))
+            if len(sch) > 0:
+                unified = _merge_opt_schema(unified, sch)
+    if not non_empty:
+        return fallback or pa.schema([]), False, []
+    if unified is None or len(unified) == 0:
+        raise ValueError(
+            'Incoming data contains rows with 0 columns; cannot determine schema'
+        )
+    return unified, True, non_empty
+
+
+_INCOMPAT_RULES: tuple[tuple[Callable[[pa.DataType], bool], frozenset[str]], ...] = (
+    (
+        lambda t: isinstance(t, _NESTED),
+        _INT_PG | _NUMERIC_PG | _FLOAT_PG | _BOOL_PG | _TEMPORAL_PG | {'bytea', 'uuid'},
+    ),
+    (
+        lambda t: pt.is_binary(t) or pt.is_large_binary(t),
+        _INT_PG | _NUMERIC_PG | _FLOAT_PG | _BOOL_PG | _TEMPORAL_PG,
+    ),
+    (
+        lambda t: pt.is_date(t) or pt.is_time(t) or pt.is_timestamp(t),
+        _INT_PG | _NUMERIC_PG | _FLOAT_PG | _BOOL_PG | {'bytea'},
+    ),
+    (
+        pt.is_boolean,
+        _INT_PG | _NUMERIC_PG | _FLOAT_PG | _TEMPORAL_PG | {'bytea'},
+    ),
+    (pt.is_floating, _BOOL_PG | _TEMPORAL_PG | {'bytea'}),
+    (lambda t: pt.is_integer(t) or pt.is_decimal(t), _TEMPORAL_PG | {'bytea'}),
+)
+
+
+def _is_compatible_arrow_type(t: pa.DataType, pg_lower: str) -> bool:
+    if pt.is_null(t) or pt.is_string(t) or pt.is_large_string(t):
+        return True
+    return not any(pred(t) and pg_lower in bad for pred, bad in _INCOMPAT_RULES)
+
+
+def _validate_load_schema(
+    inc: pa.Schema, pg_cols: _Map, st: _Strat, s: str, t: str
+) -> None:
+    matched = [f for f in inc if f.name in pg_cols]
+    if not matched:
+        raise ValueError(f'No incoming columns match target table {s}.{t}')
+    if isinstance(st, modes.LoadUpsert):
+        if not st.conflict_columns:
+            raise ValueError('conflict_columns must not be empty for upsert')
+        missing_tgt = [c for c in st.conflict_columns if c not in pg_cols]
+        missing_src = [c for c in st.conflict_columns if c not in inc.names]
+        if missing_tgt or missing_src:
+            raise ValueError(
+                f'Conflict columns missing: target={missing_tgt}, source={missing_src}'
+            )
+    if isinstance(st, modes.LoadPartitionSwap) and (
+        st.column not in pg_cols or st.column not in inc.names
+    ):
+        raise ValueError(
+            f"Partition column '{st.column}' missing from source or target schema"
+        )
+    for f in matched:
+        pg_lower = pg_cols[f.name].lower()
+        if not _is_compatible_arrow_type(f.type, pg_lower):
+            raise ValueError(
+                f"Incompatible type {f.type} for column '{f.name}' (target {pg_cols[f.name]})"
+            )
 
 
 def _rc(cur: _Cur, fb: int) -> int:
@@ -311,20 +830,34 @@ def _rc(cur: _Cur, fb: int) -> int:
 def _copy_csv_fast(
     cur: _Cur, dest: Identifier, stream: IO[bytes], pg_cols: _Map
 ) -> tuple[list[str], int, int] | None:
-    if not (hdr := stream.readline()):
+    start_pos = stream.tell()
+    if not (hdr := _read_csv_header(stream)):
         return [], 0, 0
-    headers = next(csv.reader([hdr.decode('utf-8-sig')]))
+    headers = next(csv.reader([hdr.decode('utf-8-sig')]), [])
     if not headers or any(c not in pg_cols for c in headers):
         return None
+    stream.seek(start_pos + len(hdr))
+    if not (chunk := stream.read(_CHUNK)):
+        return headers, 0, len(hdr)
     cs = SQL(', ').join(Identifier(c) for c in headers)
     csql = SQL('COPY {} ({}) FROM STDIN (FORMAT CSV, HEADER true)').format(dest, cs)
     nl, nb = 0, len(hdr)
     with cur.copy(csql) as copy:
         copy.write(hdr)
-        while chunk := stream.read(_CHUNK):
+        while chunk:
             nb, nl = nb + len(chunk), nl + chunk.count(b'\n')
             copy.write(chunk)
+            chunk = stream.read(_CHUNK)
     return headers, _rc(cur, nl), nb
+
+
+def _batch_col(
+    batch: pa.RecordBatch, col: str, target_schema: pa.Schema | None
+) -> pa.Array[Any]:
+    if col in batch.schema.names:
+        return batch.column(col)
+    ft = target_schema.field(col).type if target_schema is not None else pa.string()
+    return pa.nulls(batch.num_rows, type=pa.string() if pt.is_null(ft) else ft)
 
 
 def _write_batches(
@@ -333,6 +866,7 @@ def _write_batches(
     cols: list[str],
     batches: Iterator[pa.RecordBatch],
     pg_cols: _Map,
+    target_schema: pa.Schema | None = None,
 ) -> tuple[int, int]:
     cs = SQL(', ').join(Identifier(c) for c in cols)
     csql = SQL('COPY {} ({}) FROM STDIN (FORMAT CSV, HEADER false)').format(dest, cs)
@@ -341,17 +875,25 @@ def _write_batches(
         for batch in batches:
             if batch.num_rows == 0:
                 continue
-            arrs = [_normalize_arrow_column(batch.column(c), pg_cols[c]) for c in cols]
+            arrs = [
+                _normalize_arrow_column(_batch_col(batch, c, target_schema), pg_cols[c])
+                for c in cols
+            ]
             buf = io.BytesIO()
             pacsv.write_csv(pa.record_batch(arrs, names=cols), buf, write_options=opts)
             pl = buf.getvalue()
             nb, rows = nb + len(pl), rows + batch.num_rows
             copy.write(pl)
-    return rows, nb
+    return (_rc(cur, rows) if rows else 0), nb
 
 
 def _stream_obj(
-    cur: _Cur, dest: Identifier, g: _Gcs, pg_cols: _Map, bsz: int
+    cur: _Cur,
+    dest: Identifier,
+    g: _Gcs,
+    pg_cols: _Map,
+    bsz: int,
+    target_schema: pa.Schema | None = None,
 ) -> tuple[list[str], int, int]:
     hook, bkt, obj, fmt, _ = g
     with _open_gcs(hook, bkt, obj, 'rb') as stream:
@@ -362,10 +904,16 @@ def _stream_obj(
             return fast
         if fmt == 'csv':
             stream.seek(0)
-        schema, batches = _arrow_batches(stream, fmt, bsz)
-        if not (cols := [n for n in schema.names if n in pg_cols]):
+        fb = list(target_schema.names) if target_schema is not None else None
+        schema, batches = _arrow_batches(stream, fmt, bsz, fallback_cols=fb)
+        eff_schema = target_schema or schema
+        if not (cols := [n for n in eff_schema.names if n in pg_cols]):
+            if any(b.num_rows > 0 for b in batches):
+                raise ValueError(f'No incoming columns in {obj} match target table')
             return [], 0, 0
-        rows, nb = _write_batches(cur, dest, cols, batches, pg_cols)
+        rows, nb = _write_batches(
+            cur, dest, cols, batches, pg_cols, target_schema=eff_schema
+        )
     return cols, rows, nb
 
 
@@ -398,21 +946,140 @@ def _upsert_merge(
 
 
 def _part_bounds(val: object, pg_t: str) -> tuple[str, str, str]:
+    if val is None:
+        raise ValueError('Partition key value cannot be NULL')
     v, td = val, datetime.timedelta
-    if isinstance(v, str) and pg_t in {'DATE', 'TIMESTAMP', 'TIMESTAMPTZ'}:
+    if isinstance(v, str) and pg_t in ({'DATE'} | _TS_TYPES):
         v = (
             datetime.date.fromisoformat(v[:10])
             if pg_t == 'DATE'
             else datetime.datetime.fromisoformat(v)
         )
     if isinstance(v, datetime.datetime):
-        dt = td(days=1) if v.time() == datetime.time.min else td(microseconds=1)
-        return v.isoformat(sep=' '), (v + dt).isoformat(sep=' '), pg_t
+        if v.tzinfo is not None:
+            v = v.astimezone(datetime.UTC)
+        day = v.replace(hour=0, minute=0, second=0, microsecond=0)
+        return day.isoformat(sep=' '), (day + td(days=1)).isoformat(sep=' '), pg_t
     if isinstance(v, datetime.date):
         return v.isoformat(), (v + td(days=1)).isoformat(), pg_t
     if isinstance(v, int) and not isinstance(v, bool):
         return str(v), str(v + 1), pg_t
     raise ValueError(f'Unsupported partition key type {type(v).__name__!r}')
+
+
+def _strip_pg_bound_token(tok: str) -> str:
+    val = tok.strip()
+    if '::' in val and val.startswith("'"):
+        if (end_q := val.rfind("'")) > 0:
+            val = val[: end_q + 1]
+    elif '::' in val:
+        val = val.rsplit('::', 1)[0].strip()
+    if len(val) >= _MIN_QUOTED_LEN and val[0] == "'" and val[-1] == "'":
+        val = val[1:-1].replace("''", "'")
+    return val
+
+
+def _bound_matches(bound_expr: object, s0: str, s1: str, pg_t: str) -> bool:
+    if not isinstance(bound_expr, str):
+        return False
+    if (m := _PART_BOUND_RE.search(bound_expr)) is None:
+        return False
+    a0, a1 = _strip_pg_bound_token(m.group(1)), _strip_pg_bound_token(m.group(2))
+    matched = (a0, a1) == (s0, s1)
+    try:
+        if pg_t == 'DATE':
+            matched = datetime.date.fromisoformat(
+                a0[:10]
+            ) == datetime.date.fromisoformat(s0) and datetime.date.fromisoformat(
+                a1[:10]
+            ) == datetime.date.fromisoformat(s1)
+        elif pg_t in _TS_TYPES:
+            matched = datetime.datetime.fromisoformat(
+                a0
+            ) == datetime.datetime.fromisoformat(
+                s0
+            ) and datetime.datetime.fromisoformat(
+                a1
+            ) == datetime.datetime.fromisoformat(s1)
+        elif pg_t.lower() in _INT_PG:
+            matched = int(a0) == int(s0) and int(a1) == int(s1)
+    except ValueError:
+        matched = False
+    return matched
+
+
+def _detach_matching_partitions(
+    cur: _Cur,
+    par: Identifier,
+    schema: str,
+    pn: str,
+    bounds: tuple[str, str, str],
+) -> None:
+    s0, s1, ct = bounds
+    cur.execute(_PQ_SUB, (par.as_string(None),))
+    to_drop: list[tuple[str, str]] = []
+    for ex in cur.fetchall():
+        ex_schema, ex_name = str(ex[0]), str(ex[1])
+        bound_expr = ex[_PART_ROW_BOUND_IDX] if len(ex) > _PART_ROW_BOUND_IDX else None
+        if _bound_matches(bound_expr, s0, s1, ct):
+            to_drop.append((ex_schema, ex_name))
+        elif ex_schema == schema and ex_name == pn:
+            raise ValueError(
+                f'Existing partition {ex_schema}.{ex_name} bounds {bound_expr!r} '
+                f'do not match expected FROM ({s0}) TO ({s1})'
+            )
+    for ex_schema, ex_name in to_drop:
+        ex_id = cmn.quote_pg_table(ex_schema, ex_name)
+        _exec(cur, 'ALTER TABLE {} DETACH PARTITION {}', par, ex_id)
+        _exec(cur, 'DROP TABLE IF EXISTS {}', ex_id)
+
+
+def _swap_one_part(
+    ld: _Load,
+    stg: Identifier,
+    pcol: Identifier,
+    par: Identifier,
+    key: object,
+    pg_t: str,
+    *,
+    is_ts: bool,
+) -> None:
+    cur = ld.cur
+    s0, s1, ct = _part_bounds(key, pg_t)
+    pn = _partition_name(ld.t, s0)
+    un = cmn.quote_pg_table(ld.s, _temp_name('_swap', pn, s0))
+    pid = cmn.quote_pg_table(ld.s, pn)
+    _exec(
+        cur,
+        'CREATE TABLE {} (LIKE {} INCLUDING DEFAULTS INCLUDING CONSTRAINTS)',
+        un,
+        par,
+    )
+    rct = _RW(ct)
+    if is_ts:
+        cur.execute(
+            SQL(
+                'INSERT INTO {} SELECT * FROM {} WHERE {} >= {}::{} AND {} < {}::{}'
+            ).format(un, stg, pcol, Literal(s0), rct, pcol, Literal(s1), rct)
+        )
+    else:
+        cur.execute(
+            SQL('INSERT INTO {} SELECT * FROM {} WHERE {} = %s').format(un, stg, pcol),
+            (key,),
+        )
+    _timeouts(cur, ld.lto, None)
+    _detach_matching_partitions(cur, par, ld.s, pn, (s0, s1, ct))
+    _exec(cur, 'ALTER TABLE {} RENAME TO {}', un, Identifier(pn))
+    _exec(
+        cur,
+        'ALTER TABLE {} ATTACH PARTITION {} FOR VALUES FROM ({}::{}) TO ({}::{})',
+        par,
+        pid,
+        Literal(s0),
+        rct,
+        Literal(s1),
+        rct,
+    )
 
 
 def _swap_parts(
@@ -422,33 +1089,27 @@ def _swap_parts(
         raise ValueError(f"Partition column '{st.column}' not found in table")
     par, pcol, cur = ld.tgt, Identifier(st.column), ld.cur
     cur.execute(
-        SQL('SELECT DISTINCT {c} FROM {s} WHERE {c} IS NOT NULL ORDER BY {c}').format(
-            c=pcol, s=stg
+        SQL('SELECT EXISTS (SELECT 1 FROM {s} WHERE {c} IS NULL)').format(s=stg, c=pcol)
+    )
+    if (null_row := cur.fetchone()) and null_row[0]:
+        raise ValueError(f"Partition column '{st.column}' contains NULL values")
+    pg_t = (st.pg_type or pg_cols[st.column] or 'DATE').upper()
+    is_ts = pg_t in _TS_TYPES
+    if is_ts:
+        key_expr = (
+            SQL("date_trunc('day', {c}, 'UTC')").format(c=pcol)
+            if 'TZ' in pg_t or 'WITH TIME ZONE' in pg_t
+            else SQL("date_trunc('day', {c})").format(c=pcol)
         )
+    else:
+        key_expr = pcol
+    cur.execute(
+        SQL('SELECT DISTINCT {k} FROM {s} ORDER BY 1').format(k=key_expr, s=stg)
     )
     if not (keys := [row[0] for row in cur.fetchall()]):
         raise ValueError(f"No values found in partition column '{st.column}'")
-    pg_t = (st.pg_type or pg_cols[st.column] or 'DATE').upper()
-    tr = str.maketrans({' ': '_', '-': '', ':': '', '+': '', '.': ''})
-    qa = 'ALTER TABLE {} ATTACH PARTITION {} FOR VALUES FROM ({}::{}) TO ({}::{})'
-    qc = 'CREATE TABLE {} (LIKE {} INCLUDING DEFAULTS INCLUDING CONSTRAINTS)'
-    qi = SQL('INSERT INTO {} SELECT * FROM {} WHERE {} = %s')
     for key in keys:
-        s0, s1, ct = _part_bounds(key, pg_t)
-        pn = f'{ld.t}_{s0.translate(tr)}'[: cmn.POSTGRES_IDENTIFIER_MAX_LENGTH]
-        un = cmn.quote_pg_table(ld.s, _temp_name('_swap', pn, s0))
-        pid = cmn.quote_pg_table(ld.s, pn)
-        _exec(cur, qc, un, par)
-        cur.execute(qi.format(un, stg, pcol), (key,))
-        _timeouts(cur, ld.lto, None)
-        cur.execute(_PQ_SUB, (ld.s, ld.t, pn))
-        if (ex := cur.fetchone()) is not None:
-            ex_id = cmn.quote_pg_table(str(ex[0]), str(ex[1]))
-            _exec(cur, 'ALTER TABLE {} DETACH PARTITION {}', par, ex_id)
-            _exec(cur, 'DROP TABLE IF EXISTS {}', ex_id)
-        _exec(cur, 'ALTER TABLE {} RENAME TO {}', un, Identifier(pn))
-        rct = _RW(ct)
-        _exec(cur, qa, par, pid, Literal(s0), rct, Literal(s1), rct)
+        _swap_one_part(ld, stg, pcol, par, key, pg_t, is_ts=is_ts)
 
 
 def _prepare_dest(ld: _Load, pg_cols: _Map) -> Identifier:
@@ -511,12 +1172,43 @@ def _finalize(ld: _Load, dest: Identifier, pg_cols: _Map, dcols: _Seq) -> None:
         _exec(ld.cur, 'GRANT ALL PRIVILEGES ON {} TO PUBLIC', ld.tgt)
 
 
+def _validate_shards(
+    inc: pa.Schema,
+    non_empty: list[tuple[str, pa.Schema]],
+    pg_cols: _Map,
+    st: _Strat,
+    s: str,
+    t: str,
+) -> None:
+    _validate_load_schema(inc, pg_cols, st, s, t)
+    for obj, shard_sch in non_empty:
+        if len(shard_sch) == 0:
+            if isinstance(st, (modes.LoadUpsert, modes.LoadPartitionSwap)):
+                raise ValueError(
+                    f'Shard {obj} contains empty objects without required key columns'
+                )
+            continue
+        _validate_load_schema(shard_sch, pg_cols, st, s, t)
+
+
+def _detect_load_format(object_name: str | _Seq) -> str:
+    if isinstance(object_name, str):
+        return cmn.detect_file_format(object_name)
+    objs = list(object_name)
+    if not objs:
+        raise ValueError('object_name must not be empty')
+    fmts = {cmn.detect_file_format(o) for o in objs}
+    if len(fmts) > 1:
+        raise ValueError(f'Mixed file formats in object_name: {sorted(fmts)}')
+    return next(iter(fmts))
+
+
 def load_gcs_to_postgres(
     pg_hook: PostgresHook | str,
     gcs_hook: GCSHook | str,
     target_table: str,
     bucket_name: str,
-    object_name: str,
+    object_name: str | _Seq,
     strategy: _Strat,
     table_creation: _TC,
     batch_size: int = 50_000,
@@ -530,16 +1222,20 @@ def load_gcs_to_postgres(
     lg: cmn.LoggerLike = log or _logger
     t0, op, fmt = (
         time.monotonic(),
-        _OP[type(strategy).__name__],
-        cmn.detect_file_format(object_name),
+        _OP[type(strategy)],
+        _detect_load_format(object_name),
     )
     if dry_run:
         return modes.OperationSummary(op, 0, 0, 0, 0.0, None, fmt, dry_run=True)
     pg, gcs = _hooks(pg_hook, gcs_hook)
-    objs = cmn.resolve_gcs_objects(gcs, bucket_name, object_name)
+    objs = (
+        cmn.resolve_gcs_objects(gcs, bucket_name, object_name)
+        if isinstance(object_name, str)
+        else list(object_name)
+    )
     s, t = cmn.parse_pg_table(target_table)
     tgt = cmn.quote_pg_table(s, t)
-    inc, has_rows = _inspect_schema(gcs, bucket_name, objs, fmt, batch_size)
+    inc, has_rows, non_empty = _inspect_shards(gcs, bucket_name, objs, fmt, batch_size)
     mb = cmn.get_total_gcs_size_mb(gcs, bucket_name, objs)
     st, tc, lto, gp = strategy, table_creation, lock_timeout, grant_table_privileges
     with pg.get_conn() as conn, conn.cursor() as cur:
@@ -549,48 +1245,95 @@ def load_gcs_to_postgres(
             _load_empty(ld, inc)
             lg.info('Source GCS objects are empty; 0 rows loaded.')
             return _sm(op, fmt, t0, mb=mb)
-        pg_cols, rows, nb, dcols = _ensure_table(ld, inc), 0, 0, []
+        pg_cols, rows, nb = _ensure_table(ld, inc), 0, 0
+        _validate_shards(inc, non_empty, pg_cols, st, s, t)
         dest = _prepare_dest(ld, pg_cols)
-        for obj in objs:
-            c, r, b = _stream_obj(
-                cur, dest, (gcs, bucket_name, obj, fmt, False), pg_cols, batch_size
+        for obj, _ in non_empty:
+            _, r, b = _stream_obj(
+                cur,
+                dest,
+                (gcs, bucket_name, obj, fmt, False),
+                pg_cols,
+                batch_size,
+                target_schema=inc,
             )
-            rows, nb, dcols = rows + r, nb + b, dcols or c
+            rows, nb = rows + r, nb + b
+        if rows == 0 and isinstance(st, _DESTRUCTIVE_STRATEGIES):
+            raise ValueError(
+                'Preflight detected data rows, but 0 rows were copied; '
+                'aborting destructive load'
+            )
+        dcols = [f.name for f in inc if f.name in pg_cols]
         _finalize(ld, dest, pg_cols, dcols)
     summary = _sm(op, fmt, t0, rows, nb, mb)
     lg.info(summary.to_log_summary())
     return summary
 
 
+def _pg_col_expr(s: cmn.PgColumnSpec, *, normalize_types: bool) -> sql.Composable:
+    c = Identifier(s.name)
+    t = s.typname.lower()
+    if t in _TEXT_PG or s.typtype == 'e':
+        return SQL('CAST({c} AS TEXT) AS {c}').format(c=c)
+    if normalize_types:
+        if t == 'timestamp':
+            return SQL("({c} AT TIME ZONE 'UTC') AS {c}").format(c=c)
+        if t in _NUMERIC_PG:
+            return SQL('CAST({c} AS DOUBLE PRECISION) AS {c}').format(c=c)
+        if t in {'json', 'jsonb'}:
+            return SQL('CAST({c} AS TEXT) AS {c}').format(c=c)
+    return c
+
+
 def _copy_out_sql(
-    src: str, specs: Sequence[cmn.PgColumnSpec], eng: _Eng, fmt: str
+    src: str,
+    specs: Sequence[cmn.PgColumnSpec],
+    eng: _Eng,
+    fmt: str,
+    *,
+    normalize_types: bool = False,
 ) -> sql.Composed:
     if fmt == PostgresExportFormat.JSONL.value:
-        inner = SQL('SELECT row_to_json(_t) FROM ({}) AS _t').format(_RW(src))
-        return SQL('COPY ({}) TO STDOUT').format(inner)
-    cast_s, proj = SQL('CAST({c} AS TEXT) AS {c}'), []
-    for s in specs:
-        id_s = Identifier(s.name)
-        proj.append(
-            cast_s.format(c=id_s)
-            if (s.typname.lower() in _TEXT_PG or s.typtype == 'e')
-            else id_s
-        )
+        inner = SQL('SELECT row_to_json(_t)::text FROM ({}) AS _t').format(_RW(src))
+        return SQL(
+            "COPY ({}) TO STDOUT WITH (FORMAT CSV, HEADER false, DELIMITER E'\\x02', QUOTE E'\\x01')"
+        ).format(inner)
+    proj = [_pg_col_expr(s, normalize_types=normalize_types) for s in specs]
     cs = SQL(', ').join(proj) if proj else SQL('*')
     sel = SQL('SELECT {} FROM ({}) AS _airsql_src').format(cs, _RW(src))
-    o = eng if isinstance(eng, modes.CopyStream) else modes.CopyStream()
     tmpl = 'COPY ({}) TO STDOUT WITH (FORMAT CSV, HEADER {}, DELIMITER {}, QUOTE {}, ESCAPE {}, NULL {})'
-    args = (Literal(o.delimiter), Literal(o.quote), Literal(o.escape), Literal(o.null))
-    return SQL(tmpl).format(sel, SQL('true' if o.include_header else 'false'), *args)
+    args = (
+        Literal(eng.delimiter),
+        Literal(eng.quote),
+        Literal(eng.escape),
+        Literal(eng.null),
+    )
+    return SQL(tmpl).format(sel, SQL('true' if eng.include_header else 'false'), *args)
 
 
-def _flush_shard(d: _Gcs, nm: str, hdr: bytes, body: bytes) -> int:
-    hook, bkt, _, fmt, vt = d
-    with _open_gcs(hook, bkt, nm, 'wb', _MIME[fmt], vt=vt) as w:
-        if hdr:
-            w.write(hdr)
-        w.write(body)
-    return len(hdr) + len(body)
+def _flush_shard(
+    d: _Gcs,
+    nm: str,
+    hdr: bytes,
+    body: bytes,
+    uploaded: dict[str, object] | None = None,
+    uploaded_receipt: dict[str, object] | None = None,
+) -> int:
+    hook, bkt, _, fmt, _ = d
+    payload = hdr + body
+    gen = _upload_file_to_gcs(
+        hook,
+        bkt,
+        nm,
+        io.BytesIO(payload),
+        mime=_MIME[fmt],
+        create_only=True,
+    )
+    if uploaded is not None:
+        uploaded[nm] = gen
+    if uploaded_receipt is not None:
+        uploaded_receipt[nm] = gen
+    return len(payload)
 
 
 def _safe_nl(buf: bytearray, cap: int, *, is_csv: bool) -> int:
@@ -628,13 +1371,18 @@ def _drain_hdr(buf: bytearray, on: bool, hdr: bytes) -> tuple[bytes, bytearray, 
 
 
 def _copy_sharded(
-    copy: Copy, d: _Gcs, limit: int, *, has_hdr: bool
-) -> tuple[str, int, int]:
+    copy: Copy,
+    d: _Gcs,
+    limit: int,
+    *,
+    has_hdr: bool,
+    uploaded_receipt: dict[str, object] | None = None,
+) -> tuple[str, int, int, dict[str, object]]:
     hook, bkt, obj, fmt, _ = d
     px = PurePosixPath(obj)
     root, sfx = f'{px.with_suffix("")}-{uuid.uuid4().hex[:12]}', px.suffix or f'.{fmt}'
     is_csv = fmt == PostgresExportFormat.CSV.value
-    up: list[str] = []
+    uploaded: dict[str, object] = {}
     hdr, buf, tb, nl, idx = b'', bytearray(), 0, 0, 0
     try:
         while chunk := copy.read():
@@ -645,35 +1393,62 @@ def _copy_sharded(
             while sl := _next_slice(buf, limit, len(hdr), is_csv=is_csv):
                 part, buf = sl
                 nm = f'{root}-{idx:05d}{sfx}'
-                tb += _flush_shard(d, nm, hdr, part)
+                tb += _flush_shard(d, nm, hdr, part, uploaded, uploaded_receipt)
                 nl, idx = nl + part.count(b'\n'), idx + 1
-                up.append(nm)
-        if buf or not up:
+        if buf or not uploaded:
             nm = f'{root}-{idx:05d}{sfx}'
-            tb += _flush_shard(d, nm, hdr, bytes(buf))
-            up.append(nm)
+            tb += _flush_shard(d, nm, hdr, bytes(buf), uploaded, uploaded_receipt)
             if buf:
                 nl += buf.count(b'\n') + (0 if buf.endswith(b'\n') else 1)
     except Exception:
-        if up:
-            cmn.cleanup_gcs_prefix(hook, bkt, up)
+        if uploaded:
+            cmn.cleanup_gcs_owned(hook, bkt, uploaded)
         raise
-    return f'{root}-*{sfx}', nl, tb
+    return f'{root}-*{sfx}', nl, tb, uploaded
 
 
-def _copy_unsharded(copy: Copy, d: _Gcs, *, has_hdr: bool) -> tuple[str, int, int]:
+def _copy_unsharded(
+    copy: Copy,
+    d: _Gcs,
+    *,
+    has_hdr: bool,
+    create_only: bool = False,
+    uploaded_receipt: dict[str, object] | None = None,
+) -> tuple[str, int, int, dict[str, object]]:
     hook, bkt, obj, fmt, vt = d
-    tb, nl = 0, 0
+    created_by_us = create_only or not cmn.gcs_object_exists(hook, bkt, obj)
+    uploaded: dict[str, object] = {}
+    tb, nl, wrote = 0, 0, False
     try:
-        with _open_gcs(hook, bkt, obj, 'wb', _MIME[fmt], vt=vt) as w:
-            while chunk := copy.read():
+        first = copy.read()
+        with _open_gcs(
+            hook,
+            bkt,
+            obj,
+            'wb',
+            _MIME[fmt],
+            vt=vt,
+            create_only=created_by_us,
+            receipt=uploaded,
+        ) as w:
+            chunk = first
+            while chunk:
                 if raw := bytes(chunk):
                     tb, nl = tb + len(raw), nl + raw.count(b'\n')
                     w.write(raw)
+                    if not vt:
+                        wrote = True
+                chunk = copy.read()
+        wrote = True
     except Exception:
-        cmn.cleanup_gcs_prefix(hook, bkt, [obj])
+        if uploaded_receipt is not None and uploaded:
+            uploaded_receipt.update(uploaded)
+        if created_by_us and wrote and uploaded:
+            cmn.cleanup_gcs_owned(hook, bkt, uploaded)
         raise
-    return obj, max(0, nl - (1 if has_hdr and nl else 0)), tb
+    if uploaded_receipt is not None and uploaded:
+        uploaded_receipt.update(uploaded)
+    return obj, max(0, nl - (1 if has_hdr and nl else 0)), tb, uploaded
 
 
 def _prep_export(
@@ -684,26 +1459,41 @@ def _prep_export(
     eng: _Eng,
     sf: str | None,
     ov: _Map | None,
-) -> tuple[sql.Composed, bool, bool]:
+    normalize_types: bool = False,
+    *,
+    create_only: bool = False,
+    uploaded_receipt: dict[str, object] | None = None,
+) -> tuple[sql.Composed, bool, bool, dict[str, object], bool]:
     fmt = eng.fmt.value.lower()
     if isinstance(spec, modes.TableSource):
         src = cmn.build_pg_source_sql(None, spec.table, spec.where)
     else:
         src = spec.sql
     specs = cmn.inspect_pg_columns(pg, src)
-    csql = _copy_out_sql(src, specs, eng, fmt)
-    vtmp = eng.via_temp_file if isinstance(eng, modes.CopyStream) else False
+    csql = _copy_out_sql(src, specs, eng, fmt, normalize_types=normalize_types)
+    vtmp = eng.via_temp_file
     jm = fmt == PostgresExportFormat.JSONL.value
-    hhdr = not jm and (
-        eng.include_header if isinstance(eng, modes.CopyStream) else True
-    )
+    hhdr = not jm and eng.include_header
+    schema_uploaded: dict[str, object] = {}
+    schema_created = False
     if sf:
-        sd = cmn.build_bq_schema(specs, schema_overrides=ov, json_mode=jm)
-        raw = json.dumps(sd, indent=2).encode('utf-8')
-        gcs.upload(
-            bucket_name=bkt, object_name=sf, data=raw, mime_type='application/json'
+        schema_created = create_only or not cmn.gcs_object_exists(gcs, bkt, sf)
+        sd = cmn.build_bq_schema(
+            specs, schema_overrides=ov, json_mode=jm, normalize_types=normalize_types
         )
-    return csql, vtmp, hhdr
+        raw = json.dumps(sd, indent=2).encode('utf-8')
+        gen = _upload_file_to_gcs(
+            gcs,
+            bkt,
+            sf,
+            io.BytesIO(raw),
+            mime='application/json',
+            create_only=schema_created,
+        )
+        schema_uploaded[sf] = gen
+        if uploaded_receipt is not None:
+            uploaded_receipt[sf] = gen
+    return csql, vtmp, hhdr, schema_uploaded, schema_created
 
 
 def export_postgres_to_gcs(
@@ -718,6 +1508,9 @@ def export_postgres_to_gcs(
     schema_overrides: _Map | None = None,
     dry_run: bool = False,
     log: cmn.LoggerLike | None = None,
+    normalize_types: bool = False,
+    create_only: bool = False,
+    uploaded_receipt: dict[str, object] | None = None,
 ) -> ExportResult:
     """Export PostgreSQL table or query results to GCS via COPY TO STDOUT."""
     lg: cmn.LoggerLike = log or _logger
@@ -734,19 +1527,52 @@ def export_postgres_to_gcs(
         return ExportResult(u, object_name, fmt, schema_filename, sm)
     pg, gcs = _hooks(pg_hook, gcs_hook)
     bkt, sf, ov = bucket_name, schema_filename, schema_overrides
-    csql, vtmp, hhdr = _prep_export(pg, gcs, source, bkt, engine, sf, ov)
+    csql, vtmp, hhdr, schema_uploaded, schema_created = _prep_export(
+        pg,
+        gcs,
+        source,
+        bkt,
+        engine,
+        sf,
+        ov,
+        normalize_types=normalize_types,
+        create_only=create_only,
+        uploaded_receipt=uploaded_receipt,
+    )
     dest: _Gcs = (gcs, bkt, object_name, fmt, vtmp)
-    with pg.get_conn() as conn, conn.cursor() as cur, cur.copy(csql) as copy:
-        if sh is not None:
-            fobj, nl, tb = _copy_sharded(
-                copy, dest, int(sh * 1024 * 1024), has_hdr=hhdr
-            )
-        else:
-            fobj, nl, tb = _copy_unsharded(copy, dest, has_hdr=hhdr)
-        rows = _rc(cur, nl)
+    try:
+        with pg.get_conn() as conn, conn.cursor() as cur, cur.copy(csql) as copy:
+            if sh is not None:
+                fobj, nl, tb, data_uploaded = _copy_sharded(
+                    copy,
+                    dest,
+                    int(sh * 1024 * 1024),
+                    has_hdr=hhdr,
+                    uploaded_receipt=uploaded_receipt,
+                )
+            else:
+                fobj, nl, tb, data_uploaded = _copy_unsharded(
+                    copy,
+                    dest,
+                    has_hdr=hhdr,
+                    create_only=create_only,
+                    uploaded_receipt=uploaded_receipt,
+                )
+            rows = _rc(cur, nl)
+    except Exception:
+        if schema_created and schema_uploaded:
+            cmn.cleanup_gcs_owned(gcs, bkt, schema_uploaded, log=lg)
+        raise
     s = _sm('export', fmt, t0, rows, tb, tb / (1024 * 1024))
     lg.info(s.to_log_summary())
-    return ExportResult(f'gs://{bkt}/{fobj}', fobj, fmt, sf, s)
+    return ExportResult(
+        f'gs://{bkt}/{fobj}',
+        fobj,
+        fmt,
+        sf,
+        s,
+        uploaded_objects={**schema_uploaded, **data_uploaded},
+    )
 
 
 __all__ = ['ExportResult', 'export_postgres_to_gcs', 'load_gcs_to_postgres']

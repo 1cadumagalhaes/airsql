@@ -26,8 +26,11 @@ wait_for_data = BigQuerySqlSensor(
 | `task_id` | `str` | Yes | Unique task identifier |
 | `sql` | `str` | Yes | SQL query to check condition |
 | `conn_id` | `str` | Yes | BigQuery connection ID |
-| `location` | `str` | No | BigQuery location (default: 'us-central1') |
-| `retries` | `int` | No | Number of retries before failing (default: 1) |
+| `location` | `str` | No | BigQuery location (default: `'us-central1'`) |
+| `deferrable` | `bool` | No | Defer via `BigQueryInsertJobTrigger` with `TimeDeltaTrigger` retry backoff (default: `False`) |
+| `maximum_bytes_billed` | `int` | No | Maximum bytes billed cap on the BigQuery query job |
+| `poke_retries` | `int` | No | Failed pokes before skipping with `AirflowSkipException` (defaults to `retries` or `1`, tracked via task-scoped XCom) |
+| `retries` | `int` | No | Airflow task retries |
 | `poke_interval` | `int` | No | Seconds between checks (default: 60) |
 | `timeout` | `int` | No | Maximum seconds to wait |
 
@@ -132,7 +135,7 @@ sensor = BigQuerySqlSensor(
 ## Integration in DAG
 
 ```python
-from airflow.decorators import dag
+from airflow.sdk import dag
 from airsql.sensors import BigQuerySqlSensor
 from airsql.transfers import BigQueryToPostgresOperator
 
@@ -189,5 +192,21 @@ sensor_regional = BigQuerySqlSensor(
     sql='SELECT COUNT(*) > 0 FROM `project.dataset.table`',
     conn_id='bigquery_default',
     location='us-central1',
+)
+```
+
+## Table Existence Sensor
+
+Use `BigQueryTableExistenceSensor` to wait for a BigQuery table to exist, passing either an AirSQL `Table`, a 3-part `'project.dataset.table'` string, or explicit `project_id`/`dataset_id`/`table_id`:
+
+```python
+from airsql import Table
+from airsql.sensors import BigQueryTableExistenceSensor
+
+wait_for_table = BigQueryTableExistenceSensor(
+    task_id='wait_for_bq_table',
+    table=Table(conn_id='bigquery_default', table_name='my-project.analytics.events'),
+    gcp_conn_id='bigquery_default',
+    deferrable=True,
 )
 ```

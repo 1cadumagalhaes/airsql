@@ -36,34 +36,35 @@ Tables can represent various database objects:
 
 - Regular tables
 - Views
-- Temporary tables
-- Partitioned tables (BigQuery)
+- Temporary tables (`temporary=True`, with `temporary_mode='schema'` using `temp_schema` by default, or `temporary_mode='session'` for session-scoped PostgreSQL temporary tables)
+- Partitioned tables (BigQuery `partition_by`/`partition_type` and PostgreSQL `postgres_partition_by`/`postgres_partition_type`)
 - Sharded tables
+
+Every `Table` also builds an Airflow `Asset` via `.as_asset()` / `.get_asset_uri()` using the unified URI format `airsql://{dialect}/{conn_id}/{fq_table}`.
 
 ### Cross-Database References
 
-One powerful feature is the ability to reference tables from different databases within the same workflow:
+Pass `Table` objects as template variables or `source_table` to reference tables cleanly in SQL and emit Airflow `inlets`/`outlets`:
 
 ```python
-@sql.dataframe
-def analyze_user_behavior(postgres_users, bigquery_events):
+@sql.dataframe(source_conn='postgres_conn')
+def summarize_users(postgres_users):
     return """
-    SELECT 
+    SELECT
         u.id,
-        u.name,
-        COUNT(e.event_id) as event_count
+        u.name
     FROM {{ postgres_users }} u
-    LEFT JOIN {{ bigquery_events }} e ON u.id = e.user_id
-    GROUP BY u.id, u.name
+    WHERE u.active = true
     """
 
 
 # Usage in DAG
-analysis = analyze_user_behavior(
-    postgres_users=Table('postgres_conn', 'public.users'),
-    bigquery_events=Table('bigquery_conn', 'analytics.user_events'),
+summary = summarize_users(
+    postgres_users=Table(conn_id='postgres_conn', table_name='public.users'),
 )
 ```
+
+For moving query results across different connections, use `@sql.extract_and_load`, `@sql.extract_and_merge`, or the GCS-staged [transfer operators](usage/transfers/index.md).
 
 ## Files and Templates
 
@@ -87,7 +88,7 @@ Templates can use variables from:
 
 ```python
 @sql.query(
-    output_table=Table('postgres_conn', 'reports.daily_summary'),
+    output_table=Table(conn_id='postgres_conn', table_name='reports.daily_summary'),
     source_conn='postgres_conn',
     sql_file='queries/daily_report.sql',
     region='us-west',  # Available in template as {{ region }}
@@ -128,7 +129,8 @@ AirSQL provides two ways to create operators:
 
 ```python
 @sql.query(
-    output_table=Table('postgres_conn', 'reports.summary'), source_conn='postgres_conn'
+    output_table=Table(conn_id='postgres_conn', table_name='reports.summary'),
+    source_conn='postgres_conn',
 )
 def create_summary():
     return 'SELECT COUNT(*) as total FROM orders'
@@ -143,7 +145,7 @@ from airsql import Table
 summary_task = SQLQueryOperator(
     task_id='create_summary',
     sql='SELECT COUNT(*) as total FROM orders',
-    output_table=Table('postgres_conn', 'reports.summary'),
+    output_table=Table(conn_id='postgres_conn', table_name='reports.summary'),
     source_conn='postgres_conn',
 )
 ```
@@ -152,13 +154,10 @@ The decorator approach is recommended for most use cases as it provides a cleane
 
 ## Dynamic Task Mapping
 
-AirSQL supports Airflow's dynamic task mapping through the `dynamic_params` parameter:
+TaskFlow-backed decorators (`@sql.dataframe`, `@sql.records`, `@sql.scalar`, `@sql.extract_and_load`, `@sql.extract_and_merge`) support `.expand(...)` directly. Direct operators (such as `SQLQueryOperator`) support `.partial(...).expand(...)` as well as `dynamic_params`:
 
 ```python
-@sql.query(
-    output_table=Table('postgres_conn', 'reports.{{ region }}_summary'),
-    source_conn='postgres_conn',
-)
+@sql.dataframe(source_conn='postgres_conn')
 def regional_summary(region):
     return f"SELECT COUNT(*) as total FROM orders WHERE region = '{region}'"
 
@@ -169,3 +168,13 @@ tasks = regional_summary.expand(region=regions)
 ```
 
 This enables creating multiple task instances dynamically based on input data.
+
+## Security & Execution Model
+
+### SQL Trust Boundary
+
+Raw SQL predicates (`where`, `delete_where`, `update_where`) are trusted DAG-authored SQL fragments rather than end-user inputs. By contrast, `lookback_where` restricts templated date and timestamp macros to an explicit allowlist (`ds`, `prev_ds`, `next_ds`, `yesterday_ds`, `tomorrow_ds`, `ds_nodash`, `prev_ds_nodash`, `next_ds_nodash`, `ts`, `ts_nodash`, `logical_date`, `data_interval_start`, `data_interval_end`, and `macros.ds_add(ds, <offset>)`).
+
+### Cross-Database Memory Considerations
+
+Cross-database `@sql.*` decorators (such as `@sql.extract_and_load` and `@sql.extract_and_merge`) materialize intermediate query results as pandas DataFrames in worker memory. For large datasets, prefer GCS-staged transfer operators (`BigQueryToPostgresOperator` and `PostgresToBigQueryOperator`).

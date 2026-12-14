@@ -1,7 +1,6 @@
 """Table reference model for the AirSQL framework."""
 
 import logging
-import re
 from typing import Any, Literal
 
 from airflow.sdk import Asset
@@ -20,10 +19,26 @@ else:
 _logger = logging.getLogger(__name__)
 _BIGQUERY_CONN_TYPES = frozenset({'google_cloud_platform', 'gcpbigquery', 'bigquery'})
 _POSTGRES_CONN_TYPES = frozenset({'postgres', 'postgresql'})
-_BIGQUERY_TOKENS = frozenset({'bigquery', 'bq', 'gcp'})
-_POSTGRES_TOKENS = frozenset({'postgres', 'postgresql', 'pg'})
 _BQ_THREE_PART = 3
 _BQ_TWO_PART = 2
+
+
+def build_asset_uri(
+    dialect: str,
+    conn_id: str,
+    table_name: str,
+    *,
+    project: str | None = None,
+) -> str:
+    """Build a unified AirSQL Asset URI for a database table."""
+    fq_table = table_name
+    if dialect == 'bigquery' and project:
+        parts = table_name.split('.')
+        if len(parts) == _BQ_THREE_PART:
+            fq_table = f'{project}.{parts[1]}.{parts[2]}'
+        elif len(parts) == _BQ_TWO_PART:
+            fq_table = f'{project}.{table_name}'
+    return f'airsql://{dialect}/{conn_id}/{fq_table}'
 
 
 class Table(BaseModel):
@@ -80,22 +95,40 @@ class Table(BaseModel):
         None,
         description='Schema for temporary PostgreSQL tables',
     )
+    temporary_mode: Literal['schema', 'session'] = Field(
+        default='schema',
+        description='PostgreSQL temporary table mode: schema or session',
+    )
+    db_type: Literal['postgres', 'bigquery'] | None = Field(
+        None,
+        description='Optional explicit dialect override',
+    )
 
     def __str__(self) -> str:
         """Return pure SQL-formatted table reference without I/O."""
         if self.project:
-            return f'`{self.project}.{self.table_name}`'
+            return f'`{self.bigquery_table_id()}`'
         return self.table_name
 
     def __repr__(self) -> str:
         return f"Table(conn_id='{self.conn_id}', table_name='{self.table_name}')"
 
     def split_postgres_name(self) -> tuple[str, str]:
-        """Return (schema, table), defaulting schema to 'public'."""
+        """Return (schema, table), using temp_schema for schema-scoped temp tables."""
+        if self.temporary and self.temp_schema and self.temporary_mode == 'schema':
+            return self.temp_schema, self.table_name.split('.', 1)[-1]
         if '.' in self.table_name:
             schema, table = self.table_name.split('.', 1)
             return schema, table
         return 'public', self.table_name
+
+    def effective_postgres_name(self) -> tuple[str | None, str]:
+        """Return (schema | None, table) for PostgreSQL schema or session temp tables."""
+        if self.temporary and self.temporary_mode == 'session':
+            return None, self.table_name.split('.', 1)[-1]
+        if self.temporary and self.temp_schema:
+            return self.temp_schema, self.table_name.split('.', 1)[-1]
+        return self.split_postgres_name()
 
     def bigquery_table_id(self, default_project: str | None = None) -> str:
         """Resolve BigQuery table ID as project.dataset.table or dataset.table."""
@@ -114,32 +147,23 @@ class Table(BaseModel):
         )
 
     def resolve_dialect(self) -> Literal['postgres', 'bigquery'] | None:
-        """Resolve dialect from Airflow connection type or deterministic conn_id tokens."""
+        """Resolve dialect from explicit db_type override or Airflow connection type."""
+        if self.db_type is not None:
+            return self.db_type
         try:
             conn = BaseHook.get_connection(self.conn_id)
         except _CONN_ERRORS as exc:
             _logger.debug(
-                'Connection lookup failed for %s (%s); falling back to conn_id tokens',
+                'Connection lookup failed for %s (%s); returning None',
                 self.conn_id,
                 exc,
             )
-            return self._dialect_from_conn_id()
+            return None
 
         conn_type = (conn.conn_type or '').lower()
         if conn_type in _BIGQUERY_CONN_TYPES:
             return 'bigquery'
         if conn_type in _POSTGRES_CONN_TYPES:
-            return 'postgres'
-        if conn_type:
-            return None
-        return self._dialect_from_conn_id()
-
-    def _dialect_from_conn_id(self) -> Literal['postgres', 'bigquery'] | None:
-        lower = self.conn_id.lower()
-        tokens = set(re.split(r'[^a-z0-9]+', lower))
-        if 'bigquery' in lower or bool(tokens & _BIGQUERY_TOKENS):
-            return 'bigquery'
-        if 'postgres' in lower or bool(tokens & _POSTGRES_TOKENS):
             return 'postgres'
         return None
 
@@ -159,7 +183,9 @@ class Table(BaseModel):
     ) -> str:
         """Build an Airflow Asset URI for this table."""
         resolved = dialect or self.resolve_dialect() or 'database'
-        return f'airsql://{resolved}/{self.table_name}'
+        return build_asset_uri(
+            resolved, self.conn_id, self.table_name, project=self.project
+        )
 
     def as_asset(self) -> Asset:
         """Return an Airflow Asset representation of this table."""

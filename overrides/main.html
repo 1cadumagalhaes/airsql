@@ -3,6 +3,56 @@
 
 {% block fonts %}{% endblock %}
 
+{% block site_meta %}
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  {% if page.meta and page.meta.description %}
+    <meta name="description" content="{{ page.meta.description | e }}">
+  {% elif config.site_description %}
+    <meta name="description" content="{{ config.site_description | e }}">
+  {% endif %}
+  {% if page.meta and page.meta.author %}
+    <meta name="author" content="{{ page.meta.author | e }}">
+  {% elif config.site_author %}
+    <meta name="author" content="{{ config.site_author | e }}">
+  {% endif %}
+  {% if page.canonical_url %}
+    <link rel="canonical" href="{{ page.canonical_url }}">
+  {% endif %}
+  {% for rss in config.plugins.rss.config %}
+    {% if rss.config.enabled %}
+      {% if rss.config.rss_feed_enabled %}
+        <link rel="alternate" type="application/rss+xml" title="{{ lang.t('rss.created') | e }}" href="{{ rss.config.feeds_filenames.rss_created | url }}">
+        <link rel="alternate" type="application/rss+xml" title="{{ lang.t('rss.updated') | e }}" href="{{ rss.config.feeds_filenames.rss_updated | url }}">
+      {% endif %}
+      {% if rss.config.json_feed_enabled %}
+        <link rel="alternate" type="application/feed+json" title="JSON feed" href="{{ rss.config.feeds_filenames.json_created | url }}">
+        <link rel="alternate" type="application/feed+json" title="JSON feed of updated content" href="{{ rss.config.feeds_filenames.json_updated | url }}">
+      {% endif %}
+    {% endif %}
+  {% endfor %}
+  {% if config.plugins.llmstxt and config.plugins.llmstxt.config.enabled %}
+    <link rel="describedby" href="{{ 'llms.txt' | url }}">
+    {% if page.markdown_url %}
+      <link rel="alternate" type="text/markdown" href="{{ page.markdown_url | url }}">
+    {% endif %}
+  {% endif %}
+  {% if page.previous_page %}
+    <link rel="prev" href="{{ page.previous_page.url | url }}">
+  {% endif %}
+  {% if page.next_page %}
+    <link rel="next" href="{{ page.next_page.url | url }}">
+  {% endif %}
+  {%- set rel = page.url[3:] if (page and page.url and page.url[:3] == 'pt/') else (page.url if page else '') -%}
+  {%- set raw_site = config.site_url or '/' -%}
+  {%- set base_site = raw_site if raw_site[-1:] == '/' else raw_site ~ '/' -%}
+  <link rel="alternate" href="{{ base_site }}pt/{{ rel }}" hreflang="pt">
+  <link rel="alternate" href="{{ base_site }}{{ rel }}" hreflang="en">
+  {% set href = config.theme.favicon | d("assets/images/favicon.png") %}
+  <link rel="icon" href="{{ href | url }}">
+  <meta name="generator" content="{{ generator }}">
+{% endblock %}
+
 {% block extrahead %}
   {% include "partials/og.html" %}
   {% if page and page.url == "" %}

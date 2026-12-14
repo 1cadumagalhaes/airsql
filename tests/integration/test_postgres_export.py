@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import datetime
 import io
 import json
 from typing import TYPE_CHECKING
@@ -10,6 +11,8 @@ from typing import TYPE_CHECKING
 import pytest
 from sqlalchemy import text
 
+from airsql import lookback_where
+from airsql.transfers.gcs_postgres import GCSToPostgresOperator
 from airsql.transfers.postgres_gcs import PostgresToGCSOperator
 
 if TYPE_CHECKING:
@@ -328,3 +331,222 @@ class TestSpecialTypesAndSchema:
         uri = op.execute({})
         assert uri == 'gs://bkt/exports/never.csv'
         assert gcs_store.objects == {}
+
+
+class TestNormalizeTypesAndLookback:
+    """#31: normalize_types=True type normalization, BQ schema, and lookback_where."""
+
+    def test_normalize_types_csv_and_bq_schema(
+        self,
+        pg_engine: Engine,
+        pg_reset: Callable[[], None],
+        gcs_store: FakeGCSStore,
+        fake_gcs_hook: FakeGCSHook,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pg_reset()
+        _patch_gcs(monkeypatch, fake_gcs_hook)
+
+        with pg_engine.begin() as conn:
+            conn.execute(text("CREATE TYPE public.tier_enum AS ENUM ('free', 'pro')"))
+            conn.execute(
+                text("""
+                CREATE TABLE public.norm_events (
+                    id INTEGER PRIMARY KEY,
+                    created_at TIMESTAMP NOT NULL,
+                    amount NUMERIC(12, 4) NOT NULL,
+                    meta JSONB NOT NULL,
+                    uid UUID NOT NULL,
+                    tier public.tier_enum NOT NULL
+                );
+                INSERT INTO public.norm_events VALUES (
+                    1,
+                    '2026-07-01 12:30:45',
+                    123.4500,
+                    '{"role": "admin"}'::jsonb,
+                    '11111111-2222-3333-4444-555555555555',
+                    'pro'
+                );
+            """)
+            )
+
+        op = PostgresToGCSOperator(
+            task_id='export_norm',
+            postgres_conn_id='postgres_default',
+            source_table='public.norm_events',
+            bucket_name='bkt',
+            object_name='exports/norm.csv',
+            schema_filename='exports/norm.schema.json',
+            normalize_types=True,
+            export_format='csv',
+        )
+        op.execute({})
+
+        csv_text = gcs_store.get('bkt', 'exports/norm.csv').decode('utf-8')
+        rows = list(csv.DictReader(io.StringIO(csv_text)))
+        assert len(rows) == 1
+        row = rows[0]
+
+        parsed_ts = datetime.datetime.fromisoformat(row['created_at'])
+        assert parsed_ts.tzinfo is not None
+        assert parsed_ts.astimezone(datetime.UTC) == datetime.datetime(
+            2026, 7, 1, 12, 30, 45, tzinfo=datetime.UTC
+        )
+        assert row['amount'] == '123.45'
+        assert json.loads(row['meta']) == {'role': 'admin'}
+        assert row['uid'] == '11111111-2222-3333-4444-555555555555'
+        assert row['tier'] == 'pro'
+
+        schema_doc = json.loads(
+            gcs_store.get('bkt', 'exports/norm.schema.json').decode('utf-8')
+        )
+        by_name = {f['name']: f for f in schema_doc}
+        assert by_name['id']['type'] == 'INTEGER'
+        assert by_name['created_at']['type'] == 'TIMESTAMP'
+        assert by_name['amount']['type'] == 'FLOAT64'
+        assert by_name['meta']['type'] == 'STRING'
+        assert by_name['uid']['type'] == 'STRING'
+        assert by_name['tier']['type'] == 'STRING'
+
+    def test_lookback_where_filters_seeded_dates(
+        self,
+        pg_engine: Engine,
+        pg_reset: Callable[[], None],
+        gcs_store: FakeGCSStore,
+        fake_gcs_hook: FakeGCSHook,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pg_reset()
+        _patch_gcs(monkeypatch, fake_gcs_hook)
+
+        with pg_engine.begin() as conn:
+            conn.execute(
+                text("""
+                CREATE TABLE public.daily_logs (
+                    id INTEGER PRIMARY KEY,
+                    event_date DATE NOT NULL,
+                    note TEXT NOT NULL
+                );
+                INSERT INTO public.daily_logs VALUES
+                    (1, '2026-07-01', 'too-old'),
+                    (2, '2026-07-07', 'window-start'),
+                    (3, '2026-07-08', 'window-mid'),
+                    (4, '2026-07-10', 'window-end'),
+                    (5, '2026-07-12', 'after-end');
+            """)
+            )
+
+        PostgresToGCSOperator(
+            task_id='export_lookback',
+            postgres_conn_id='postgres_default',
+            source_table='public.daily_logs',
+            where=lookback_where(
+                'event_date',
+                lookback_days=3,
+                end_date='2026-07-10',
+                dialect='postgres',
+            ),
+            bucket_name='bkt',
+            object_name='exports/lookback.csv',
+            export_format='csv',
+        ).execute({})
+
+        csv_text = gcs_store.get('bkt', 'exports/lookback.csv').decode('utf-8')
+        rows = list(csv.DictReader(io.StringIO(csv_text)))
+        assert [(int(r['id']), r['event_date'], r['note']) for r in rows] == [
+            (2, '2026-07-07', 'window-start'),
+            (3, '2026-07-08', 'window-mid'),
+            (4, '2026-07-10', 'window-end'),
+        ]
+
+        PostgresToGCSOperator(
+            task_id='export_date_range',
+            postgres_conn_id='postgres_default',
+            source_table='public.daily_logs',
+            where=lookback_where(
+                'event_date',
+                start_date='2026-07-08',
+                end_date='2026-07-12',
+                dialect='postgres',
+            ),
+            bucket_name='bkt',
+            object_name='exports/range.csv',
+            export_format='csv',
+        ).execute({})
+
+        range_text = gcs_store.get('bkt', 'exports/range.csv').decode('utf-8')
+        range_rows = list(csv.DictReader(io.StringIO(range_text)))
+        assert [int(r['id']) for r in range_rows] == [3, 4, 5]
+
+
+class TestJsonlSpecialCharsRoundTrip:
+    """Wave H4: JSONL export & load round-trip preserving special characters."""
+
+    def test_jsonl_export_and_load_roundtrip_special_characters(
+        self,
+        pg_engine: Engine,
+        pg_reset: Callable[[], None],
+        gcs_store: FakeGCSStore,
+        fake_gcs_hook: FakeGCSHook,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pg_reset()
+        _patch_gcs(monkeypatch, fake_gcs_hook)
+
+        special_rows = [
+            (1, r'C:\Users\test\n'),
+            (2, 'say "hello"'),
+            (3, 'line1\nline2'),
+            (4, 'col1\tcol2'),
+        ]
+        with pg_engine.begin() as conn:
+            conn.execute(
+                text("""
+                CREATE TABLE public.special_src (
+                    id INTEGER PRIMARY KEY,
+                    txt TEXT NOT NULL
+                );
+                CREATE TABLE public.special_dst (
+                    id INTEGER PRIMARY KEY,
+                    txt TEXT NOT NULL
+                );
+            """)
+            )
+            for row_id, txt in special_rows:
+                conn.execute(
+                    text('INSERT INTO public.special_src (id, txt) VALUES (:id, :txt)'),
+                    {'id': row_id, 'txt': txt},
+                )
+
+        PostgresToGCSOperator(
+            task_id='export_special_jsonl',
+            postgres_conn_id='postgres_default',
+            sql='SELECT id, txt FROM public.special_src ORDER BY id',
+            bucket_name='bkt',
+            object_name='exports/special.jsonl',
+            export_format='jsonl',
+        ).execute({})
+
+        exported_lines = (
+            gcs_store
+            .get('bkt', 'exports/special.jsonl')
+            .decode('utf-8')
+            .strip()
+            .splitlines()
+        )
+        parsed = [json.loads(line) for line in exported_lines]
+        assert [(r['id'], r['txt']) for r in parsed] == special_rows
+
+        GCSToPostgresOperator(
+            task_id='load_special_jsonl',
+            target_table_name='public.special_dst',
+            bucket_name='bkt',
+            object_name='exports/special.jsonl',
+            postgres_conn_id='postgres_default',
+        ).execute({})
+
+        with pg_engine.connect() as conn:
+            loaded_rows = conn.execute(
+                text('SELECT id, txt FROM public.special_dst ORDER BY id')
+            ).fetchall()
+        assert loaded_rows == special_rows
