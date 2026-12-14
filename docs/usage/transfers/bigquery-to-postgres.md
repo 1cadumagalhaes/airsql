@@ -47,15 +47,19 @@ transfer = BigQueryToPostgresOperator(
 | `statement_timeout` | `int \| str` | No | PostgreSQL `statement_timeout` for the session |
 | `grant_table_privileges` | `bool` | No | Opt-in grant `ALL` privileges to `PUBLIC` (default: `False`) |
 | `check_source_exists` | `bool` | No | Validate source exists (default: `True`) |
+| `source_table_check_sql` | `str` | No | Custom SQL query used when checking source existence |
 | `auto_detect_json_columns` | `bool` | No | Auto-detect JSON columns and switch Parquet to JSONL (default: `True`) |
 | `postgres_type_overrides` | `Mapping[str, str]` | No | Per-column PostgreSQL type hints used when creating destination tables |
 | `batch_size` | `int` | No | Rows read and loaded per batch by the delegated GCS import (default: `50000`) |
 | `maximum_bytes_billed` | `int` | No | Maximum bytes billed cap for `sql`/`where` BigQuery `EXPORT DATA` jobs |
+| `location` | `str` | No | BigQuery location forwarded to sensor, schema dry-run, and export/extract jobs (resolved: `location` → connection `extra.location` → `'us-central1'`) |
 | `emit_asset` | `bool` | No | Emit Airflow Asset `inlets`/`outlets` (default: `True`) |
 | `cleanup_temp_files` | `bool` | No | Clean up GCS temp files (default: `True`) |
 | `dry_run` | `bool` | No | Simulate without writing (default: `False`) |
 
 *Provide either `source_project_dataset_table` or `sql`. Default type mapping preserves precision: `INT64`/`INTEGER` → `BIGINT`, `NUMERIC`/`BIGNUMERIC` → `NUMERIC`, `DATETIME` → `TIMESTAMP`, and `TIMESTAMP` → `TIMESTAMPTZ`.
+
+**Templated fields (`template_fields`)**: `source_table`, `destination_table`, `gcs_temp_path`, `sql`, `where`, `delete_where`, `update_where`, `source_table_check_sql`.
 
 ## Examples
 

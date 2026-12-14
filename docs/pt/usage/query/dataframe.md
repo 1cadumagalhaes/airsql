@@ -27,6 +27,8 @@ df_task.execute(context)
 | `task_id` | `str` | Sim | Identificador único da task |
 | `sql` | `str` | Sim | Consulta SQL a ser executada |
 | `source_conn` | `str` | Sim | ID de conexão do banco de dados de origem |
+| `location` | `str` | Não | Localização do job no BigQuery (resolução: `Table.location` / `location` → `extra.location` da conexão → `'us-central1'`) |
+| `query_params` | `Mapping[str, Any]` | Não | Parâmetros vinculados passados para a consulta |
 | `dynamic_params` | `dict` | Não | Parâmetros para mapeamento dinâmico de tasks |
 
 ## Uso com Decorator
@@ -49,6 +51,8 @@ df_task = get_active_users()
 |-----------|------|-------------|-----------|
 | `source_conn` | `str` | Não | ID de conexão para consultas simples |
 | `sql_file` | `str` | Não | Caminho para o arquivo SQL |
+| `location` | `str` | Não | Localização do job no BigQuery (resolução: `Table.location` / `location` → `extra.location` da conexão → `'us-central1'`) |
+| `query_params` | `Mapping[str, Any]` | Não | Parâmetros vinculados passados para a consulta |
 | `**template_vars` | `Any` | Não | Variáveis passadas para o template Jinja |
 
 ## Exemplos
@@ -165,5 +169,6 @@ A função decorada retorna um operador do Airflow que, quando executado, retorn
 
 - O parâmetro `source_conn` é obrigatório para consultas sem parâmetros de tabela
 - Ao usar parâmetros de tabela, a conexão é inferida a partir das referências `Table`
+- Em conexões BigQuery, a localização é resolvida na ordem: `Table.location` / `location` → `extra.location` da conexão → `'us-central1'`
 - O DataFrame usa PyArrow como backend de tipos (`dtype backend`) para melhor desempenho
 - Os resultados não são cacheados; cada execução roda a consulta novamente

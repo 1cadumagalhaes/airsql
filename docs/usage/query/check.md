@@ -30,6 +30,11 @@ check_task.execute(context)
 | `source_conn` | `str` | Yes | Connection ID for the database |
 | `retries` | `int` | No | Number of retries (default: 1) |
 | `conn_id` | `str` | No | Alternative connection parameter |
+| `query_params` | `Mapping[str, Any]` | No | Bind parameters forwarded to query execution |
+| `location` | `str` | No | BigQuery job location (resolved: `location` → `hook_params['location']` → `source_table.location` → connection `extra.location` → `'us-central1'`) |
+| `maximum_bytes_billed` | `int` | No | BigQuery maximum bytes billed cap |
+| `lock_timeout` | `int \| str` | No | PostgreSQL session `lock_timeout` |
+| `statement_timeout` | `int \| str` | No | PostgreSQL session `statement_timeout` |
 
 ## Decorator Usage
 
@@ -52,6 +57,11 @@ check_task = check_no_nulls()
 | `conn_id` | `str` | No | Connection ID for the database |
 | `source_conn` | `str` | No | Alternative connection parameter |
 | `sql_file` | `str` | No | Path to SQL file |
+| `query_params` | `Mapping[str, Any]` | No | Bind parameters forwarded to query execution |
+| `location` | `str` | No | BigQuery job location (resolved: `location` → `hook_params['location']` → `source_table.location` → connection `extra.location` → `'us-central1'`) |
+| `maximum_bytes_billed` | `int` | No | BigQuery maximum bytes billed cap |
+| `lock_timeout` | `int \| str` | No | PostgreSQL session `lock_timeout` |
+| `statement_timeout` | `int \| str` | No | PostgreSQL session `statement_timeout` |
 | `**template_vars` | `Any` | No | Variables passed to Jinja template |
 
 ## Examples
@@ -202,6 +212,12 @@ The check passes when:
 The check fails when:
 1. The query returns no rows
 2. Any value in the returned row(s) is falsy (`0`, `NULL`, `FALSE`, empty string)
+
+## Airflow 3 Backends & Template Fields
+
+- **BigQuery (`google_cloud_platform`)**: `SQLCheckOperator` and `@sql.check` natively support `google_cloud_platform` BigQuery connections on Airflow 3 without calling `get_pandas_df`, and forward `location`, `query_params`, and `maximum_bytes_billed`. BigQuery location resolves in order: `location` → `hook_params['location']` → `source_table.location` → Airflow connection `extra.location` → `'us-central1'`.
+- **PostgreSQL**: Supports `lock_timeout` and `statement_timeout` per check session.
+- **`template_fields`**: `sql`, `conn_id`, `database`, `hook_params`, `parameters`, `template_vars`, `query_params`.
 
 ## Retries
 

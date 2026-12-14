@@ -42,19 +42,23 @@ transfer = PostgresToBigQueryOperator(
 | `use_copy` | `bool` | No | Use PostgreSQL `COPY` for streaming (default: `True`) |
 | `use_temp_file` | `bool` | No | Use temp file instead of in-memory streaming (default: `False`) |
 | `check_source_exists` | `bool` | No | Validate source exists before extracting (default: `True`) |
+| `source_table_check_sql` | `str` | No | Custom SQL query used when checking source existence |
 | `write_disposition` | `str` | No | `WRITE_TRUNCATE` or `WRITE_APPEND` (default: `'WRITE_TRUNCATE'`) |
 | `create_disposition` | `str` | No | `CREATE_IF_NEEDED` or `CREATE_NEVER` (default: `'CREATE_IF_NEEDED'`) |
 | `create_if_empty` | `bool` | No | Create empty BigQuery table if 0 rows extracted (default: `False`) |
 | `partition_by` | `str` | No | Partition column for BigQuery |
 | `partition_type` | `str` | No | `DAY`, `HOUR`, `MONTH`, `YEAR` (default: `'DAY'`) |
 | `cluster_fields` | `Sequence[str]` | No | Clustering fields |
-| `dataset_location` | `str` | No | BigQuery dataset location (default: `'us-central1'`) |
+| `dataset_location` | `str \| None` | No | BigQuery dataset and `GCSToBigQueryOperator` load job location (resolved: `dataset_location` / `location` → connection `extra.location` → `'us-central1'`) |
+| `location` | `str \| None` | No | Alias for `dataset_location` (helpful with `MultiTransferOperator` shared defaults) |
 | `normalize_types` | `bool` | No | Normalize `timestamp` → `TIMESTAMP`, `numeric`/`decimal` → `FLOAT64`, `json`/`jsonb` → `STRING` (default: `False`) |
 | `emit_asset` | `bool` | No | Emit Airflow Asset `inlets`/`outlets` (default: `True`) |
 | `cleanup_temp_files` | `bool` | No | Clean up staged GCS files (default: `True`) |
 | `dry_run` | `bool` | No | Simulate without writing (default: `False`) |
 
-*Either `sql` or `source_project_dataset_table` is required.
+*Either `sql` or `source_project_dataset_table` is required. `dataset_location` (or its alias `location`) is resolved (`dataset_location` / `location` → connection `extra.location` → `'us-central1'`) and passed to both dataset creation and the delegated `GCSToBigQueryOperator`.
+
+**Templated fields (`template_fields`)**: `sql`, `where`, `source_project_dataset_table`, `destination_table`, `gcs_temp_path`, `schema_filename`, `source_table_check_sql`, `write_disposition`.
 
 ## Examples
 

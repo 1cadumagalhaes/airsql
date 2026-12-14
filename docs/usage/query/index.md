@@ -21,8 +21,8 @@ AirSQL offers two ways to work with SQL operations:
 | Operation | Description | Output |
 |-----------|-------------|--------|
 | [`@sql.dataframe`](dataframe.md) | Execute SQL and return a pandas DataFrame | DataFrame |
-| `@sql.records` | Execute SQL and return rows (`list[dict]` or `list[tuple]`) without pandas | Records |
-| `@sql.scalar` | Execute SQL and return a single scalar value without pandas | Scalar |
+| [`@sql.records`](records.md) | Execute SQL and return rows (`list[dict]` or `list[tuple]`) without pandas | Records |
+| [`@sql.scalar`](scalar.md) | Execute SQL and return a single scalar value without pandas | Scalar |
 | [`@sql.query`](query.md) | Execute SQL and write results to a table | Table reference |
 | [`@sql.append`](append.md) | Execute SQL and append to existing table | Table reference |
 | [`@sql.replace`](replace.md) | Execute SQL and replace entire table content (`method='replace' \| 'truncate'`) | Table reference |
@@ -47,6 +47,7 @@ Most query operations share these common parameters:
 | `source_table` | `Table \| Sequence[Table]` | Source table(s) for Airflow Asset `inlets` and OpenLineage |
 | `sql_file` | `str` | Path to SQL file (alternative to function return) |
 | `query_params` | `Mapping[str, Any]` | Bind parameters passed to the backend query execution |
+| `location` | `str` | BigQuery dataset/job location (`source_table.location` -> `location` -> connection `extra.location` -> `'us-central1'`) |
 | `lock_timeout` | `int \| str` | PostgreSQL `lock_timeout` |
 | `statement_timeout` | `int \| str` | PostgreSQL `statement_timeout` |
 | `job_timeout_ms` | `int` | BigQuery job timeout in milliseconds |

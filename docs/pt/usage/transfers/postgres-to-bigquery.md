@@ -48,14 +48,17 @@ transfer = PostgresToBigQueryOperator(
 | `partition_by` | `str` | Não | Coluna de particionamento para o BigQuery |
 | `partition_type` | `str` | Não | `DAY`, `HOUR`, `MONTH`, `YEAR` (padrão: `DAY`) |
 | `cluster_fields` | `Sequence[str]` | Não | Campos de clustering |
-| `dataset_location` | `str` | Não | Localização do dataset no BigQuery (padrão: `us-central1`) |
+| `dataset_location` | `str \| None` | Não | Localização do dataset no BigQuery e do job de carga no `GCSToBigQueryOperator` (resolução: `dataset_location` / `location` → `extra.location` da conexão → `'us-central1'`) |
+| `location` | `str \| None` | Não | Alias para `dataset_location` (útil com padrões compartilhados no `MultiTransferOperator`) |
 | `create_if_empty` | `bool` | Não | Criar tabela vazia no BigQuery se a origem estiver vazia (padrão: `False`) |
 | `normalize_types` | `bool` | Não | Normaliza `timestamp`->`TIMESTAMP`, `numeric`/`decimal`->`FLOAT64`, `json`/`jsonb`->`STRING` (padrão: `False`) |
 | `cleanup_temp_files` | `bool` | Não | Limpar arquivos temporários do GCS (padrão: `True`) |
 | `emit_asset` | `bool` | Não | Emitir `inlets`/`outlets` de `Asset` do Airflow (padrão: `True`) |
 | `dry_run` | `bool` | Não | Simular sem gravar (padrão: `False`) |
 
-*É obrigatório informar `sql` ou `source_project_dataset_table`.
+*É obrigatório informar `sql` ou `source_project_dataset_table`. `dataset_location` (ou seu alias `location`) é resolvido (`dataset_location` / `location` → `extra.location` da conexão → `'us-central1'`) e encaminhado tanto à criação do dataset quanto ao `GCSToBigQueryOperator` delegado.
+
+**Campos de template (`template_fields`)**: `sql`, `where`, `source_project_dataset_table`, `destination_table`, `gcs_temp_path`, `schema_filename`, `source_table_check_sql`, `write_disposition`.
 
 ## Exemplos
 

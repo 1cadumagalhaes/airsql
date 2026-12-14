@@ -26,7 +26,7 @@ wait_for_data = BigQuerySqlSensor(
 | `task_id` | `str` | Sim | Identificador único da task |
 | `sql` | `str` | Sim | Consulta SQL para verificar a condição |
 | `conn_id` | `str` | Sim | ID da conexão BigQuery |
-| `location` | `str` | Não | Localização do BigQuery (padrão: `'us-central1'`) |
+| `location` | `str` | Não | Localização do BigQuery (resolução: `location` → `extra.location` da conexão → `'us-central1'`) |
 | `poke_retries` | `int` | Não | Tentativas por task antes de pular a execução (padrão: valor de `retries` ou `1`) |
 | `retries` | `int` | Não | Número de retentativas do operador no Airflow |
 | `deferrable` | `bool` | Não | Executa em modo deferrable com `BigQueryInsertJobTrigger` e backoff via `TimeDeltaTrigger` (padrão: `False`) |
@@ -197,7 +197,7 @@ sensor_regional = BigQuerySqlSensor(
 
 ## BigQueryTableExistenceSensor
 
-Use `BigQueryTableExistenceSensor` para aguardar a criação de uma tabela no BigQuery passando um objeto `Table`, uma string de 3 partes (`project.dataset.table`) ou `project_id`, `dataset_id` e `table_id`:
+Use `BigQueryTableExistenceSensor` para aguardar a criação de uma tabela no BigQuery passando um objeto `Table`, uma string de 3 partes (`project.dataset.table`) ou `project_id`, `dataset_id` e `table_id`. Quando `table` é uma instância de `Table`, `gcp_conn_id` é herdado de `Table.conn_id` salvo sobrescrita explícita:
 
 ```python
 from airsql import Table
@@ -210,7 +210,6 @@ wait_for_table = BigQueryTableExistenceSensor(
         table_name='analytics.user_events',
         project='my-project',
     ),
-    gcp_conn_id='bigquery_default',
     deferrable=True,
 )
 ```

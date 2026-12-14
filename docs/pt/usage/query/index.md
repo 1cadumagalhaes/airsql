@@ -21,8 +21,8 @@ O AirSQL oferece duas formas de trabalhar com operações SQL:
 | Operação | Descrição | Saída |
 |----------|-----------|-------|
 | [`@sql.dataframe`](dataframe.md) | Executar SQL e retornar um DataFrame pandas | DataFrame |
-| `@sql.records` | Executar SQL e retornar lista de registros (`dict` ou tuplas via `as_dict`) | Lista de registros |
-| `@sql.scalar` | Executar SQL e retornar um único valor escalar | Valor escalar |
+| [`@sql.records`](records.md) | Executar SQL e retornar lista de registros (`dict` ou tuplas via `as_dict`) | Lista de registros |
+| [`@sql.scalar`](scalar.md) | Executar SQL e retornar um único valor escalar | Valor escalar |
 | [`@sql.query`](query.md) | Executar SQL e gravar resultados em uma tabela | Referência de tabela |
 | [`@sql.append`](append.md) | Executar SQL e adicionar a uma tabela existente | Referência de tabela |
 | [`@sql.replace`](replace.md) | Executar SQL e substituir todo o conteúdo da tabela (aceita `method='replace' \| 'truncate'`) | Referência de tabela |
@@ -48,6 +48,7 @@ A maioria das operações de consulta compartilha estes parâmetros comuns:
 | `dry_run` | `bool` | Se True, simula sem gravar dados |
 | `pre_truncate` | `bool` | Se True, trunca antes de gravar (quando aplicável) |
 | `query_params` | `Mapping[str, Any]` | Parâmetros bindados para execução segura da consulta |
+| `location` | `str` | Região/location do job no BigQuery (`source_table.location` -> `location` -> `extra.location` da conexão -> `'us-central1'`) |
 | `lock_timeout` | `int \| str` | Timeout de lock no PostgreSQL |
 | `statement_timeout` | `int \| str` | Timeout de execução no PostgreSQL |
 | `job_timeout_ms` | `int` | Timeout de job no BigQuery em milissegundos |

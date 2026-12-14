@@ -28,6 +28,8 @@ nav = [
     { Query = [
       "usage/query/index.md",
       { "Return DataFrame" = "usage/query/dataframe.md" },
+      { "Return Records" = "usage/query/records.md" },
+      { "Return Scalar" = "usage/query/scalar.md" },
       { "Query to Table" = "usage/query/query.md" },
       { "Append to Table" = "usage/query/append.md" },
       { "Replace Table" = "usage/query/replace.md" },
@@ -50,7 +52,8 @@ nav = [
       { "BigQuery to PostgreSQL" = "usage/transfers/bigquery-to-postgres.md" },
       { "PostgreSQL to BigQuery" = "usage/transfers/postgres-to-bigquery.md" },
       { "PostgreSQL to GCS" = "usage/transfers/postgres-to-gcs.md" },
-      { "GCS to PostgreSQL" = "usage/transfers/gcs-to-postgres.md" }
+      { "GCS to PostgreSQL" = "usage/transfers/gcs-to-postgres.md" },
+      { "BigQuery Copy & Load" = "usage/transfers/bigquery-copy-load.md" }
     ]}
   ]},
   { Examples = "examples/index.md" },
@@ -202,6 +205,8 @@ markdown_description = "AirSQL is a decorator-based SQL execution and transfer f
   { "usage/index.md" = "Overview of AirSQL decorators, SQL sensors, and cross-database transfer operators" },
   { "usage/query/index.md" = "Overview of @sql.* decorators with source_conn, output_table, sql_file, and dry_run" },
   { "usage/query/dataframe.md" = "@sql.dataframe (SQLDataFrameOperator) returns a pandas DataFrame from source_conn" },
+  { "usage/query/records.md" = "@sql.records (SQLRecordsOperator) returns list[dict] or list[tuple] from source_conn without pandas" },
+  { "usage/query/scalar.md" = "@sql.scalar (SQLScalarOperator) returns a single scalar value from source_conn without pandas" },
   { "usage/query/query.md" = "@sql.query (SQLQueryOperator) creates or writes output_table with pre_truncate and dry_run_flag" },
   { "usage/query/append.md" = "@sql.append (SQLAppendOperator) inserts query rows into an existing output_table" },
   { "usage/query/replace.md" = "@sql.replace (SQLReplaceOperator) swaps output_table contents while keeping its schema" },
@@ -225,6 +230,7 @@ markdown_description = "AirSQL is a decorator-based SQL execution and transfer f
   { "usage/transfers/postgres-to-bigquery.md" = "PostgresToBigQueryOperator stages PostgreSQL queries in gcs_bucket and loads BigQuery with export_format, dataset_location, and cluster_fields" },
   { "usage/transfers/postgres-to-gcs.md" = "PostgresToGCSOperator streams PostgreSQL queries to bucket/filename as CSV or JSONL via PostgreSQL COPY" },
   { "usage/transfers/gcs-to-postgres.md" = "GCSToPostgresOperator loads bucket_name/object_name CSV, JSONL, or Parquet files into PostgreSQL with conflict_columns and batch_size" },
+  { "usage/transfers/bigquery-copy-load.md" = "BigQueryCopyTableOperator and BigQueryLoadRecordsOperator copy tables and load records or GCS URIs in BigQuery" },
 ]
 "Examples & Reference" = [
   { "examples/index.md" = "End-to-end Airflow 3 DAG examples combining @sql.* decorators, sensors, and transfers" },
