@@ -10,6 +10,7 @@ from airflow.sdk.definitions.xcom_arg import PlainXComArg
 from google.cloud import bigquery
 
 import airsql.transfers.bigquery_ops as bq_ops
+from airsql.enums import PartitionType
 from airsql.table import Table
 from airsql.transfers.bigquery_ops import (
     BigQueryCopyTableOperator,
@@ -193,6 +194,113 @@ class TestBigQueryCopyTableOperator:
                 destination_table='p.d.t',
                 write_disposition='BAD',
             )
+
+    def test_inherits_conn_id_and_location_from_table_with_overrides(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        hook_calls: list[dict[str, Any]] = []
+        client_calls: list[dict[str, Any]] = []
+        client = _OpsBQClient(project='p-default')
+        hook = FakeBigQueryHook(project_id='p-default', location='US', client=client)
+        orig_get_client = hook.get_client
+
+        def _get_client(
+            project_id: str | None = None, location: str | None = None
+        ) -> Any:
+            client_calls.append({'project_id': project_id, 'location': location})
+            return orig_get_client(project_id=project_id, location=location)
+
+        monkeypatch.setattr(hook, 'get_client', _get_client)
+        monkeypatch.setattr(
+            bq_ops, 'BigQueryHook', lambda **kw: hook_calls.append(kw) or hook
+        )
+
+        src_eu = Table(
+            conn_id='bq_src',
+            table_name='p1.d1.s1',
+            location='EU',
+            db_type='bigquery',
+        )
+        dst_tbl = Table(
+            conn_id='bq_dst',
+            table_name='p2.d2.t2',
+            location='europe-west1',
+            db_type='bigquery',
+        )
+
+        # Inherits conn_id and location from destination Table
+        op_dst = BigQueryCopyTableOperator(
+            task_id='inherit_dst',
+            source_tables=src_eu,
+            destination_table=dst_tbl,
+        )
+        assert op_dst.gcp_conn_id == 'bq_dst'
+        assert op_dst.location == 'europe-west1'
+        assert [a.uri for a in op_dst.outlets] == ['airsql://bigquery/bq_dst/p2.d2.t2']
+        op_dst.execute({})
+        assert hook_calls[-1] == {
+            'gcp_conn_id': 'bq_dst',
+            'use_legacy_sql': False,
+            'location': 'europe-west1',
+        }
+        assert client_calls[-1] == {'project_id': None, 'location': 'europe-west1'}
+        assert client.copies[-1][3] == 'europe-west1'
+
+        # String destination inherits conn_id and unique location from source Table
+        op_src = BigQueryCopyTableOperator(
+            task_id='inherit_src',
+            source_tables=[src_eu, 'p1.d1.s2'],
+            destination_table='p2.d2.t3',
+        )
+        assert op_src.gcp_conn_id == 'bq_src'
+        assert op_src.location == 'EU'
+        op_src.execute({})
+        assert client.copies[-1][3] == 'EU'
+
+        # Conflicting source Table locations fall back to hook.location
+        src_us = Table(
+            conn_id='bq_other',
+            table_name='p1.d1.s3',
+            location='US',
+            db_type='bigquery',
+        )
+        op_mixed = BigQueryCopyTableOperator(
+            task_id='mixed_locs',
+            source_tables=[src_eu, src_us],
+            destination_table='p2.d2.t4',
+        )
+        assert op_mixed.location is None
+        with caplog.at_level('WARNING'):
+            BigQueryCopyTableOperator(
+                task_id='mixed_locs_warn',
+                source_tables=[src_eu, src_us],
+                destination_table='p2.d2.t4',
+            )
+        assert 'Conflicting source_tables locations' in caplog.text
+        op_mixed.execute({})
+        assert hook_calls[-1] == {
+            'gcp_conn_id': 'bq_src',
+            'use_legacy_sql': False,
+        }
+        assert client.copies[-1][3] == 'US'
+
+        # Explicit gcp_conn_id and location override Table metadata
+        op_ovr = BigQueryCopyTableOperator(
+            task_id='override_meta',
+            source_tables=src_eu,
+            destination_table=dst_tbl,
+            gcp_conn_id='bq_override',
+            location='asia-east1',
+        )
+        assert op_ovr.gcp_conn_id == 'bq_override'
+        assert op_ovr.location == 'asia-east1'
+        assert [a.uri for a in op_ovr.outlets] == ['airsql://bigquery/bq_dst/p2.d2.t2']
+        op_ovr.execute({})
+        assert hook_calls[-1] == {
+            'gcp_conn_id': 'bq_override',
+            'use_legacy_sql': False,
+            'location': 'asia-east1',
+        }
 
 
 class TestBigQueryLoadRecordsOperator:
@@ -400,3 +508,96 @@ class TestBigQueryLoadRecordsOperator:
         op.records = bad_records
         with pytest.raises(TypeError, match='mapping'):
             op.execute({})
+
+    def test_inherits_table_metadata_and_allows_explicit_overrides(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        hook_calls: list[dict[str, Any]] = []
+        client_calls: list[dict[str, Any]] = []
+        client = _OpsBQClient(project='my-proj')
+        hook = FakeBigQueryHook(project_id='my-proj', location='US', client=client)
+        orig_get_client = hook.get_client
+
+        def _get_client(
+            project_id: str | None = None, location: str | None = None
+        ) -> Any:
+            client_calls.append({'project_id': project_id, 'location': location})
+            return orig_get_client(project_id=project_id, location=location)
+
+        monkeypatch.setattr(hook, 'get_client', _get_client)
+        monkeypatch.setattr(
+            bq_ops, 'BigQueryHook', lambda **kw: hook_calls.append(kw) or hook
+        )
+
+        dst = Table(
+            conn_id='bq_team',
+            table_name='analytics.events',
+            db_type='bigquery',
+            location='EU',
+            schema_fields=[
+                {'name': 'id', 'type': 'INT64', 'mode': 'REQUIRED'},
+                {'name': 'ts', 'type': 'TIMESTAMP'},
+            ],
+            partition_by='ts',
+            partition_type=PartitionType.HOUR,
+            cluster_by=['id'],
+        )
+        op = BigQueryLoadRecordsOperator(
+            task_id='inherit_load',
+            destination_table=dst,
+            records=[{'id': 1, 'ts': '2026-01-01T00:00:00Z'}],
+        )
+        assert op.gcp_conn_id == 'bq_team'
+        assert op.location == 'EU'
+        assert op.partition_by == 'ts'
+        assert op.partition_type == 'HOUR'
+        assert op.cluster_fields == ['id']
+        assert [a.uri for a in op.outlets] == [
+            'airsql://bigquery/bq_team/analytics.events'
+        ]
+
+        op.execute({})
+        assert hook_calls[-1] == {
+            'gcp_conn_id': 'bq_team',
+            'use_legacy_sql': False,
+            'location': 'EU',
+        }
+        assert client_calls[-1] == {'project_id': None, 'location': 'EU'}
+        _, _, cfg, loc = client.json_loads[-1]
+        assert loc == 'EU'
+        assert [f.name for f in cfg.schema] == ['id', 'ts']
+        assert cfg.time_partitioning.field == 'ts'
+        assert cfg.time_partitioning.type_ == 'HOUR'
+        assert cfg.clustering_fields == ['id']
+
+        op_ovr = BigQueryLoadRecordsOperator(
+            task_id='override_load',
+            destination_table=dst,
+            records=[{'id': 2, 'ts': '2026-01-01T01:00:00Z'}],
+            gcp_conn_id='bq_override',
+            location='US',
+            schema_fields=[{'name': 'id', 'type': 'INT64'}],
+            partition_by='other_ts',
+            partition_type='DAY',
+            cluster_fields=[],
+        )
+        assert op_ovr.gcp_conn_id == 'bq_override'
+        assert op_ovr.location == 'US'
+        assert op_ovr.partition_by == 'other_ts'
+        assert op_ovr.partition_type == 'DAY'
+        assert op_ovr.cluster_fields is None
+        assert [a.uri for a in op_ovr.outlets] == [
+            'airsql://bigquery/bq_team/analytics.events'
+        ]
+        op_ovr.execute({})
+        assert hook_calls[-1] == {
+            'gcp_conn_id': 'bq_override',
+            'use_legacy_sql': False,
+            'location': 'US',
+        }
+        _, _, ovr_cfg, ovr_loc = client.json_loads[-1]
+        assert ovr_loc == 'US'
+        assert [f.name for f in ovr_cfg.schema] == ['id']
+        assert ovr_cfg.time_partitioning.field == 'other_ts'
+        assert ovr_cfg.time_partitioning.type_ == 'DAY'
+        assert ovr_cfg.clustering_fields is None
