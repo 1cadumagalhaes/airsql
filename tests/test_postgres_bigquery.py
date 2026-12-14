@@ -930,3 +930,168 @@ class TestPostgresToBigQueryContracts:
         assert hook_deletes == []
         assert store[('staging-bkt', schema_obj)] == b'[{"foreign": 99}]'
         assert generations[schema_obj] == 99
+
+    def test_forwards_dataset_location_and_renders_new_template_fields(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        captured_checks: list[tuple[str, str | None]] = []
+        captured_extract: list[dict[str, Any]] = []
+        captured_load: list[dict[str, Any]] = []
+        gcs_hook = FakeGCSHook()
+
+        class _FakeExt:
+            def __init__(self, **kw: Any) -> None:
+                captured_extract.append(kw)
+                self.schema_filename = kw.get('schema_filename')
+                self.actual_export_format = 'csv'
+                self.last_summary = modes.OperationSummary(
+                    'export', rows_extracted=2, rows_loaded=2, format_used='csv'
+                )
+
+            def execute(self, ctx: Any) -> str:
+                _ = ctx
+                return f'gs://staging-bkt/{captured_extract[-1]["object_name"]}'
+
+        class _FakeGcsBq:
+            def __init__(self, **kw: Any) -> None:
+                captured_load.append(kw)
+
+            def execute(self, ctx: Any) -> None:
+                _ = ctx
+
+        monkeypatch.setattr(
+            cmn,
+            'run_source_sensor',
+            lambda d, ctx, tid, cid, src, chk=None, **kw: captured_checks.append((
+                src,
+                chk,
+            )),
+        )
+        monkeypatch.setattr(cmn, 'ensure_bq_dataset', lambda *a, **kw: None)
+        monkeypatch.setattr(cmn, 'GCSHook', lambda gcp_conn_id: gcs_hook)
+        monkeypatch.setattr(
+            'airsql.transfers.postgres_bigquery.PostgresToGCSOperator', _FakeExt
+        )
+        monkeypatch.setattr(
+            'airsql.transfers.postgres_bigquery.gcs_to_bigquery.GCSToBigQueryOperator',
+            _FakeGcsBq,
+        )
+
+        op = PostgresToBigQueryOperator(
+            task_id='loc_and_tf',
+            postgres_conn_id='postgres_conn',
+            source_project_dataset_table='public.events_{{ ds_nodash }}',
+            destination_project_dataset_table='proj.ds.dst',
+            gcs_bucket='staging-bkt',
+            schema_filename='schemas/events_{{ ds_nodash }}.json',
+            source_table_check_sql="SELECT COUNT(*) > 0 FROM public.events_{{ ds_nodash }} WHERE dt = '{{ ds }}'",
+            dataset_location='EU',
+        )
+        op.render_template_fields({'ds': '2026-01-15', 'ds_nodash': '20260115'})
+        assert op.execute({}) == 'proj.ds.dst'
+        assert captured_checks == [
+            (
+                'SELECT * FROM "public"."events_20260115"',
+                "SELECT COUNT(*) > 0 FROM public.events_20260115 WHERE dt = '2026-01-15'",
+            )
+        ]
+        assert captured_extract[0]['source_table'] == 'public.events_20260115'
+        assert captured_extract[0]['schema_filename'] == 'schemas/events_20260115.json'
+        assert captured_load[0]['location'] == 'EU'
+        assert captured_load[0]['schema_object'] == 'schemas/events_20260115.json'
+
+    def test_dataset_location_connection_fallback_and_location_alias(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ensure_locs: list[str] = []
+        load_locs: list[str | None] = []
+        hook_locs: list[str | None] = [cast('Any', 'EU'), None]
+        gcs_hook = FakeGCSHook()
+
+        class _FakeExt:
+            def __init__(self, **kw: Any) -> None:
+                self._obj = kw['object_name']
+                self.schema_filename = kw.get('schema_filename')
+                self.actual_export_format = 'csv'
+                self.last_summary = modes.OperationSummary(
+                    'export', rows_extracted=1, rows_loaded=1, format_used='csv'
+                )
+
+            def execute(self, ctx: Any) -> str:
+                _ = ctx
+                return f'gs://staging-bkt/{self._obj}'
+
+        class _FakeGcsBq:
+            def __init__(self, **kw: Any) -> None:
+                load_locs.append(kw.get('location'))
+
+            def execute(self, ctx: Any) -> None:
+                _ = ctx
+
+        monkeypatch.setattr(cmn, 'run_source_sensor', lambda *a, **kw: None)
+        monkeypatch.setattr(
+            cmn,
+            'BigQueryHook',
+            lambda **kw: FakeBigQueryHook(
+                gcp_conn_id=kw['gcp_conn_id'],
+                location=cast('str', hook_locs.pop(0)),
+            ),
+        )
+        monkeypatch.setattr(
+            cmn,
+            'ensure_bq_dataset',
+            lambda cid, dst, loc, e_arg=None: ensure_locs.append(loc),
+        )
+        monkeypatch.setattr(cmn, 'GCSHook', lambda gcp_conn_id: gcs_hook)
+        monkeypatch.setattr(
+            'airsql.transfers.postgres_bigquery.PostgresToGCSOperator', _FakeExt
+        )
+        monkeypatch.setattr(
+            'airsql.transfers.postgres_bigquery.gcs_to_bigquery.GCSToBigQueryOperator',
+            _FakeGcsBq,
+        )
+
+        op_conn = PostgresToBigQueryOperator(
+            task_id='default_conn_loc',
+            postgres_conn_id='postgres_conn',
+            source_project_dataset_table='public.events',
+            destination_project_dataset_table='proj.ds.dst',
+            gcs_bucket='staging-bkt',
+        )
+        assert op_conn.execute({}) == 'proj.ds.dst'
+
+        op_fallback = PostgresToBigQueryOperator(
+            task_id='default_us_central1',
+            postgres_conn_id='postgres_conn',
+            source_project_dataset_table='public.events',
+            destination_project_dataset_table='proj.ds.dst',
+            gcs_bucket='staging-bkt',
+        )
+        assert op_fallback.execute({}) == 'proj.ds.dst'
+
+        assert ensure_locs == ['EU', 'us-central1']
+        assert load_locs == ['EU', 'us-central1']
+
+        op_alias = PostgresToBigQueryOperator(
+            task_id='alias_loc',
+            postgres_conn_id='postgres_conn',
+            source_project_dataset_table='public.events',
+            destination_project_dataset_table='proj.ds.dst',
+            gcs_bucket='staging-bkt',
+            location='southamerica-east1',
+        )
+        assert op_alias.dataset_location == 'southamerica-east1'
+        assert op_alias.location == 'southamerica-east1'
+
+        with pytest.raises(
+            ValueError, match='dataset_location and location must match'
+        ):
+            PostgresToBigQueryOperator(
+                task_id='conflict_loc',
+                postgres_conn_id='postgres_conn',
+                source_project_dataset_table='public.events',
+                destination_project_dataset_table='proj.ds.dst',
+                gcs_bucket='staging-bkt',
+                dataset_location='EU',
+                location='US',
+            )

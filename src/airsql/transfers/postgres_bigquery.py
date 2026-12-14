@@ -21,7 +21,16 @@ if TYPE_CHECKING:
     from airflow.sdk import Context
 
 _BQ_FMT = {'csv': 'CSV', 'jsonl': 'NEWLINE_DELIMITED_JSON', 'parquet': 'PARQUET'}
-_TF = ['sql', 'where', 'destination_table', 'gcs_temp_path', 'write_disposition']
+_TF = [
+    'sql',
+    'where',
+    'source_project_dataset_table',
+    'destination_table',
+    'gcs_temp_path',
+    'schema_filename',
+    'source_table_check_sql',
+    'write_disposition',
+]
 _HINT_KEYS = (
     'dag_id',
     'task_id',
@@ -59,6 +68,20 @@ def _validate_init_params(
         raise ValueError('cluster_fields cannot contain empty values')
 
 
+def _resolve_dataset_location(
+    dataset_location: str | None, location: str | None
+) -> str | None:
+    if (
+        dataset_location is not None
+        and location is not None
+        and dataset_location != location
+    ):
+        raise ValueError(
+            'dataset_location and location must match when both are provided'
+        )
+    return dataset_location if dataset_location is not None else location
+
+
 class PostgresToBigQueryOperator(BaseOperator):
     """Transfer data from PostgreSQL to BigQuery via GCS staging."""
 
@@ -93,7 +116,8 @@ class PostgresToBigQueryOperator(BaseOperator):
         partition_by: str | None = None,
         partition_type: str = enums.PartitionType.DAY,
         cluster_fields: Sequence[str] | None = None,
-        dataset_location: str = 'us-central1',
+        dataset_location: str | None = None,
+        location: str | None = None,
         create_if_empty: bool = False,
         dry_run: bool = False,
         normalize_types: bool = False,
@@ -141,7 +165,9 @@ class PostgresToBigQueryOperator(BaseOperator):
         self.partition_by = partition_by
         self.partition_type = pt
         self.cluster_fields = cf
-        self.dataset_location = dataset_location
+        resolved_loc = _resolve_dataset_location(dataset_location, location)
+        self.dataset_location: str | None = resolved_loc
+        self.location: str | None = resolved_loc
         self.create_if_empty = create_if_empty
         self._dry_run = dry_run
         self.normalize_types = normalize_types
@@ -215,8 +241,16 @@ class PostgresToBigQueryOperator(BaseOperator):
             'create_only': True,
         }
 
-    def _load_kwargs(self, obj: str, fmt: str, sch: str | None) -> dict[str, Any]:
+    def _load_kwargs(
+        self,
+        obj: str,
+        fmt: str,
+        sch: str | None,
+        *,
+        location: str | None = None,
+    ) -> dict[str, Any]:
         ad = False if sch else (fmt == 'jsonl')
+        eff_loc = location if location is not None else self.dataset_location
         kw: dict[str, Any] = {
             'task_id': f'{self.task_id}_load',
             'bucket': self.gcs_bucket,
@@ -229,6 +263,8 @@ class PostgresToBigQueryOperator(BaseOperator):
             'create_disposition': self.create_disposition,
             'deferrable': False,
         }
+        if eff_loc is not None:
+            kw['location'] = eff_loc
         if fmt == 'csv':
             kw |= {
                 'skip_leading_rows': 1,
@@ -257,9 +293,17 @@ class PostgresToBigQueryOperator(BaseOperator):
             'cluster_fields': self.cluster_fields,
         }
 
-    def _load_bq(self, ctx: Context, obj: str, fmt: str, sch: str | None) -> None:
+    def _load_bq(
+        self,
+        ctx: Context,
+        obj: str,
+        fmt: str,
+        sch: str | None,
+        *,
+        location: str | None = None,
+    ) -> None:
         gcs_to_bigquery.GCSToBigQueryOperator(
-            **self._load_kwargs(obj, fmt, sch)
+            **self._load_kwargs(obj, fmt, sch, location=location)
         ).execute(ctx)
 
     def _shard_pattern(self, gp: str) -> str:
@@ -322,9 +366,14 @@ class PostgresToBigQueryOperator(BaseOperator):
                 if (emp and self.create_if_empty)
                 else None
             )
-            cmn.ensure_bq_dataset(cid, dst, self.dataset_location, e_arg)
+            eff_loc = (
+                cmn.resolve_bq_location(cid, self.dataset_location) or 'us-central1'
+            )
+            cmn.ensure_bq_dataset(cid, dst, eff_loc, e_arg)
             if not emp:
-                self._load_bq(context, obj, ext.actual_export_format, sch)
+                self._load_bq(
+                    context, obj, ext.actual_export_format, sch, location=eff_loc
+                )
             elif not self.create_if_empty:
                 self.log.info('0 rows extracted; skipping load.')
         finally:
