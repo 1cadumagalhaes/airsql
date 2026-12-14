@@ -1,6 +1,7 @@
 """Airflow operators for the AirSQL framework."""
 
 import inspect
+import logging
 import os
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -12,6 +13,7 @@ from airflow.providers.common.sql.operators.sql import (
     SQLCheckOperator as BaseSQLCheckOperator,
 )
 from airflow.sdk import Asset, BaseOperator
+from airflow.sdk.bases.hook import BaseHook
 
 from airsql import modes
 from airsql._lineage import build_openlineage_facets
@@ -22,6 +24,18 @@ from airsql.table import Table
 if TYPE_CHECKING:
     import pandas as pd
     from airflow.sdk import Context
+
+try:
+    from airflow.sdk.exceptions import AirflowException
+except ImportError:
+    _CONN_ERRORS: tuple[type[Exception], ...] = (RuntimeError, OSError, LookupError)
+else:
+    _ERR_CLS = AirflowException
+    _CONN_ERRORS = (_ERR_CLS, RuntimeError, OSError, LookupError)
+
+_BQ_CONN_TYPES = frozenset({'google_cloud_platform', 'gcpbigquery', 'bigquery'})
+_PG_CONN_TYPES = frozenset({'postgres', 'postgresql'})
+_logger = logging.getLogger(__name__)
 
 AIRFLOW_OPERATOR_KWARGS: frozenset[str] = frozenset(
     inspect.signature(BaseOperator.__init__).parameters
@@ -264,6 +278,39 @@ def collect_inlet_assets(
     return assets
 
 
+def _source_table_location(
+    source_table: Table | Sequence[Table] | None,
+) -> str | None:
+    if source_table is None:
+        return None
+    if isinstance(source_table, Table):
+        return source_table.location
+    locs = {t.location for t in source_table if t.location is not None}
+    if len(locs) > 1:
+        _logger.warning(
+            'Conflicting source_table locations %s; falling back to connection/default location',
+            sorted(locs),
+        )
+        return None
+    return next(iter(locs)) if len(locs) == 1 else None
+
+
+def _check_conn_dialect(
+    conn_id: str | None,
+) -> Literal['bigquery', 'postgres'] | None:
+    if not conn_id:
+        return None
+    try:
+        ct = (BaseHook.get_connection(conn_id).conn_type or '').lower()
+    except _CONN_ERRORS:
+        return None
+    if ct in _BQ_CONN_TYPES:
+        return 'bigquery'
+    if ct in _PG_CONN_TYPES:
+        return 'postgres'
+    return None
+
+
 def _merge_attrs(
     inst: 'SQLMergeOperator | DataFrameMergeOperator',
     cols: Sequence[str],
@@ -293,6 +340,7 @@ class BaseSQLOperator(BaseOperator):
         template_vars: dict[str, Any] | None = None,
         dynamic_params: dict[str, Any] | None = None,
         query_params: Mapping[str, Any] | None = None,
+        location: str | None = None,
         lock_timeout: int | str | None = None,
         statement_timeout: int | str | None = None,
         job_timeout_ms: int | None = None,
@@ -313,6 +361,7 @@ class BaseSQLOperator(BaseOperator):
         self.query_params: dict[str, Any] | None = (
             dict(query_params) if query_params is not None else None
         )
+        self.location = location
         self.lock_timeout = lock_timeout
         self.statement_timeout = statement_timeout
         self.job_timeout_ms = job_timeout_ms
@@ -320,9 +369,14 @@ class BaseSQLOperator(BaseOperator):
         self.maximum_bytes_billed = maximum_bytes_billed
         self.dynamic_params = _attach_dyn(self, extra, dynamic_params)
 
+    def _effective_location(self) -> str | None:
+        return self.location or _source_table_location(self.source_table)
+
     def _resolve_conn_backend(self, conn_id: str) -> Backend:
+        eff_loc = self._effective_location()
         if (
-            self.lock_timeout is None
+            eff_loc is None
+            and self.lock_timeout is None
             and self.statement_timeout is None
             and self.job_timeout_ms is None
             and self.priority is None
@@ -336,6 +390,7 @@ class BaseSQLOperator(BaseOperator):
         )
         return resolve_backend(
             conn_id,
+            location=eff_loc,
             lock_timeout=self.lock_timeout,
             statement_timeout=self.statement_timeout,
             job_timeout_ms=self.job_timeout_ms,
@@ -650,6 +705,12 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         dynamic_params: dict[str, Any] | None = None,
         query_params: Mapping[str, Any] | None = None,
         retries: int = 1,
+        location: str | None = None,
+        lock_timeout: int | str | None = None,
+        statement_timeout: int | str | None = None,
+        job_timeout_ms: int | None = None,
+        priority: Literal['INTERACTIVE', 'BATCH'] | str | None = None,
+        maximum_bytes_billed: int | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         if source_conn and 'conn_id' not in kwargs:
@@ -673,6 +734,12 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         self.query_params: dict[str, Any] | None = (
             dict(query_params) if query_params is not None else None
         )
+        self.location = location
+        self.lock_timeout = lock_timeout
+        self.statement_timeout = statement_timeout
+        self.job_timeout_ms = job_timeout_ms
+        self.priority = priority
+        self.maximum_bytes_billed = maximum_bytes_billed
         self.dynamic_params = _attach_dyn(self, extra, dynamic_params)
 
     def render_template_fields(
@@ -680,8 +747,70 @@ class SQLCheckOperator(BaseSQLCheckOperator):
     ) -> None:
         _render_sql(self, context, jinja_env)
 
+    def _execute_via_backend(self) -> None:
+        if not self.conn_id:
+            raise ValueError(f'conn_id is required for {self.__class__.__name__}.')
+        hook_loc = (
+            self.hook_params.get('location')
+            if isinstance(self.hook_params, Mapping)
+            else None
+        )
+        eff_loc = (
+            self.location
+            or (hook_loc if isinstance(hook_loc, str) else None)
+            or _source_table_location(self.source_table)
+        )
+        prio = (
+            cast("Literal['INTERACTIVE', 'BATCH']", self.priority)
+            if self.priority is not None
+            else None
+        )
+        backend = resolve_backend(
+            self.conn_id,
+            location=eff_loc,
+            lock_timeout=self.lock_timeout,
+            statement_timeout=self.statement_timeout,
+            job_timeout_ms=self.job_timeout_ms,
+            priority=prio,
+            maximum_bytes_billed=self.maximum_bytes_billed,
+        )
+        if (
+            self.query_params is None
+            and self.parameters is not None
+            and not isinstance(self.parameters, Mapping)
+        ):
+            raise TypeError(
+                f'{self.__class__.__name__} backend execution requires mapping '
+                'parameters (dict); positional parameters are not supported.'
+            )
+        params = (
+            self.query_params
+            if self.query_params is not None
+            else (self.parameters if isinstance(self.parameters, Mapping) else None)
+        )
+        rows = cast(
+            'list[tuple[Any, ...]]',
+            backend.read_records(self.sql, params=params, as_dict=False),
+        )
+        records = rows[0] if rows else None
+        self.check_results = self._build_check_results(records)
+        if not records:
+            self._raise_exception(f'The following query returned zero rows: {self.sql}')
+        if not all(records):
+            self._raise_exception(
+                f'Test failed.\nQuery:\n{self.sql}\nResults:\n{records!s}'
+            )
+        self.log.info('Success.')
+
     def execute(self, context: 'Context') -> None:
         self.log.info('Executing SQL data quality check')
+        dialect = _check_conn_dialect(self.conn_id)
+        if dialect == 'bigquery' or (
+            dialect == 'postgres'
+            and (self.lock_timeout is not None or self.statement_timeout is not None)
+        ):
+            self._execute_via_backend()
+            return
         super().execute(context)
 
     def get_openlineage_facets_on_start(self) -> object:
