@@ -498,6 +498,8 @@ class TestJsonlSpecialCharsRoundTrip:
             (2, 'say "hello"'),
             (3, 'line1\nline2'),
             (4, 'col1\tcol2'),
+            (5, 'say "hello"\nline2 😂'),
+            (6, '♥️ çã'),
         ]
         with pg_engine.begin() as conn:
             conn.execute(
@@ -527,15 +529,36 @@ class TestJsonlSpecialCharsRoundTrip:
             export_format='jsonl',
         ).execute({})
 
-        exported_lines = (
-            gcs_store
-            .get('bkt', 'exports/special.jsonl')
-            .decode('utf-8')
-            .strip()
-            .splitlines()
-        )
-        parsed = [json.loads(line) for line in exported_lines]
+        raw = gcs_store.get('bkt', 'exports/special.jsonl')
+        assert raw.count(b'\n') == len(special_rows)
+        assert raw.endswith(b'\n')
+        assert '😂'.encode() in raw
+        assert b'\\ud83d' not in raw
+        assert b'\\ude02' not in raw
+        assert '\ufffd'.encode() not in raw
+        parsed = [json.loads(line) for line in raw.splitlines()]
         assert [(r['id'], r['txt']) for r in parsed] == special_rows
+
+        PostgresToGCSOperator(
+            task_id='export_special_jsonl_sharded',
+            postgres_conn_id='postgres_default',
+            sql='SELECT id, txt FROM public.special_src ORDER BY id',
+            bucket_name='bkt',
+            object_name='exports/special_sharded.jsonl',
+            export_format='jsonl',
+            shard_size_mb=0.00001,
+        ).execute({})
+
+        shards = gcs_store.list_objects('bkt', prefix='exports/special_sharded-')
+        assert len(shards) >= 2
+        shard_payloads = [gcs_store.get('bkt', shard) for shard in shards]
+        assert b''.join(shard_payloads) == raw
+        for shard_raw in shard_payloads:
+            assert shard_raw.endswith(b'\n')
+            assert all(
+                isinstance(json.loads(line), dict)
+                for line in shard_raw.split(b'\n')[:-1]
+            )
 
         GCSToPostgresOperator(
             task_id='load_special_jsonl',
