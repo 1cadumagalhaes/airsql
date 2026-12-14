@@ -155,5 +155,24 @@ jobs:
         name: dist
         path: dist/
 
-    - name: Publish to PyPI
+    - name: Detect PyPI auth mode
+      id: auth
+      env:
+        PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
+      run: |
+        if [ -n "$PYPI_TOKEN" ]; then
+          echo "mode=token" >> "$GITHUB_OUTPUT"
+        else
+          echo "mode=oidc" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Publish to PyPI (API token)
+      if: steps.auth.outputs.mode == 'token'
+      uses: pypa/gh-action-pypi-publish@release/v1
+      with:
+        password: ${{ secrets.PYPI_TOKEN }}
+        attestations: false
+
+    - name: Publish to PyPI (Trusted Publisher OIDC)
+      if: steps.auth.outputs.mode == 'oidc'
       uses: pypa/gh-action-pypi-publish@release/v1
