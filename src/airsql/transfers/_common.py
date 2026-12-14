@@ -265,14 +265,41 @@ def build_bq_schema(
     return out
 
 
+def resolve_bq_location(
+    gcp_conn_id: str, explicit_location: str | None = None
+) -> str | None:
+    if explicit_location is not None:
+        return explicit_location
+    try:
+        return BigQueryHook(gcp_conn_id=gcp_conn_id, use_legacy_sql=False).location
+    except (AirflowException, RuntimeError, OSError, LookupError, ValueError):
+        return None
+
+
 def inspect_bigquery_schema(
-    bq: BigQueryHook | str, *, table: str | None = None, sql_query: str | None = None
+    bq: BigQueryHook | str,
+    *,
+    table: str | None = None,
+    sql_query: str | None = None,
+    location: str | None = None,
 ) -> tuple[dict[str, str], set[str]]:
-    hook = BigQueryHook(gcp_conn_id=bq) if isinstance(bq, str) else bq
-    cli, sch = hook.get_client(), ()
+    hook = (
+        BigQueryHook(
+            gcp_conn_id=bq,
+            use_legacy_sql=False,
+            **({'location': location} if location is not None else {}),
+        )
+        if isinstance(bq, str)
+        else bq
+    )
+    loc = location or getattr(hook, 'location', None)
+    cli = hook.get_client(project_id=hook.project_id, location=loc)
+    sch: Iterable[Any] = ()
     if sql_query:
-        cfg = bigquery.QueryJobConfig(dry_run=True, use_query_cache=False)
-        sch = cli.query(sql_query, job_config=cfg).schema or ()
+        cfg = bigquery.QueryJobConfig(
+            dry_run=True, use_query_cache=False, use_legacy_sql=False
+        )
+        sch = cli.query(sql_query, job_config=cfg, location=loc).schema or ()
     elif table:
         p, d, t = split_bq_table(table, hook.project_id)
         sch = cli.get_table(cli.dataset(d, project=p).table(t)).schema or ()
@@ -463,6 +490,7 @@ def run_source_sensor(
     chk: str | None = None,
     *,
     maximum_bytes_billed: int | None = None,
+    location: str | None = None,
 ) -> None:
     q = chk or sql.SQL('SELECT 1 FROM ({}) AS _q LIMIT 1').format(
         raw_sql(src)
@@ -476,6 +504,8 @@ def run_source_sensor(
     kw: dict[str, Any] = {'retries': 1, 'poke_interval': 30, 'timeout': 300}
     if is_b and maximum_bytes_billed is not None:
         kw['maximum_bytes_billed'] = maximum_bytes_billed
+    if is_b and location is not None:
+        kw['location'] = location
     cls(task_id=f'{tid}_source_check', conn_id=cid, sql=q, **kw).execute(ctx)
 
 
@@ -505,6 +535,7 @@ __all__ = [
     'quote_bq_table',
     'quote_pg_table',
     'raw_sql',
+    'resolve_bq_location',
     'resolve_gcs_objects',
     'run_source_sensor',
     'sanitize_gcs_segment',

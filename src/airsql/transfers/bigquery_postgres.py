@@ -42,6 +42,8 @@ _TF = [
     'sql',
     'where',
     'delete_where',
+    'update_where',
+    'source_table_check_sql',
 ]
 _GCS_BUCKET_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,220}[A-Za-z0-9])?$')
 _FORBIDDEN_OPTION_CHARS = frozenset({"'", '"', '`', ';', '\\', '\n', '\r', '\t', '\0'})
@@ -188,6 +190,7 @@ class BigQueryToPostgresOperator(BaseOperator):
         dry_run: bool = False,
         batch_size: int | None = 50_000,
         maximum_bytes_billed: int | None = None,
+        location: str | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         super().__init__(**kwargs)
@@ -240,6 +243,7 @@ class BigQueryToPostgresOperator(BaseOperator):
         self._dry_run = dry_run
         self.batch_size: int = batch_size or 50_000
         self.maximum_bytes_billed = maximum_bytes_billed
+        self.location = location
         self._render_hints: dict[str, Any] = {}
         self._init_assets(emit_asset)
 
@@ -328,11 +332,15 @@ class BigQueryToPostgresOperator(BaseOperator):
             fmt,
         )
 
-    def _prep_export(self, context: Context) -> tuple[dict[str, str], str, str, str]:
+    def _prep_export(
+        self, context: Context, *, location: str | None = None
+    ) -> tuple[dict[str, str], str, str, str]:
         has_f = bool(self.sql or self.where)
         st = None if has_f else self.source_table
         sq = self._get_source_query() if has_f else None
-        sch, jc = cmn.inspect_bigquery_schema(self.gcp_conn_id, table=st, sql_query=sq)
+        sch, jc = cmn.inspect_bigquery_schema(
+            self.gcp_conn_id, table=st, sql_query=sq, location=location
+        )
         fmt = self.export_format
         if self.auto_detect_json_columns and fmt == 'parquet' and jc:
             self.log.info('Detected JSON columns %s; switching to JSONL', jc)
@@ -342,7 +350,9 @@ class BigQueryToPostgresOperator(BaseOperator):
         wp = f'{b}-*.{e}' if d else f'{path}-*.data'
         return sch, fmt, path, (path if '*' in path else wp)
 
-    def _extract_to_gcs(self, context: Context, fmt: str, uri: str) -> None:
+    def _extract_to_gcs(
+        self, context: Context, fmt: str, uri: str, *, location: str | None = None
+    ) -> None:
         eid = f'{self.task_id}_extract'
         if self.sql or self.where:
             q = _build_export_data_sql(
@@ -358,6 +368,7 @@ class BigQueryToPostgresOperator(BaseOperator):
                 task_id=eid,
                 configuration={'query': query_cfg},
                 gcp_conn_id=self.gcp_conn_id,
+                location=location,
                 deferrable=False,
             ).execute(context)
             return
@@ -368,6 +379,7 @@ class BigQueryToPostgresOperator(BaseOperator):
             gcp_conn_id=self.gcp_conn_id,
             export_format=_EXTRACT_FMT[fmt],
             print_header=(fmt == 'csv'),
+            location=location,
             deferrable=False,
         ).execute(context)
 
@@ -393,6 +405,7 @@ class BigQueryToPostgresOperator(BaseOperator):
         if self._dry_run:
             self.log.info('[DRY RUN] BQ -> %s', dst)
             return dst
+        eff_loc = cmn.resolve_bq_location(cid, self.location)
         if self.check_source_exists:
             cmn.run_source_sensor(
                 'bigquery',
@@ -402,8 +415,9 @@ class BigQueryToPostgresOperator(BaseOperator):
                 self._get_source_query(),
                 self.source_table_check_sql,
                 maximum_bytes_billed=self.maximum_bytes_billed,
+                location=eff_loc,
             )
-        bq_schema, fmt, _, out = self._prep_export(context)
+        bq_schema, fmt, _, out = self._prep_export(context, location=eff_loc)
         fmt_tok = (
             _EXPORT_SQL_FMT[fmt] if (self.sql or self.where) else _EXTRACT_FMT[fmt]
         )
@@ -418,7 +432,7 @@ class BigQueryToPostgresOperator(BaseOperator):
             )
         owned: dict[str, object] = {}
         try:
-            self._extract_to_gcs(context, fmt, uri)
+            self._extract_to_gcs(context, fmt, uri, location=eff_loc)
             listed_prefix = cmn.snapshot_gcs_objects(gcs_hook, bkt, prefix_pat)
             if pre_existing or any(name in pre_existing for name in listed_prefix):
                 raise ValueError(

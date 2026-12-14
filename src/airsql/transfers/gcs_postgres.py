@@ -16,7 +16,13 @@ if TYPE_CHECKING:
 
     from airflow.sdk import Context
 
-_TF = ['target_table_name', 'bucket_name', 'object_name', 'delete_where']
+_TF = [
+    'target_table_name',
+    'bucket_name',
+    'object_name',
+    'delete_where',
+    'update_where',
+]
 
 
 def _upsert(op: GCSToPostgresOperator) -> modes.LoadUpsert:

@@ -1146,3 +1146,46 @@ class TestGCSToPostgresExecution:
         assert fb_summary.rows_loaded == 1
         fb_data = b''.join(pg_fb.copy_in_data)
         assert b'"007","a"\n' in fb_data
+
+    def test_renders_templated_update_where_before_execute(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        captured_strategies: list[modes.LoadStrategy] = []
+
+        def _fake_load(
+            pg: Any,
+            gcs: Any,
+            tbl: str,
+            bkt: str,
+            obj: Any,
+            strat: modes.LoadStrategy,
+            tc: Any,
+            bsz: int,
+            gp: bool,
+            lto: Any,
+            sto: Any,
+            *,
+            log: Any = None,
+        ) -> modes.OperationSummary:
+            _ = (pg, gcs, tbl, bkt, obj, tc, bsz, gp, lto, sto, log)
+            captured_strategies.append(strat)
+            return modes.OperationSummary('load', rows_loaded=1, format_used='parquet')
+
+        monkeypatch.setattr(
+            'airsql.transfers.gcs_postgres.load_gcs_to_postgres', _fake_load
+        )
+        op = GCSToPostgresOperator(
+            task_id='tmpl_update_where',
+            target_table_name='public.dst',
+            bucket_name='my-bucket',
+            object_name='data.parquet',
+            postgres_conn_id='postgres_conn',
+            conflict_columns=['id'],
+            update_where="EXCLUDED.dt >= '{{ ds }}'",
+        )
+        assert 'update_where' in op.template_fields
+        op.render_template_fields({'ds': '2026-01-15'})
+        assert op.update_where == "EXCLUDED.dt >= '2026-01-15'"
+        assert op.execute({}) == 'public.dst'
+        assert isinstance(captured_strategies[0], modes.LoadUpsert)
+        assert captured_strategies[0].update_where == "EXCLUDED.dt >= '2026-01-15'"
