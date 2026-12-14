@@ -20,8 +20,8 @@ Transfer operators handle ETL workflows with built-in validation, automatic form
 | [`PostgresToGCSOperator`](postgres-to-gcs.md) | PostgreSQL | GCS | Export to files |
 | [`GCSToPostgresOperator`](gcs-to-postgres.md) | GCS | PostgreSQL | Import from files |
 | `MultiTransferOperator` | Mixed | Mixed | Batch heterogeneous transfers in one task |
-| `BigQueryCopyTableOperator` | BigQuery | BigQuery | Direct BigQuery-to-BigQuery table copy |
-| `BigQueryLoadRecordsOperator` | Records / GCS | BigQuery | Load Python records or GCS URIs into BigQuery |
+| [`BigQueryCopyTableOperator`](bigquery-copy-load.md) | BigQuery | BigQuery | Direct BigQuery-to-BigQuery table copy |
+| [`BigQueryLoadRecordsOperator`](bigquery-copy-load.md) | Records / GCS | BigQuery | Load Python records or GCS URIs into BigQuery |
 
 ## Quick Example
 

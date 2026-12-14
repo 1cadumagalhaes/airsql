@@ -19,8 +19,8 @@ Os operadores de transferência lidam com fluxos de ETL com validação integrad
 | [`PostgresToBigQueryOperator`](postgres-to-bigquery.md) | PostgreSQL | BigQuery | Transferência via GCS |
 | [`PostgresToGCSOperator`](postgres-to-gcs.md) | PostgreSQL | GCS | Exportação para arquivos |
 | [`GCSToPostgresOperator`](gcs-to-postgres.md) | GCS | PostgreSQL | Importação de arquivos |
-| `BigQueryCopyTableOperator` | BigQuery | BigQuery | Cópia direta de tabelas no BigQuery |
-| `BigQueryLoadRecordsOperator` | Registros / GCS | BigQuery | Carga de registros em memória ou URIs do GCS |
+| [`BigQueryCopyTableOperator`](bigquery-copy-load.md) | BigQuery | BigQuery | Cópia direta de tabelas no BigQuery |
+| [`BigQueryLoadRecordsOperator`](bigquery-copy-load.md) | Registros / GCS | BigQuery | Carga de registros em memória ou URIs do GCS |
 | `MultiTransferOperator` | Múltiplas | Múltiplas | Executa um lote heterogêneo de transferências em uma task |
 
 ## Exemplo Rápido

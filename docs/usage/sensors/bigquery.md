@@ -26,7 +26,7 @@ wait_for_data = BigQuerySqlSensor(
 | `task_id` | `str` | Yes | Unique task identifier |
 | `sql` | `str` | Yes | SQL query to check condition |
 | `conn_id` | `str` | Yes | BigQuery connection ID |
-| `location` | `str` | No | BigQuery location (default: `'us-central1'`) |
+| `location` | `str` | No | BigQuery location (resolved: `location` → connection `extra.location` → `'us-central1'`) |
 | `deferrable` | `bool` | No | Defer via `BigQueryInsertJobTrigger` with `TimeDeltaTrigger` retry backoff (default: `False`) |
 | `maximum_bytes_billed` | `int` | No | Maximum bytes billed cap on the BigQuery query job |
 | `poke_retries` | `int` | No | Failed pokes before skipping with `AirflowSkipException` (defaults to `retries` or `1`, tracked via task-scoped XCom) |
@@ -197,7 +197,7 @@ sensor_regional = BigQuerySqlSensor(
 
 ## Table Existence Sensor
 
-Use `BigQueryTableExistenceSensor` to wait for a BigQuery table to exist, passing either an AirSQL `Table`, a 3-part `'project.dataset.table'` string, or explicit `project_id`/`dataset_id`/`table_id`:
+Use `BigQueryTableExistenceSensor` to wait for a BigQuery table to exist, passing either an AirSQL `Table`, a 3-part `'project.dataset.table'` string, or explicit `project_id`/`dataset_id`/`table_id`. When `table` is a `Table` instance, `gcp_conn_id` is inherited from `Table.conn_id` unless explicitly overridden:
 
 ```python
 from airsql import Table
@@ -205,8 +205,11 @@ from airsql.sensors import BigQueryTableExistenceSensor
 
 wait_for_table = BigQueryTableExistenceSensor(
     task_id='wait_for_bq_table',
-    table=Table(conn_id='bigquery_default', table_name='my-project.analytics.events'),
-    gcp_conn_id='bigquery_default',
+    table=Table(
+        conn_id='bigquery_default',
+        table_name='analytics.events',
+        project='my-project',
+    ),
     deferrable=True,
 )
 ```

@@ -30,6 +30,11 @@ check_task.execute(context)
 | `source_conn` | `str` | Sim | ID de conexão do banco de dados |
 | `retries` | `int` | Não | Número de tentativas (padrão: 1) |
 | `conn_id` | `str` | Não | Parâmetro alternativo de conexão |
+| `query_params` | `Mapping[str, Any]` | Não | Parâmetros vinculados encaminhados à execução da consulta |
+| `location` | `str` | Não | Localização do job no BigQuery (resolução: `location` → `hook_params['location']` → `source_table.location` → `extra.location` da conexão → `'us-central1'`) |
+| `maximum_bytes_billed` | `int` | Não | Limite máximo de bytes faturados no BigQuery |
+| `lock_timeout` | `int \| str` | Não | `lock_timeout` da sessão no PostgreSQL |
+| `statement_timeout` | `int \| str` | Não | `statement_timeout` da sessão no PostgreSQL |
 
 ## Uso com Decorator
 
@@ -52,6 +57,11 @@ check_task = check_no_nulls()
 | `conn_id` | `str` | Não | ID de conexão do banco de dados |
 | `source_conn` | `str` | Não | Parâmetro alternativo de conexão |
 | `sql_file` | `str` | Não | Caminho para o arquivo SQL |
+| `query_params` | `Mapping[str, Any]` | Não | Parâmetros vinculados encaminhados à execução da consulta |
+| `location` | `str` | Não | Localização do job no BigQuery (resolução: `location` → `hook_params['location']` → `source_table.location` → `extra.location` da conexão → `'us-central1'`) |
+| `maximum_bytes_billed` | `int` | Não | Limite máximo de bytes faturados no BigQuery |
+| `lock_timeout` | `int \| str` | Não | `lock_timeout` da sessão no PostgreSQL |
+| `statement_timeout` | `int \| str` | Não | `statement_timeout` da sessão no PostgreSQL |
 | `**template_vars` | `Any` | Não | Variáveis passadas para o template Jinja |
 
 ## Exemplos
@@ -202,6 +212,12 @@ A verificação passa quando:
 A verificação falha quando:
 1. A consulta não retorna nenhuma linha
 2. Qualquer valor na(s) linha(s) retornada(s) é falso (`0`, `NULL`, `FALSE`, string vazia)
+
+## Backends Airflow 3 e Campos de Template
+
+- **BigQuery (`google_cloud_platform`)**: `SQLCheckOperator` e `@sql.check` suportam nativamente conexões `google_cloud_platform` do BigQuery no Airflow 3 sem chamar `get_pandas_df`, encaminhando `location`, `query_params` e `maximum_bytes_billed`. A localização do BigQuery é resolvida na ordem: `location` → `hook_params['location']` → `source_table.location` → `extra.location` da conexão → `'us-central1'`.
+- **PostgreSQL**: Suporta `lock_timeout` e `statement_timeout` por sessão de verificação.
+- **`template_fields`**: `sql`, `conn_id`, `database`, `hook_params`, `parameters`, `template_vars`, `query_params`.
 
 ## Retries
 

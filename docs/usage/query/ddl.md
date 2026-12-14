@@ -30,6 +30,9 @@ ddl_task = create_view()
 | `source_conn` | `str` | Yes | Connection ID for the database |
 | `output_table` | `Table` | No | Optional table for lineage tracking |
 | `sql_file` | `str` | No | Path to SQL file |
+| `location` | `str` | No | BigQuery job location (resolved: `Table.location` / `location` → connection `extra.location` → `'us-central1'`) |
+| `query_params` | `Mapping[str, Any]` | No | Bind parameters for DDL statements |
+| `dry_run` | `bool` | No | Simulate execution without applying DDL |
 | `**template_vars` | `Any` | No | Variables passed to Jinja template |
 
 ## Examples
@@ -192,6 +195,7 @@ task = create_partition(date_value='{{ ds }}')
 - No result validation is performed
 - Use caution with DROP and ALTER statements
 - Consider wrapping in transactions where supported
+- For BigQuery connections, location resolves in order: `Table.location` / `location` → Airflow connection `extra.location` → `'us-central1'`
 
 ## Related Operations
 

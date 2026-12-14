@@ -30,6 +30,9 @@ ddl_task = create_view()
 | `source_conn` | `str` | Sim | ID de conexão do banco de dados |
 | `output_table` | `Table` | Não | Tabela opcional para rastreamento de linhagem |
 | `sql_file` | `str` | Não | Caminho para o arquivo SQL |
+| `location` | `str` | Não | Localização do job no BigQuery (resolução: `Table.location` / `location` → `extra.location` da conexão → `'us-central1'`) |
+| `query_params` | `Mapping[str, Any]` | Não | Parâmetros vinculados para instruções DDL |
+| `dry_run` | `bool` | Não | Simula a execução sem aplicar o DDL |
 | `**template_vars` | `Any` | Não | Variáveis passadas para o template Jinja |
 
 ## Exemplos
@@ -192,6 +195,7 @@ task = create_partition(date_value='{{ ds }}')
 - Nenhuma validação de resultado é realizada
 - Tenha cuidado com instruções `DROP` e `ALTER`
 - Considere encapsular em transações quando houver suporte
+- Em conexões BigQuery, a localização é resolvida na ordem: `Table.location` / `location` → `extra.location` da conexão → `'us-central1'`
 
 ## Operações Relacionadas
 

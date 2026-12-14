@@ -51,12 +51,15 @@ transfer = BigQueryToPostgresOperator(
 | `auto_detect_json_columns` | `bool` | Não | Detectar colunas JSON automaticamente (padrão: `True`) |
 | `postgres_type_overrides` | `Mapping[str, str]` | Não | Dicas de tipo PostgreSQL por coluna usadas ao criar tabelas de destino |
 | `maximum_bytes_billed` | `int` | Não | Limite máximo de bytes faturados no BigQuery |
+| `location` | `str` | Não | Localização no BigQuery encaminhada ao sensor, dry-run de schema e jobs de extração/exportação (resolução: `location` → `extra.location` da conexão → `'us-central1'`) |
 | `batch_size` | `int` | Não | Linhas lidas e carregadas por lote pela importação delegada do GCS (padrão: `50000`) |
 | `cleanup_temp_files` | `bool` | Não | Limpar arquivos temporários do GCS (padrão: `True`) |
 | `emit_asset` | `bool` | Não | Emitir `inlets`/`outlets` de `Asset` do Airflow (padrão: `True`) |
 | `dry_run` | `bool` | Não | Simular sem gravar (padrão: `False`) |
 
 *Informe `source_project_dataset_table` ou `sql`.
+
+**Campos de template (`template_fields`)**: `source_table`, `destination_table`, `gcs_temp_path`, `sql`, `where`, `delete_where`, `update_where`, `source_table_check_sql`.
 
 ## Exemplos
 

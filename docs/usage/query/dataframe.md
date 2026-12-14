@@ -27,6 +27,8 @@ df_task.execute(context)
 | `task_id` | `str` | Yes | Unique task identifier |
 | `sql` | `str` | Yes | SQL query to execute |
 | `source_conn` | `str` | Yes | Connection ID for the source database |
+| `location` | `str` | No | BigQuery job location (resolved: `Table.location` / `location` → connection `extra.location` → `'us-central1'`) |
+| `query_params` | `Mapping[str, Any]` | No | Bind parameters passed to the query |
 | `dynamic_params` | `dict` | No | Parameters for dynamic task mapping |
 
 ## Decorator Usage
@@ -49,6 +51,8 @@ df_task = get_active_users()
 |-----------|------|----------|-------------|
 | `source_conn` | `str` | No | Connection ID for simple queries |
 | `sql_file` | `str` | No | Path to SQL file |
+| `location` | `str` | No | BigQuery job location (resolved: `Table.location` / `location` → connection `extra.location` → `'us-central1'`) |
+| `query_params` | `Mapping[str, Any]` | No | Bind parameters passed to the query |
 | `**template_vars` | `Any` | No | Variables passed to Jinja template |
 
 ## Examples
@@ -165,5 +169,6 @@ The decorated function returns an Airflow operator that, when executed, returns 
 
 - The `source_conn` parameter is required for queries without table parameters
 - When using table parameters, the connection is inferred from the `Table` references
+- For BigQuery connections, location resolves in order: `Table.location` / `location` → Airflow connection `extra.location` → `'us-central1'`
 - The DataFrame uses PyArrow as the dtype backend for better performance
 - Results are not cached; each execution runs the query fresh
