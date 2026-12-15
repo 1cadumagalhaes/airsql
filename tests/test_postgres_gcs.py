@@ -22,7 +22,7 @@ from airsql import modes
 from airsql import transfers as transfers_pkg
 from airsql.enums import PostgresExportFormat
 from airsql.transfers import _common as cmn
-from airsql.transfers import _predicates
+from airsql.transfers import _pg_copy, _predicates
 from airsql.transfers._pg_copy import (
     _copy_unsharded,
     _open_gcs,
@@ -1086,7 +1086,7 @@ class TestPostgresToGCSContracts:
         assert op_midfail.last_uploaded_objects == {'exports/fresh.schema.json': 41}
         assert sch_deletes == [('exports/fresh.schema.json', 41)]
 
-    def test_open_gcs_real_blob_writer_falls_back_to_upload_and_delete_requires_blob_delete(
+    def test_open_gcs_temp_file_path_uploads_and_delete_requires_blob_delete(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         anon_client = GCSClient.create_anonymous_client()
@@ -1120,7 +1120,7 @@ class TestPostgresToGCSContracts:
             'exports/bw.csv',
             'wb',
             'text/csv',
-            vt=False,
+            vt=True,
             create_only=True,
             receipt=receipt,
         ) as w:
@@ -1175,3 +1175,60 @@ class TestPostgresToGCSContracts:
         assert blob_deletes == []
         assert 'generation-matched delete unavailable' in caplog.text
         assert 'missing generation precondition' in caplog.text
+
+    def test_open_gcs_streams_without_local_temp_file_and_records_generation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A receipt must not disable direct BlobWriter streaming.
+
+        0.19.0 fell back to a temp file on pod disk whenever the caller asked for
+        a receipt, so a 1.2 GB export filled ephemeral storage and the pod was
+        evicted. Streaming must stay direct and the receipt must still carry a
+        real generation, recovered after the writer closes.
+        """
+        anon_client = GCSClient.create_anonymous_client()
+        real_blob = anon_client.bucket('my-bucket').blob('exports/email_event.csv')
+        real_blob._properties.pop('generation', None)
+        reloads: list[str] = []
+
+        def _fake_reload(*args: Any, **kwargs: Any) -> None:
+            reloads.append('reload')
+            real_blob._properties['generation'] = '888'
+
+        monkeypatch.setattr(real_blob, 'reload', _fake_reload)
+        monkeypatch.setattr(
+            BlobWriter, '_upload_chunks_from_buffer', lambda self, n: None
+        )
+        monkeypatch.setattr(
+            _pg_copy,
+            'tempfile',
+            SimpleNamespace(
+                NamedTemporaryFile=lambda **kw: pytest.fail(
+                    'streaming upload must not touch local disk'
+                )
+            ),
+        )
+
+        real_bucket = SimpleNamespace(blob=lambda o: real_blob)
+        bw_hook = SimpleNamespace(
+            get_conn=lambda: SimpleNamespace(bucket=lambda b: real_bucket),
+            upload=lambda **kw: pytest.fail('hook.upload must not be called'),
+        )
+
+        receipt: dict[str, object] = {}
+        with _open_gcs(
+            cast('Any', bw_hook),
+            'my-bucket',
+            'exports/email_event.csv',
+            'wb',
+            'text/csv',
+            vt=False,
+            create_only=True,
+            receipt=receipt,
+        ) as w:
+            assert isinstance(w, BlobWriter)
+            assert cast('Any', w)._upload_kwargs['if_generation_match'] == 0
+            w.write(b'id,payload\n1,large\n')
+
+        assert reloads == ['reload']
+        assert receipt == {'exports/email_event.csv': 888}

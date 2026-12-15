@@ -26,8 +26,7 @@ import pyarrow.csv as pacsv
 import pyarrow.parquet as pq
 from airflow.providers.google.cloud.hooks.gcs import GCSHook
 from airflow.providers.postgres.hooks.postgres import PostgresHook
-from google.api_core.exceptions import PreconditionFailed
-from google.cloud.storage.fileio import BlobWriter
+from google.api_core.exceptions import NotFound, PreconditionFailed
 from psycopg.sql import SQL, Identifier, Literal
 from pyarrow import types as pt
 
@@ -200,18 +199,25 @@ def _open_blob_stream(
     return (blob, cast('IO[bytes]', s)) if isinstance(s, io.IOBase) else None
 
 
-def _is_blob_writer(stream: object) -> bool:
-    return isinstance(stream, BlobWriter) or type(stream).__name__ == 'BlobWriter'
+def _blob_generation(blob: object) -> object:
+    """Return the blob's generation, recovering it after a streamed upload.
 
-
-def _close_unused_stream(stream: object) -> None:
-    term = getattr(stream, 'terminate', None)
-    if callable(term):
-        term()
-        return
-    close_fn = getattr(stream, 'close', None)
-    if callable(close_fn):
-        close_fn()
+    ``BlobWriter.close()`` finalizes the resumable upload without refreshing the
+    blob properties, so ``blob.generation`` stays unset. The receipt needs the
+    real generation to delete the object with a generation precondition, so
+    reload the metadata once the stream is closed.
+    """
+    gen = getattr(blob, 'generation', None)
+    if gen is not None:
+        return gen
+    reload_fn = getattr(blob, 'reload', None)
+    if not callable(reload_fn):
+        return None
+    try:
+        reload_fn()
+    except NotFound:
+        return None
+    return getattr(blob, 'generation', None)
 
 
 def _open_stream_if_allowed(
@@ -222,18 +228,10 @@ def _open_stream_if_allowed(
     *,
     vt: bool,
     create_only: bool,
-    receipt: dict[str, object] | None,
 ) -> tuple[Any, IO[bytes]] | None:
     if vt:
         return None
-    opened = _open_blob_stream(h, b, o, m, create_only=create_only)
-    if opened is None:
-        return None
-    _, s = opened
-    if receipt is not None and 'w' in m and _is_blob_writer(s):
-        _close_unused_stream(s)
-        return None
-    return opened
+    return _open_blob_stream(h, b, o, m, create_only=create_only)
 
 
 def _upload_file_to_gcs(
@@ -278,9 +276,7 @@ def _open_gcs(
     receipt: dict[str, object] | None = None,
 ) -> Generator[IO[bytes]]:
     if (
-        opened := _open_stream_if_allowed(
-            h, b, o, m, vt=vt, create_only=create_only, receipt=receipt
-        )
+        opened := _open_stream_if_allowed(h, b, o, m, vt=vt, create_only=create_only)
     ) is not None:
         blob, s = opened
         try:
@@ -293,7 +289,7 @@ def _open_gcs(
                 receipt[o] = getattr(blob, 'generation', None)
             raise
         if receipt is not None and 'w' in m:
-            receipt[o] = getattr(blob, 'generation', None)
+            receipt[o] = _blob_generation(blob)
         return
     with tempfile.NamedTemporaryFile(suffix=Path(o).suffix or '.dat') as tmp:
         if m == 'rb':

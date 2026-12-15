@@ -383,6 +383,60 @@ class TestDataFrameOperatorsAndBackend:
             (4, 'd', 40),
         ]
 
+    def test_append_sql_into_wider_table_keeps_serial_and_defaults(
+        self,
+        pg_engine: Engine,
+        pg_reset: Callable[[], None],
+    ) -> None:
+        """Append must target columns by name, not by position.
+
+        The query emits 5 of the table's 7 columns, in a different order than the
+        target: a positional `SELECT *` insert fails (id is bigint, the first
+        source column is a payload) instead of letting the id/defaults fill in.
+        """
+        pg_reset()
+
+        with pg_engine.begin() as conn:
+            conn.execute(
+                text("""
+                CREATE TABLE public.table_update_log (
+                    id BIGSERIAL PRIMARY KEY,
+                    table_name TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    payload JSONB,
+                    updated_at TIMESTAMP,
+                    created_at TIMESTAMP NOT NULL,
+                    actor TEXT DEFAULT 'airsql'
+                );
+                INSERT INTO public.table_update_log
+                    (table_name, action, payload, updated_at, created_at, actor)
+                VALUES ('accounts', 'update', '{}', '2024-01-02 03:04:05',
+                        '2024-01-02 03:04:05', 'seed');
+            """)
+            )
+
+        src = """
+            SELECT created_at, payload, table_name, action, updated_at
+            FROM public.table_update_log
+        """
+        target = Table(conn_id='postgres_default', table_name='public.table_update_log')
+        summary = PostgresBackend('postgres_default').execute_sql_to_table(
+            src, target, modes.Append()
+        )
+
+        assert summary.rows_loaded == 1
+        with pg_engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    'SELECT id, table_name, action, payload, actor '
+                    'FROM public.table_update_log ORDER BY id'
+                )
+            ).fetchall()
+        assert rows == [
+            (1, 'accounts', 'update', {}, 'seed'),
+            (2, 'accounts', 'update', {}, 'airsql'),
+        ]
+
     def test_temporary_table_auto_cleanup(
         self,
         pg_engine: Engine,

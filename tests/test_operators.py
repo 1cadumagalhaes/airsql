@@ -434,7 +434,11 @@ class TestCompatibilityAndDataFrameOperators:
             query_handler=lambda s, p: (
                 {'rows': [(True,)]}
                 if 'information_schema.tables' in s
-                else {'description': desc, 'rows': [(1,), (2,)]}
+                else (
+                    {'rows': [('id', 'integer')]}
+                    if 'information_schema.columns' in s
+                    else {'description': desc, 'rows': [(1,), (2,)]}
+                )
             )
         )
         monkeypatch.setattr(

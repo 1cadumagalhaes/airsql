@@ -277,6 +277,80 @@ class TestPostgresBackend:
             ('EXPLAIN SELECT 1 AS id', None),
         ]
 
+    def test_append_sql_inserts_by_column_name_with_serial_target_id(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target_cols = [
+            ('id', 'bigint'),
+            ('table_name', 'text'),
+            ('action', 'text'),
+            ('payload', 'text'),
+            ('updated_at', 'timestamp without time zone'),
+            ('created_at', 'timestamp without time zone'),
+            ('actor', 'text'),
+        ]
+        src_cols = ['table_name', 'action', 'payload', 'updated_at', 'created_at']
+        sql = (
+            'SELECT table_name, action, payload, updated_at, created_at '
+            'FROM analytics.audit'
+        )
+
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            _ = params
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': target_cols}
+            if sql_text.startswith('SELECT * FROM (') and sql_text.endswith(
+                'WHERE false'
+            ):
+                return {'description': [SimpleNamespace(name=c) for c in src_cols]}
+            return {'rowcount': 5}
+
+        conn = FakePGConn(query_handler=_handler)
+        bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', conn)
+        )
+        target = Table(conn_id='postgres_conn', table_name='analytics.table_update_log')
+
+        summary = bk.execute_sql_to_table(sql, target, modes.Append())
+
+        assert summary.rows_loaded == 5
+        inserts = [q for q, _ in conn.executed if q.startswith('INSERT INTO')]
+        assert len(inserts) == 1
+        named = ', '.join(f'"{c}"' for c in src_cols)
+        expected = (
+            f'INSERT INTO "analytics"."table_update_log" ({named}) '  # noqa: S608
+            f'SELECT {named} FROM ({sql}) AS _src'
+        )
+        assert inserts[0] == expected
+        assert '"id"' not in inserts[0]
+        assert '"actor"' not in inserts[0]
+
+    def test_append_sql_raises_when_no_source_column_matches_target(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            _ = params
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('id', 'bigint')]}
+            return {'description': [SimpleNamespace(name='other')], 'rowcount': 1}
+
+        conn = FakePGConn(query_handler=_handler)
+        bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', conn)
+        )
+        target = Table(conn_id='postgres_conn', table_name='public.dst')
+
+        with pytest.raises(ValueError, match='No incoming columns match'):
+            bk.execute_sql_to_table('SELECT 1 AS other', target, modes.Append())
+
+        assert not any(q.startswith('INSERT INTO') for q, _ in conn.executed)
+
     @pytest.mark.parametrize(
         ('mode', 'table_exists', 'expected_fragment'),
         [
