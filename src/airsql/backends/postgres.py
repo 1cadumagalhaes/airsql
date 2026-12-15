@@ -565,10 +565,29 @@ class PostgresBackend:
         write_tid = self._prep(cur, target, mode, qp)
         created_in_tx = write_tid is None
         if write_tid is not None:
-            cur.execute(
-                SQL('INSERT INTO {} SELECT * FROM ({}) AS _src').format(write_tid, raw),
-                qp,
+            # Probe the source projection so the append can name its columns: a
+            # positional `SELECT *` insert breaks when the query emits fewer or
+            # differently ordered columns than the target (e.g. a serial id or a
+            # column default the query does not produce).
+            cur.execute(SQL('SELECT * FROM ({}) AS _src WHERE false').format(raw), qp)
+            src_cols = [str(d.name) for d in (cur.description or ())]
+            cols = (
+                _bk.validate_matched_columns(
+                    src_cols, list(self._schema(cur, target)), target_label=target
+                )
+                if src_cols
+                else []
             )
+            ins = (
+                SQL('INSERT INTO {} ({}) SELECT {} FROM ({}) AS _src').format(
+                    write_tid, _jc('{c}', cols), _jc('{c}', cols), raw
+                )
+                if cols
+                else SQL('INSERT INTO {} SELECT * FROM ({}) AS _src').format(
+                    write_tid, raw
+                )
+            )
+            cur.execute(ins, qp)
         else:
             self._create_sql(cur, target, tid, raw, qp)
         return max(cur.rowcount or 0, 0), created_in_tx

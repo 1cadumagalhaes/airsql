@@ -1095,3 +1095,80 @@ class TestPostgresToBigQueryContracts:
                 dataset_location='EU',
                 location='US',
             )
+
+
+# Types accepted by the BigQuery API in a table/load schema. `BIGINT` is not one
+# of them: a load job fails with "Invalid value for type: BIGINT".
+_BQ_VALID_SCHEMA_TYPES = frozenset({
+    'STRING',
+    'BYTES',
+    'INTEGER',
+    'INT64',
+    'FLOAT',
+    'FLOAT64',
+    'NUMERIC',
+    'BIGNUMERIC',
+    'BOOLEAN',
+    'BOOL',
+    'TIMESTAMP',
+    'DATE',
+    'TIME',
+    'DATETIME',
+    'GEOGRAPHY',
+    'JSON',
+    'RECORD',
+    'STRUCT',
+})
+
+
+class TestPostgresToBigQuerySchemaTypes:
+    """PG -> BQ schema mapping must emit types BigQuery actually accepts."""
+
+    def test_every_mapped_type_is_a_valid_bigquery_type(self) -> None:
+        invalid = {
+            pg: bq
+            for pg, bq in cmn.PG_TO_BQ_TYPE_MAP.items()
+            if bq not in _BQ_VALID_SCHEMA_TYPES
+        }
+        assert invalid == {}
+
+    def test_bigint_maps_to_integer(self) -> None:
+        specs = [
+            cmn.PgColumnSpec('id', 20, 'int8', None, 'b'),
+            cmn.PgColumnSpec('big_id', 20, 'bigint', None, 'b'),
+        ]
+
+        assert [(f['name'], f['type']) for f in cmn.build_bq_schema(specs)] == [
+            ('id', 'INTEGER'),
+            ('big_id', 'INTEGER'),
+        ]
+
+    def test_pg_timestamp_stays_timestamp_in_both_modes(self) -> None:
+        specs = [
+            cmn.PgColumnSpec('created_at', 1114, 'timestamp', None, 'b'),
+            cmn.PgColumnSpec('seen_at', 1184, 'timestamptz', None, 'b'),
+        ]
+
+        expected = [('created_at', 'TIMESTAMP'), ('seen_at', 'TIMESTAMP')]
+        assert [(f['name'], f['type']) for f in cmn.build_bq_schema(specs)] == expected
+        assert [
+            (f['name'], f['type'])
+            for f in cmn.build_bq_schema(specs, normalize_types=True)
+        ] == expected
+
+    def test_schema_overrides_keep_legacy_datetime_targets_loadable(self) -> None:
+        """A table created while 'timestamp' mapped to DATETIME can still be loaded.
+
+        The 0.19.0 regression created DATETIME columns for pg `timestamp`; after
+        the fix the generated schema says TIMESTAMP, which BigQuery refuses for
+        such a table. `schema_overrides` is the supported per-column escape hatch.
+        """
+        specs = [cmn.PgColumnSpec('created_at', 1114, 'timestamp', None, 'b')]
+
+        assert cmn.build_bq_schema(specs)[0]['type'] == 'TIMESTAMP'
+        assert (
+            cmn.build_bq_schema(specs, schema_overrides={'created_at': 'DATETIME'})[0][
+                'type'
+            ]
+            == 'DATETIME'
+        )
