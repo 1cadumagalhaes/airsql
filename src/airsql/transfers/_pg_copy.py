@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     type _Gcs = tuple[GCSHook, str, str, str, bool]
 
 _logger, _RW, _CHUNK = logging.getLogger(__name__), cmn.raw_sql, 4 * 1024 * 1024
+_JSONL_CHUNK = 1024 * 1024
 _I64_MIN, _I64_MAX = -(1 << 63), (1 << 63) - 1
 _PART_KEY_MAX_LEN = 18
 _MIN_QUOTED_LEN = 2
@@ -581,16 +582,27 @@ def _rows_to_batch(
     return pa.record_batch(arrs, names=keys)
 
 
+def _jsonl_record(line: bytes) -> dict[str, Any]:
+    d = json.loads(line, parse_float=Decimal)
+    if not isinstance(d, dict):
+        raise ValueError('JSONL lines must be JSON objects')  # noqa: TRY004
+    return {
+        k: _dumps_json_lossless(v) if isinstance(v, (dict, list)) else v
+        for k, v in d.items()
+    }
+
+
 def _jsonl_records(stream: IO[bytes]) -> Iterator[dict[str, Any]]:
-    for line in stream:
-        if s := line.strip():
-            d = json.loads(s, parse_float=Decimal)
-            if not isinstance(d, dict):
-                raise ValueError('JSONL lines must be JSON objects')
-            yield {
-                k: _dumps_json_lossless(v) if isinstance(v, (dict, list)) else v
-                for k, v in d.items()
-            }
+    buf = b''
+    while chunk := stream.read(_JSONL_CHUNK):
+        buf += chunk
+        lines = buf.split(b'\n')
+        buf = lines.pop()
+        for line in lines:
+            if s := line.strip():
+                yield _jsonl_record(s)
+    if s := buf.strip():
+        yield _jsonl_record(s)
 
 
 def _jsonl_batches(
