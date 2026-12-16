@@ -514,6 +514,64 @@ class TestGCSToPostgresExecution:
         assert '"extra"' in upsert_sqls[0]
         assert '"note"' in upsert_sqls[0]
 
+    def test_create_table_keeps_source_schema_columns_omitted_by_jsonl(
+        self,
+    ) -> None:
+        gcs = FakeGCSHook()
+        # BigQuery's JSON export omits NULL-valued fields, so a column that is
+        # NULL in every row (e.g. user_audiencia_agg.campanhas) never appears in
+        # the JSONL stream. The explicit source schema must still create it.
+        gcs.store[('bkt', 'agg.jsonl')] = (
+            b'{"user_id":"u1","client_id":"c1","audiencias":"[1]"}\n'
+            b'{"user_id":"u2","client_id":"c2","audiencias":"[2]"}\n'
+        )
+
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(False,)]}
+            if 'information_schema.columns' in sql_text:
+                return {
+                    'rows': [
+                        ('user_id', 'text'),
+                        ('client_id', 'text'),
+                        ('audiencias', 'json'),
+                        ('ga_id', 'text'),
+                        ('campanhas', 'json'),
+                    ]
+                }
+            return {'rowcount': 2}
+
+        pg_conn = FakePGConn(query_handler=_handler)
+        pg_conn.copy_in_rowcount = 2
+        summary = load_gcs_to_postgres(
+            cast('Any', FakePostgresHook('postgres_conn', pg_conn)),
+            cast('Any', gcs),
+            'public.process_usuario_audiencia_agg_stage',
+            'bkt',
+            'agg.jsonl',
+            modes.LoadReplace(),
+            modes.CreateTable(
+                create_if_empty=True,
+                source_schema={
+                    'user_id': 'STRING',
+                    'ga_id': 'STRING',
+                    'client_id': 'STRING',
+                    'audiencias': 'STRING',
+                    'campanhas': 'JSON',
+                },
+                type_overrides={'audiencias': 'JSON', 'campanhas': 'JSON'},
+            ),
+        )
+        assert summary.rows_loaded == 2
+        creates = [q for q, _ in pg_conn.executed if q.startswith('CREATE TABLE')]
+        assert len(creates) == 1
+        assert '"ga_id" TEXT' in creates[0]
+        assert '"campanhas" JSON' in creates[0]
+        assert any(
+            'COPY' in q and '"campanhas"' in q and '"ga_id"' in q
+            for q in pg_conn.copy_statements
+        )
+
     def test_partition_swap_null_rejection_and_63_byte_names(self) -> None:
         gcs = FakeGCSHook()
         gcs.store[('bkt', 'ts.parquet')] = _parquet_bytes(
