@@ -384,6 +384,13 @@ def _create_tbl(ld: _Load, inc: pa.Schema, ct: modes.CreateTable) -> None:
     )
 
 
+def _with_source_columns(inc: pa.Schema, source_schema: _Map) -> pa.Schema:
+    missing = [
+        pa.field(name, pa.null()) for name in source_schema if name not in inc.names
+    ]
+    return pa.schema([*inc, *missing]) if missing else inc
+
+
 def _ensure_table(ld: _Load, inc: pa.Schema) -> dict[str, str]:
     qe = 'SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema=%s AND table_name=%s)'
     ld.cur.execute(qe, (ld.s, ld.t))
@@ -1244,6 +1251,8 @@ def load_gcs_to_postgres(
     s, t = cmn.parse_pg_table(target_table)
     tgt = cmn.quote_pg_table(s, t)
     inc, has_rows, non_empty = _inspect_shards(gcs, bucket_name, objs, fmt, batch_size)
+    if isinstance(table_creation, modes.CreateTable) and table_creation.source_schema:
+        inc = _with_source_columns(inc, table_creation.source_schema)
     mb = cmn.get_total_gcs_size_mb(gcs, bucket_name, objs)
     st, tc, lto, gp = strategy, table_creation, lock_timeout, grant_table_privileges
     with pg.get_conn() as conn, conn.cursor() as cur:
