@@ -1,6 +1,15 @@
-"""AirSQL planning primitives for capability-aware route selection."""
+"""AirSQL planning primitives for capability-aware route selection.
+
+Submodules that depend on optional third-party packages (``dialect`` and
+``pushdown`` reach ``pydantic`` through ``airsql.schema``) are re-exported
+lazily through PEP 562 module ``__getattr__`` so importing ``airsql.planner``
+stays free of eager optional imports.
+"""
 
 from __future__ import annotations
+
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
 
 from airsql.planner.capabilities import (
     DEFAULT_ENGINE_CAPABILITIES,
@@ -87,6 +96,47 @@ from airsql.planner.routing import (
     select_transfer_strategy,
 )
 
+if TYPE_CHECKING:
+    from airsql.planner.dialect import (
+        DialectCategory,
+        DialectDivergence,
+        DialectGuardResult,
+        DialectTranslationPolicy,
+        TranslationStatus,
+        UnprovenDialectTranslationError,
+        guard_dialect_translation,
+        guard_predicate_translation,
+    )
+    from airsql.planner.pushdown import (
+        OptimizationMetrics,
+        PredicateDecision,
+        PushdownOptions,
+        PushdownRejectionCode,
+        QueryOptimizationPlan,
+        SourceOptimizationPlan,
+        TableStatistics,
+        optimize_query_pushdown,
+    )
+
+_LAZY_EXPORTS: dict[str, str] = {
+    'DialectCategory': 'airsql.planner.dialect',
+    'DialectDivergence': 'airsql.planner.dialect',
+    'DialectGuardResult': 'airsql.planner.dialect',
+    'DialectTranslationPolicy': 'airsql.planner.dialect',
+    'OptimizationMetrics': 'airsql.planner.pushdown',
+    'PredicateDecision': 'airsql.planner.pushdown',
+    'PushdownOptions': 'airsql.planner.pushdown',
+    'PushdownRejectionCode': 'airsql.planner.pushdown',
+    'QueryOptimizationPlan': 'airsql.planner.pushdown',
+    'SourceOptimizationPlan': 'airsql.planner.pushdown',
+    'TableStatistics': 'airsql.planner.pushdown',
+    'TranslationStatus': 'airsql.planner.dialect',
+    'UnprovenDialectTranslationError': 'airsql.planner.dialect',
+    'guard_dialect_translation': 'airsql.planner.dialect',
+    'guard_predicate_translation': 'airsql.planner.dialect',
+    'optimize_query_pushdown': 'airsql.planner.pushdown',
+}
+
 __all__ = [
     'DEFAULT_BOUNDED_LOCAL_MAX_ROWS',
     'DEFAULT_ENGINE_CAPABILITIES',
@@ -107,6 +157,10 @@ __all__ = [
     'ComponentDiff',
     'ConnectorCapabilities',
     'DefinitionIdentity',
+    'DialectCategory',
+    'DialectDivergence',
+    'DialectGuardResult',
+    'DialectTranslationPolicy',
     'DirectArrowReadiness',
     'EffectiveCapabilities',
     'EngineCapabilities',
@@ -122,9 +176,14 @@ __all__ = [
     'FederationMapping',
     'FederationMechanism',
     'MovementMode',
+    'OptimizationMetrics',
     'PlanComparison',
     'PlanComponent',
     'PlannerPolicy',
+    'PredicateDecision',
+    'PushdownOptions',
+    'PushdownRejectionCode',
+    'QueryOptimizationPlan',
     'RejectionCode',
     'RejectionReason',
     'RelationKind',
@@ -132,13 +191,17 @@ __all__ = [
     'RouteCostProfile',
     'RunFreshnessIdentity',
     'SensitiveParameterPolicy',
+    'SourceOptimizationPlan',
     'StagingRoute',
     'StaleApprovalError',
     'StrategyCandidateEvaluation',
+    'TableStatistics',
     'TransferRouteKind',
     'TransferRoutingDecision',
     'TransferRoutingError',
     'TransferRoutingRequest',
+    'TranslationStatus',
+    'UnprovenDialectTranslationError',
     'WriteModeKind',
     'canonical_json',
     'canonicalize_plan_value',
@@ -155,8 +218,11 @@ __all__ = [
     'fingerprint_from_definition',
     'get_engine_capabilities',
     'get_transfer_route_profiles',
+    'guard_dialect_translation',
+    'guard_predicate_translation',
     'normalize_region',
     'normalize_semantic_sql',
+    'optimize_query_pushdown',
     'plan_transfer_execution',
     'redact_secrets',
     'resolve_remote_facts',
@@ -165,3 +231,16 @@ __all__ = [
     'verify_approval_token',
     'write_mode_kind',
 ]
+
+
+def __getattr__(name: str) -> Any:  # noqa: ANN401
+    module_path = _LAZY_EXPORTS.get(name)
+    if module_path is None:
+        raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+    value = getattr(import_module(module_path), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

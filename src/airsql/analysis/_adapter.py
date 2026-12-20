@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 type _SQLGlotNode = Any
 
 _SINGLE_STATEMENT = 1
+_PREDICATE_WRAPPER = 'SELECT 1 WHERE '
 _PYFORMAT_RE = re.compile(r'^%\((?P<name>[^)]+)\)s$')
 _POSTGRES_SAFE_RE = re.compile(r'^[a-z_][a-z0-9_$]*$')
 _BIGQUERY_SAFE_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
@@ -300,6 +301,60 @@ def parse_single_query(
         )
     stmt = _unwrap_statement(statements[0], rt)
     return _classify_statement(stmt, rt)
+
+
+def _is_empty_clause_arg(value: object) -> bool:
+    if value is None or value is False:
+        return True
+    if isinstance(value, (list, tuple, dict, set, frozenset)):
+        return len(value) == 0
+    return False
+
+
+def _is_synthetic_projection(stmt: _SQLGlotNode, rt: _SQLGlotRuntime) -> bool:
+    expressions = stmt.expressions
+    if len(expressions) != _SINGLE_STATEMENT:
+        return False
+    first = expressions[0]
+    return (
+        isinstance(first, rt.exp.Literal)
+        and not first.is_string
+        and str(first.this) == '1'
+    )
+
+
+def parse_predicate_expression(
+    predicate_sql: str, *, dialect: AnalysisDialect
+) -> tuple[_SQLGlotNode, _SQLGlotRuntime]:
+    """Parse a standalone boolean predicate into an expression node.
+
+    The predicate is parsed inside a synthetic single-statement SELECT so
+    multi-statement, command and non-predicate input keep failing with the
+    same errors as full statements.
+    """
+    normalized = normalize_dialect(dialect)
+    if not predicate_sql or not predicate_sql.strip():
+        raise SQLParseError('SQL predicate must be a non-empty string')
+    wrapped = f'{_PREDICATE_WRAPPER}{predicate_sql}'
+    stmt, _kind, rt = parse_single_query(wrapped, dialect=normalized)
+    if not isinstance(stmt, rt.exp.Select):
+        raise SQLParseError('SQL predicate must be a single boolean expression')
+    where = stmt.args.get('where')
+    if where is None or where.this is None:
+        raise SQLParseError('SQL predicate must be a single boolean expression')
+    if not _is_synthetic_projection(stmt, rt):
+        raise SQLParseError('SQL predicate must be a single boolean expression')
+    unexpected = sorted(
+        key
+        for key, value in stmt.args.items()
+        if key not in {'expressions', 'where'} and not _is_empty_clause_arg(value)
+    )
+    if unexpected:
+        clauses = ', '.join(unexpected)
+        raise SQLParseError(
+            f'SQL predicate must not contain trailing clauses: {clauses}'
+        )
+    return where.this, rt
 
 
 def _parse_statements(
