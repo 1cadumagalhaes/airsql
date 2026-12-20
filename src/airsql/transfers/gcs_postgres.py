@@ -34,6 +34,49 @@ def load_gcs_to_postgres(
     return impl(*args, **kwargs)
 
 
+def _validate_replace_options(
+    replace_mode: modes.ReplaceMode | None,
+    replace_writer_lock: modes.WriterLockMode | None,
+    allow_empty_snapshot: bool | None,
+    *,
+    replace: bool,
+    create_if_missing: bool = False,
+    create_if_empty: bool = False,
+    evolve_schema: bool = False,
+) -> None:
+    if replace_mode is not None and replace_mode not in {'truncate', 'reader_safe'}:
+        raise ValueError(
+            f"Invalid replace_mode {replace_mode!r}; expected 'truncate' or 'reader_safe'"
+        )
+    if replace_mode is not None and not replace:
+        raise ValueError('replace_mode requires replace=True')
+    if replace_writer_lock is not None and replace_writer_lock not in {
+        'serialize',
+        'fail_fast',
+    }:
+        raise ValueError(
+            f'Invalid replace_writer_lock {replace_writer_lock!r}; '
+            "expected 'serialize' or 'fail_fast'"
+        )
+    if replace_writer_lock is not None and not (
+        replace and replace_mode == 'reader_safe'
+    ):
+        raise ValueError("replace_writer_lock requires replace_mode='reader_safe'")
+    if allow_empty_snapshot is not None and not (
+        replace and replace_mode == 'reader_safe'
+    ):
+        raise ValueError("allow_empty_snapshot requires replace_mode='reader_safe'")
+    if (
+        replace
+        and replace_mode == 'reader_safe'
+        and any((create_if_missing, create_if_empty, evolve_schema))
+    ):
+        raise ValueError(
+            "replace_mode='reader_safe' does not allow target DDL "
+            '(create_if_missing, create_if_empty, evolve_schema)'
+        )
+
+
 def _upsert(op: GCSToPostgresOperator) -> modes.LoadUpsert:
     cols, raw_ex = tuple(op.conflict_columns or ()), op.audit_cols_to_exclude
     ex = modes.DEFAULT_AUDIT_EXCLUDE_COLS if raw_ex is None else frozenset(raw_ex)
@@ -46,7 +89,23 @@ def _strategy(op: GCSToPostgresOperator) -> modes.LoadStrategy:
         raise ValueError('Load strategies are mutually exclusive')
     if op.update_where and not op.conflict_columns:
         raise ValueError('update_where requires conflict_columns')
+    _validate_replace_options(
+        op.replace_mode,
+        op.replace_writer_lock,
+        op.allow_empty_snapshot,
+        replace=op.replace,
+        create_if_missing=op.create_if_missing,
+        create_if_empty=op.create_if_empty,
+        evolve_schema=op.evolve_schema,
+    )
     if op.replace:
+        if op.replace_mode == 'reader_safe':
+            return modes.LoadReaderSafeReplace(
+                writer_lock=op.replace_writer_lock or 'serialize',
+                allow_empty_snapshot=(
+                    True if op.allow_empty_snapshot is None else op.allow_empty_snapshot
+                ),
+            )
         return modes.LoadReplace()
     if op.conflict_columns:
         return _upsert(op)
@@ -96,6 +155,9 @@ class GCSToPostgresOperator(BaseOperator):
         batch_size: int | None = 50_000,
         emit_asset: bool = True,
         *args: Any,  # noqa: ANN401
+        replace_mode: modes.ReplaceMode | None = None,
+        replace_writer_lock: modes.WriterLockMode | None = None,
+        allow_empty_snapshot: bool | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -112,6 +174,15 @@ class GCSToPostgresOperator(BaseOperator):
             and any(not o or not isinstance(o, str) for o in object_name)
         ):
             raise ValueError('object_name must not be empty')
+        _validate_replace_options(
+            replace_mode,
+            replace_writer_lock,
+            allow_empty_snapshot,
+            replace=replace,
+            create_if_missing=create_if_missing,
+            create_if_empty=create_if_empty,
+            evolve_schema=evolve_schema,
+        )
         self.target_table_name, self.bucket_name = target_table_name, bucket_name
         self.object_name: str | list[str] = (
             object_name if isinstance(object_name, str) else list(object_name)
@@ -120,6 +191,8 @@ class GCSToPostgresOperator(BaseOperator):
         self.gcp_conn_id, self.partition_column = gcp_conn_id, partition_column
         self.conflict_columns = list(conflict_columns) if conflict_columns else None
         self.replace, self.delete_where = replace, delete_where
+        self.replace_mode, self.replace_writer_lock = replace_mode, replace_writer_lock
+        self.allow_empty_snapshot = allow_empty_snapshot
         self.grant_table_privileges = grant_table_privileges
         self.create_if_empty = create_if_empty
         self.create_if_missing = create_if_missing
@@ -168,7 +241,12 @@ class GCSToPostgresOperator(BaseOperator):
         pg, gcs, bsz = s.postgres_conn_id, s.gcp_conn_id, s.batch_size
         gp, lto, sto = s.grant_table_privileges, s.lock_timeout, s.statement_timeout
         st, tc = _strategy(s), s.table_creation
+        extra_kw: dict[str, Any] = (
+            {'source_schema': s.source_schema}
+            if isinstance(st, modes.LoadReaderSafeReplace) and s.source_schema
+            else {}
+        )
         s.last_summary = load_gcs_to_postgres(
-            pg, gcs, tbl, bkt, obj, st, tc, bsz, gp, lto, sto, log=s.log
+            pg, gcs, tbl, bkt, obj, st, tc, bsz, gp, lto, sto, log=s.log, **extra_kw
         )
         return tbl
