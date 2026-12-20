@@ -140,7 +140,9 @@ from airsql import Table, sql
     job_timeout_ms=600_000,
 )
 def build_daily_orders():
-    return 'SELECT DATE(created_at) AS dt, COUNT(*) AS orders FROM raw.orders GROUP BY 1'
+    return (
+        'SELECT DATE(created_at) AS dt, COUNT(*) AS orders FROM raw.orders GROUP BY 1'
+    )
 ```
 
 ### Support Matrix and Behavior
