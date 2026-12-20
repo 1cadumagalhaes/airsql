@@ -148,3 +148,107 @@ description: "API reference for the transfer operators across BigQuery, PostgreS
       show_root_heading: false
       show_source: false
       members: false
+
+## load_arrow_to_postgres
+
+::: airsql.transfers._pg_copy.load_arrow_to_postgres
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## PostgresArrowCopyWriter
+
+::: airsql.transfers._pg_copy.PostgresArrowCopyWriter
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## BigQueryStorageArrowReader
+
+::: airsql.transfers._bq_storage_read.BigQueryStorageArrowReader
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## BigQueryStorageReadConfig
+
+::: airsql.transfers._bq_storage_read.BigQueryStorageReadConfig
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## BigQueryReadSessionInfo
+
+::: airsql.transfers._bq_storage_read.BigQueryReadSessionInfo
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## BigQueryStorageReadError
+
+::: airsql.transfers._bq_storage_read.BigQueryStorageReadError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## BigQueryStoragePermissionError
+
+::: airsql.transfers._bq_storage_read.BigQueryStoragePermissionError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## BigQueryStorageUnsupportedTableError
+
+::: airsql.transfers._bq_storage_read.BigQueryStorageUnsupportedTableError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## BoundedArrowBatchQueue
+
+::: airsql.transfers._arrow.BoundedArrowBatchQueue
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## ArrowTransportConfig
+
+::: airsql.transfers._arrow.ArrowTransportConfig
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## ArrowStreamStats
+
+::: airsql.transfers._arrow.ArrowStreamStats
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## ArrowSchemaDriftError
+
+::: airsql.transfers._arrow.ArrowSchemaDriftError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## stream_arrow_batches
+
+::: airsql.transfers._arrow.stream_arrow_batches
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
