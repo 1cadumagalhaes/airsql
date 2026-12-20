@@ -39,7 +39,7 @@ Quando `sources={...}` é informado em um `SQLToTableOperator` (por exemplo `SQL
 - **Execução cross-engine com staging mínimo (`#62`):** o operador delega para `execute_cross_engine_materialization` e armazena o plano em `op.last_execution_plan` (`SQLExecutionPlan`) e o resultado completo em `op.last_execution_result` (`CrossEngineExecutionResult`), além de `op.last_summary`.
 - **Limpeza em `on_kill()` e cancelamento de jobs:** durante a execução, o operador mantém um `ActiveStagingRegistry` interno; `on_kill()` remove tabelas/URIs de staging ativos com redação de segredos (`redact_secrets`) em avisos e preserva o cancelamento do job BigQuery ativo.
 - **Linhagem OpenLineage limpa:** `get_openlineage_facets_on_start()` e `get_openlineage_facets_on_complete()` excluem URIs transitórias de staging (`_airsql_xjoin_*` e `_airsql_xstg_*` via `is_transient_staging_uri`), mantendo os inlets/outlets das tabelas originais.
-- **Restrição de `deferrable=True`:** em execuções não `dry_run` com `sources={...}`, `deferrable=True` levanta `ValueError` quando o destino é PostgreSQL (`db_type == 'postgres'`) ou quando alguma origem usa um `conn_id` diferente do destino (caminhos *cross-connection*).
+- **Restrição de `deferrable=True`:** em execuções não `dry_run` com `sources={...}`, `deferrable=True` levanta `ValueError` quando o destino é PostgreSQL (`output_table.db_type == 'postgres'`, mesmo quando todas as origens compartilham a mesma conexão) ou quando alguma origem usa um `conn_id` diferente do destino (caminhos *cross-connection*).
 
 ## SQLQueryOperator
 

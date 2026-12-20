@@ -26,7 +26,7 @@ When `SQLToTableOperator` (and its subclasses such as `SQLQueryOperator` or `SQL
 - **Inspectable execution artifacts:** After execution, the operator populates `last_execution_plan` (`SQLExecutionPlan | None`) and `last_execution_result` (`CrossEngineExecutionResult | None`), alongside `last_summary`.
 - **Kill-safe cleanup:** `on_kill()` cleans up active cross-engine staging tables/URIs via `ActiveStagingRegistry` with `redact_secrets()` applied to failure warnings, and preserves active BigQuery job cancellation.
 - **Original-source lineage:** OpenLineage facets exclude transient `_airsql_xjoin_*` and `_airsql_xstg_*` URIs via `airsql._lineage.is_transient_staging_uri()` so `inlets` and `outlets` reflect original source tables.
-- **Deferrable restriction:** `deferrable=True` is rejected with `ValueError` on non-dry-run PostgreSQL targets or cross-connection `sources` execution.
+- **Deferrable restriction:** On non-dry-run `sources={...}` execution, `deferrable=True` is rejected with `ValueError` for any PostgreSQL target (`output_table.db_type == 'postgres'`, regardless of whether all sources share the same connection) or whenever any source uses a different `conn_id` from the destination (cross-connection execution).
 
 See the [Planner API Reference](planner.md#cross-database-join-materialization-with-minimal-staging-62) and the [Query Guide](../usage/query/index.md#cross-database-joins-and-bigquery-federation) for details.
 
