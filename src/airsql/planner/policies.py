@@ -11,6 +11,7 @@ from airsql.planner.capabilities import (
     EffectiveCapabilities,
     EngineKind,
     FederationMapping,
+    FederationMechanism,
     StagingRoute,
     TransferRouteKind,
     WriteModeKind,
@@ -37,6 +38,7 @@ class RejectionCode(StrEnum):
     ENGINE_MISMATCH = 'engine_mismatch'
     ISOLATED_CONNECTIONS = 'isolated_connections'
     MOVEMENT_DENIED = 'movement_denied'
+    NO_MOVEMENT_REQUIRED = 'no_movement_required'
     DRY_RUN_MOVEMENT_FORBIDDEN = 'dry_run_movement_forbidden'
     PROVIDER_UNAVAILABLE = 'provider_unavailable'
     UNKNOWN_PROVIDER = 'unknown_provider'
@@ -66,6 +68,27 @@ DEFAULT_ROUTE_ORDER: tuple[TransferRouteKind, ...] = (
     TransferRouteKind.STAGED_OBJECT_STORAGE,
     TransferRouteKind.BOUNDED_LOCAL_FALLBACK,
 )
+
+_VALID_FEDERATION_MECHANISMS: dict[
+    FederationMechanism, tuple[frozenset[EngineKind], frozenset[EngineKind]]
+] = {
+    FederationMechanism.BIGQUERY_EXTERNAL_QUERY: (
+        frozenset({EngineKind.POSTGRES, EngineKind.ALLOYDB}),
+        frozenset({EngineKind.BIGQUERY}),
+    ),
+    FederationMechanism.BIGLAKE_CONNECTION: (
+        frozenset({EngineKind.BIGQUERY}),
+        frozenset({EngineKind.BIGQUERY}),
+    ),
+    FederationMechanism.POSTGRES_FDW: (
+        frozenset({EngineKind.POSTGRES, EngineKind.ALLOYDB}),
+        frozenset({EngineKind.POSTGRES, EngineKind.ALLOYDB}),
+    ),
+    FederationMechanism.BIGQUERY_FDW: (
+        frozenset({EngineKind.BIGQUERY}),
+        frozenset({EngineKind.ALLOYDB, EngineKind.POSTGRES}),
+    ),
+}
 
 
 def _validate_positive_int(value: int | None, name: str) -> None:
@@ -103,7 +126,13 @@ class BoundedLocalPolicy:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PlannerPolicy:
-    """Policy switches controlling route eligibility."""
+    """Policy switches controlling route eligibility.
+
+    ``require_known_region`` defaults to ``False`` and
+    ``require_verified_provider`` defaults to ``False``. ``MovementMode.DENY``
+    also rejects ``FEDERATED_QUERY``, while ``MovementMode.FEDERATED_ONLY``
+    permits federation and rejects physical movement.
+    """
 
     movement: MovementMode = MovementMode.ALLOW
     allow_cross_region: bool = False
@@ -401,7 +430,10 @@ def _region_reasons(
 
 
 def _endpoint_common_reasons(
-    endpoint: EffectiveCapabilities, policy: PlannerPolicy
+    endpoint: EffectiveCapabilities,
+    policy: PlannerPolicy,
+    *,
+    check_provider: bool = True,
 ) -> list[RejectionReason]:
     reasons: list[RejectionReason] = []
     if endpoint.engine_kind is EngineKind.UNKNOWN:
@@ -413,6 +445,8 @@ def _endpoint_common_reasons(
                 capability_source='engine',
             )
         )
+    if not check_provider:
+        return reasons
     if endpoint.provider_available is CapabilityState.UNSUPPORTED:
         extra = endpoint.engine.required_extra
         message = (
@@ -572,7 +606,18 @@ def _common_reasons(
 ) -> list[RejectionReason]:
     reasons: list[RejectionReason] = []
     for endpoint in ctx.endpoints:
-        reasons.extend(_endpoint_common_reasons(endpoint, ctx.policy))
+        check_provider = route is not TransferRouteKind.FEDERATED_QUERY or (
+            endpoint.conn_id == ctx.target.conn_id
+            or (
+                ctx.destination is not None
+                and endpoint.conn_id == ctx.destination.conn_id
+            )
+        )
+        reasons.extend(
+            _endpoint_common_reasons(
+                endpoint, ctx.policy, check_provider=check_provider
+            )
+        )
     if ctx.destination is not None and ctx.write_mode is not None:
         reasons.extend(_write_mode_reasons(ctx.destination, ctx.write_mode))
     reasons.extend(_feature_requirement_reasons(route, ctx))
@@ -696,6 +741,20 @@ def _matching_mappings(
     )
 
 
+def _mechanism_compatible(
+    mapping: FederationMapping,
+    source: EffectiveCapabilities,
+    target: EffectiveCapabilities,
+) -> bool:
+    allowed = _VALID_FEDERATION_MECHANISMS.get(mapping.mechanism)
+    if allowed is None:
+        return False
+    allowed_sources, allowed_targets = allowed
+    return (
+        source.engine_kind in allowed_sources and target.engine_kind in allowed_targets
+    )
+
+
 def _resolve_federation_mapping(
     policy: PlannerPolicy,
     source: EffectiveCapabilities,
@@ -728,8 +787,29 @@ def _resolve_federation_mapping(
                 capability_source='connector',
             )
         ]
+    compatible = [
+        mapping
+        for mapping in approved
+        if _mechanism_compatible(mapping, source, target)
+    ]
+    if not compatible:
+        mechanisms = ', '.join(
+            sorted({mapping.mechanism.value for mapping in approved})
+        )
+        return None, [
+            RejectionReason(
+                code=RejectionCode.UNSUPPORTED_FEATURE,
+                message=(
+                    f'Federation mechanism {mechanisms!r} is not supported '
+                    f'between source engine {source.engine_kind.value!r} and '
+                    f'target engine {target.engine_kind.value!r}'
+                ),
+                subject=source.conn_id,
+                capability_source='engine',
+            )
+        ]
     first_region_reasons: list[RejectionReason] | None = None
-    for mapping in approved:
+    for mapping in compatible:
         region_reasons = _mapping_region_reasons(policy, mapping, source, target)
         if not region_reasons:
             return mapping, []
@@ -784,6 +864,19 @@ def _federated_reasons(
         reasons.extend(mapping_reasons)
         if mapping is not None:
             mappings.append(mapping)
+    if not moved_source_conn_ids and (
+        ctx.destination is None or ctx.destination.is_colocated_with(target)
+    ):
+        reasons.append(
+            RejectionReason(
+                code=RejectionCode.NO_MOVEMENT_REQUIRED,
+                message=(
+                    'All sources are already colocated with execution target; '
+                    'federation is not required'
+                ),
+                capability_source='policy',
+            )
+        )
     return reasons, tuple(mappings), tuple(moved_source_conn_ids)
 
 
@@ -826,11 +919,41 @@ def _direct_arrow_reasons(
     return reasons
 
 
+def _permitted_request_staging_routes(
+    ctx: _PlanContext, endpoints: tuple[EffectiveCapabilities, ...]
+) -> tuple[StagingRoute, ...]:
+    restricted_sets: list[set[tuple[str, str]]] = []
+    for endpoint in endpoints:
+        if not endpoint.connector.staging_routes:
+            continue
+        restricted_sets.append({
+            (route.scheme, route.bucket) for route in endpoint.connector.staging_routes
+        })
+    selected: dict[tuple[str, str], StagingRoute] = {}
+    for route in ctx.request.staging_routes:
+        key = (route.scheme, route.bucket)
+        if all(key in allowed for allowed in restricted_sets):
+            selected.setdefault(key, route)
+    return tuple(selected.values())
+
+
 def _staging_candidates(
     ctx: _PlanContext,
     staging_endpoints: tuple[EffectiveCapabilities, ...] = (),
 ) -> tuple[StagingRoute, ...]:
+    """Return eligible staging route candidates.
+
+    Request-level staging routes must be permitted by every endpoint that
+    declares connector-level staging routes. Without request-level routes, the
+    shared connector routes are the intersection across all participating
+    endpoints, so every endpoint must declare the shared
+    ``(route.scheme, route.bucket)`` key. ``StagingRoute.formats`` and
+    ``StagingRoute.conn_id`` are metadata carried on the selected route and are
+    not filtered here unless extended by callers.
+    """
     endpoints = staging_endpoints or ctx.endpoints
+    if ctx.request.staging_routes:
+        return _permitted_request_staging_routes(ctx, endpoints)
     shared: dict[tuple[str, str], StagingRoute] | None = None
     for endpoint in endpoints:
         routes: dict[tuple[str, str], StagingRoute] = {}
@@ -840,11 +963,7 @@ def _staging_candidates(
             shared = routes
         else:
             shared = {key: value for key, value in shared.items() if key in routes}
-    shared_routes = tuple((shared or {}).values())
-    merged: dict[tuple[str, str], StagingRoute] = {}
-    for route in (*ctx.request.staging_routes, *shared_routes):
-        merged.setdefault((route.scheme, route.bucket), route)
-    return tuple(merged.values())
+    return tuple((shared or {}).values())
 
 
 def _staging_region_reasons(
@@ -1064,6 +1183,18 @@ def _physical_reasons(
                 capability_source='policy',
             )
         )
+    if not moved_sources and not destination_moved:
+        reasons.append(
+            RejectionReason(
+                code=RejectionCode.NO_MOVEMENT_REQUIRED,
+                message=(
+                    'All endpoints are already colocated; physical movement '
+                    'route is not applicable'
+                ),
+                capability_source='policy',
+            )
+        )
+        reasons.extend(_same_engine_reasons(ctx))
     for source in moved_sources:
         reasons.extend(_region_reasons(policy, source, target, subject=source.conn_id))
     if destination_moved and destination is not None:

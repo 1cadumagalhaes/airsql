@@ -41,8 +41,10 @@ _READ_ONLY_RELATIONS = frozenset({'external_table', 'foreign_table'})
 _SECRET_KEY_PATTERN = (
     r'(?P<keyq>["\']?)'  # noqa: S105
     r'(?<![A-Za-z0-9])'
-    r'(?P<key>password|passwd|secrets?|tokens?|api_keys?|private_keys?|'
-    r'credentials?|authorization|dsn|conn_uri|keyfile|service_accounts?)'
+    r'(?P<key>(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|passphrase|'
+    r'secrets?|secret[_-]?key|access[_-]?key|api[_-]?key|apikey|tokens?|'
+    r'private[_-]?key|credentials?|dsn|conn[_-]?uri|keyfile|'
+    r'service[_-]?accounts?))'
     r'(?![A-Za-z0-9])'
     r'(?P=keyq)'
     r'\s*(?P<sep>[:=])\s*'
@@ -50,6 +52,17 @@ _SECRET_KEY_PATTERN = (
     r'(?P<value>"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s,;]+)'
 )
 _KEY_VALUE_RE = re.compile(_SECRET_KEY_PATTERN, re.IGNORECASE)
+_AUTH_HEADER_RE = re.compile(
+    r'(?P<keyq>["\']?)'
+    r'(?<![A-Za-z0-9])'
+    r'(?P<key>authorization)'
+    r'(?![A-Za-z0-9])'
+    r'(?P=keyq)'
+    r'\s*(?P<sep>[:=])\s*'
+    r'(?:(?P<scheme>[A-Za-z][A-Za-z0-9._-]*)\s+)?'
+    r'(?P<value>"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\r\n,;]+)',
+    re.IGNORECASE,
+)
 _PEM_BLOCK_RE = re.compile(
     r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?'
     r'-----END [A-Z0-9 ]*PRIVATE KEY-----',
@@ -57,7 +70,10 @@ _PEM_BLOCK_RE = re.compile(
 )
 _PEM_OPEN_RE = re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*', re.DOTALL)
 _BEARER_RE = re.compile(r'(?i)\bBearer\s+\S+')
-_URI_CREDENTIALS_RE = re.compile(r'([A-Za-z][A-Za-z0-9+.\-]*://)[^/\s@]+@')
+_URI_CREDENTIALS_RE = re.compile(r'([A-Za-z][A-Za-z0-9+.\-]*://)[^/\s?#]+@')
+_SCHEMELESS_CREDENTIALS_RE = re.compile(
+    r'(?<![A-Za-z0-9:/])[^\s:@/]+:[^\s/?#]+@(?=[A-Za-z0-9.-])'
+)
 
 
 class CapabilityState(StrEnum):
@@ -117,7 +133,12 @@ class TransferRouteKind(StrEnum):
 
 
 class RelationKind(StrEnum):
-    """Kind of table relation exposed by a connection."""
+    """Kind of table relation exposed by a connection.
+
+    ``BIGLAKE_TABLE`` is treated as writable unless ``read_only=True`` is set,
+    distinguishing read-only BigLake Iceberg tables from writable managed
+    Iceberg tables.
+    """
 
     MANAGED_TABLE = 'managed_table'
     TEMP_TABLE = 'temp_table'
@@ -205,19 +226,23 @@ def _redact_key_value(match: re.Match[str]) -> str:
 def _contains_secret(text: str) -> bool:
     return bool(
         _URI_CREDENTIALS_RE.search(text)
+        or _SCHEMELESS_CREDENTIALS_RE.search(text)
         or _PEM_OPEN_RE.search(text)
         or _BEARER_RE.search(text)
+        or _AUTH_HEADER_RE.search(text)
         or _KEY_VALUE_RE.search(text)
     )
 
 
 def redact_secrets(text: str) -> str:
-    """Redact URI credentials, bearer tokens, private keys and secret fields."""
+    """Redact URI credentials, auth headers, bearer tokens, keys and secrets."""
     redacted = _PEM_BLOCK_RE.sub('[REDACTED]', text)
     redacted = _PEM_OPEN_RE.sub('[REDACTED]', redacted)
+    redacted = _AUTH_HEADER_RE.sub(_redact_key_value, redacted)
     redacted = _KEY_VALUE_RE.sub(_redact_key_value, redacted)
     redacted = _BEARER_RE.sub('Bearer [REDACTED]', redacted)
-    return _URI_CREDENTIALS_RE.sub(r'\1[REDACTED]@', redacted)
+    redacted = _URI_CREDENTIALS_RE.sub(r'\1[REDACTED]@', redacted)
+    return _SCHEMELESS_CREDENTIALS_RE.sub('[REDACTED]@', redacted)
 
 
 def normalize_region(region: str | None) -> str | None:
@@ -262,14 +287,23 @@ class StagingRoute:
     def __post_init__(self) -> None:
         bucket = _require_non_empty(self.bucket, 'bucket')
         scheme = _require_non_empty(self.scheme, 'scheme')
+        _reject_secret(bucket, 'bucket')
+        _reject_secret(scheme, 'scheme')
+        if self.conn_id is not None:
+            _reject_secret(self.conn_id, 'conn_id')
+        region = normalize_region(self.region)
+        if region is not None:
+            _reject_secret(region, 'region')
         normalized_formats: list[str] = []
         for fmt in self.formats:
             normalized = fmt.strip().lower()
             if normalized and normalized not in normalized_formats:
                 normalized_formats.append(normalized)
+        if not normalized_formats:
+            raise ValueError('formats must contain at least one format')
         object.__setattr__(self, 'bucket', bucket)
         object.__setattr__(self, 'scheme', scheme)
-        object.__setattr__(self, 'region', normalize_region(self.region))
+        object.__setattr__(self, 'region', region)
         object.__setattr__(self, 'formats', tuple(normalized_formats))
 
     def to_dict(self) -> dict[str, Any]:
@@ -285,7 +319,11 @@ class StagingRoute:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class FederationMapping:
-    """Approved mapping describing how one connection federates another."""
+    """Approved mapping describing how one connection federates another.
+
+    ``read_only`` marks read-only external federation connections (for example
+    BigQuery ``EXTERNAL_QUERY`` or Postgres foreign tables).
+    """
 
     source_conn_id: str
     target_conn_id: str
@@ -299,12 +337,17 @@ class FederationMapping:
         source = _require_non_empty(self.source_conn_id, 'source_conn_id')
         target = _require_non_empty(self.target_conn_id, 'target_conn_id')
         federation = _require_non_empty(self.federation_conn_id, 'federation_conn_id')
+        _reject_secret(source, 'source_conn_id')
+        _reject_secret(target, 'target_conn_id')
         _reject_secret(federation, 'federation_conn_id')
+        region = normalize_region(self.region)
+        if region is not None:
+            _reject_secret(region, 'region')
         object.__setattr__(self, 'source_conn_id', source)
         object.__setattr__(self, 'target_conn_id', target)
         object.__setattr__(self, 'federation_conn_id', federation)
         object.__setattr__(self, 'mechanism', FederationMechanism(self.mechanism))
-        object.__setattr__(self, 'region', normalize_region(self.region))
+        object.__setattr__(self, 'region', region)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe dictionary representation."""
@@ -454,6 +497,11 @@ class ConnectorCapabilities:
         _reject_secret(conn_id, 'conn_id')
         if self.instance_key is not None:
             _reject_secret(self.instance_key, 'instance_key')
+        if self.connector_type is not None:
+            _reject_secret(self.connector_type, 'connector_type')
+        if self.region is not None:
+            _reject_secret(self.region, 'region')
+        _reject_secret(self.remote_fact_source, 'remote_fact_source')
         invalid_features = sorted(set(self.feature_overrides) - VALID_FEATURES)
         if invalid_features:
             raise ValueError(
@@ -880,10 +928,23 @@ def _apply_connection_facts(
     extra = conn.extra_dejson or {}
     region = connector.region
     if region is None:
-        region = normalize_region(_extra_str(extra, 'location', 'region'))
+        region = normalize_region(
+            _extra_str(
+                extra,
+                'location',
+                'region',
+                'extra__google_cloud_platform__location',
+                'extra__google_cloud_platform__region',
+            )
+        )
     instance_key = connector.instance_key
     if instance_key is None:
-        project = _extra_str(extra, 'project', 'project_id')
+        project = _extra_str(
+            extra,
+            'project',
+            'project_id',
+            'extra__google_cloud_platform__project',
+        )
         instance_key = _opaque_instance_key(
             engine, conn.host, conn.port, conn.schema, project
         )
@@ -911,17 +972,17 @@ class AirflowConnectionFactResolver:
         self,
         connector: ConnectorCapabilities,
         message: str,
-        cause: BaseException,
+        _cause: BaseException,
     ) -> ConnectorCapabilities:
         if self.strict:
             raise RuntimeError(
                 f'Failed to resolve connection {connector.conn_id!r}: '
                 f'{redact_secrets(message)}'
-            ) from cause
+            ) from None
         return replace(
             connector,
             remote_facts_resolved=False,
-            remote_fact_source='static',
+            remote_fact_source='airflow_connection_error',
         )
 
     def resolve(self, connector: ConnectorCapabilities) -> ConnectorCapabilities:
