@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from airflow.sdk import get_current_context
 from airflow.sdk.bases.hook import BaseHook
 
+from airsql._extras import require_module
 from airsql.modes import DEFAULT_AUDIT_EXCLUDE_COLS, OperationSummary, WriteMode
 
 if TYPE_CHECKING:
@@ -85,6 +86,18 @@ def resolve_backend(
     except _ERR as exc:
         raise ValueError(f"Failed to get connection '{conn_id}': {exc}.") from exc
     if ct in _BQ:
+        require_module(
+            'airflow.providers.google.cloud.hooks.bigquery',
+            extra='bigquery',
+            package='apache-airflow-providers-google',
+            feature='BigQuery backend',
+        )
+        require_module(
+            'google.cloud.bigquery',
+            extra='bigquery',
+            package='google-cloud-bigquery',
+            feature='BigQuery backend',
+        )
         mod = import_module('airsql.backends.bigquery')
         return mod.BigQueryBackend(
             conn_id,
@@ -94,6 +107,18 @@ def resolve_backend(
             maximum_bytes_billed=maximum_bytes_billed,
         )
     if ct in _PG:
+        require_module(
+            'airflow.providers.postgres.hooks.postgres',
+            extra='postgres',
+            package='apache-airflow-providers-postgres',
+            feature='PostgreSQL backend',
+        )
+        require_module(
+            'psycopg',
+            extra='postgres',
+            package='psycopg',
+            feature='PostgreSQL backend',
+        )
         mod = import_module('airsql.backends.postgres')
         return mod.PostgresBackend(
             conn_id, lock_timeout=lock_timeout, statement_timeout=statement_timeout
@@ -105,8 +130,12 @@ def resolve_backend(
 
 def normalize_dataframe_dtypes(df: _DF) -> _DF:
     """Convert Arrow/dbdate/dbtime column dtypes into standard pandas/NumPy dtypes."""
-    import pandas as pd  # noqa: PLC0415
-    import pyarrow as pa  # noqa: PLC0415
+    pd = require_module(
+        'pandas', extra='dataframe', feature='normalize_dataframe_dtypes'
+    )
+    pa = require_module(
+        'pyarrow', extra='dataframe', feature='normalize_dataframe_dtypes'
+    )
 
     t = pa.types
     dmap: tuple[tuple[Callable[[pa.DataType], bool], str], ...] = (
@@ -153,7 +182,9 @@ def apply_automatic_timestamps(
     schema: Mapping[str, str] | None = None,
 ) -> _DF:
     """Populate automatic timestamp column when inside a task or explicitly set."""
-    import pandas as pd  # noqa: PLC0415
+    pd = require_module(
+        'pandas', extra='dataframe', feature='apply_automatic_timestamps'
+    )
 
     if timestamp_column is None:
         try:

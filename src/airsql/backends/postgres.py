@@ -1,33 +1,32 @@
 """PostgreSQL backend powered by psycopg v3 and PyArrow CSV COPY streaming."""
 
+from __future__ import annotations
+
 import io
 import json
 import re
 import time
-from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Literal, LiteralString, assert_never, cast
 from uuid import uuid4
 
-import pandas as pd
-import pyarrow as pa
-import pyarrow.csv as pacsv
-from psycopg.sql import SQL, Composable, Composed, Identifier
-
 from airsql import backends as _bk
 from airsql import modes
+from airsql._extras import require_attr, require_module
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Generator, Mapping, Sequence
+    from types import ModuleType
+
+    import pandas as pd
+    import pyarrow as pa  # noqa: F401
+    import pyarrow.csv as pacsv  # noqa: F401
     from airflow.providers.postgres.hooks.postgres import PostgresHook
     from psycopg import Connection, Cursor
+    from psycopg.sql import SQL, Composable, Composed, Identifier
 
     from airsql.table import Table
 
-_PG_T = (
-    (pd.api.types.is_bool_dtype, 'BOOLEAN'),
-    (pd.api.types.is_integer_dtype, 'BIGINT'),
-    (pd.api.types.is_float_dtype, 'DOUBLE PRECISION'),
-)
 _DOLLAR_TAG_RE = re.compile(r'\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$')
 
 
@@ -122,29 +121,46 @@ def _lit(q: str) -> LiteralString:
     return cast('LiteralString', q)
 
 
-def is_session_temp(t: 'Table') -> bool:
+def is_session_temp(t: Table) -> bool:
     """Return True when the table is a session-scoped PostgreSQL TEMP TABLE."""
     return t.temporary and t.temporary_mode == 'session'
 
 
-def _ident(t: 'Table') -> Identifier:
+def _pg_sql() -> ModuleType:
+    return require_module(
+        'psycopg.sql',
+        extra='postgres',
+        package='psycopg',
+        feature='PostgresBackend',
+    )
+
+
+def _ident(t: Table) -> Identifier:
+    pg_sql = _pg_sql()
     s, n = t.effective_postgres_name()
-    return Identifier(n) if s is None else Identifier(s, n)
+    return pg_sql.Identifier(n) if s is None else pg_sql.Identifier(s, n)
 
 
-def _ensure_temp_schema(cur: 'Cursor[Any]', target: 'Table') -> None:
+def _ensure_temp_schema(cur: Cursor[Any], target: Table) -> None:
     if target.temporary and target.temp_schema and target.temporary_mode == 'schema':
+        pg_sql = _pg_sql()
         cur.execute(
-            SQL('CREATE SCHEMA IF NOT EXISTS {}').format(Identifier(target.temp_schema))
+            pg_sql.SQL('CREATE SCHEMA IF NOT EXISTS {}').format(
+                pg_sql.Identifier(target.temp_schema)
+            )
         )
 
 
 def _jc(tmpl: LiteralString, cols: Sequence[str]) -> Composed:
-    return SQL(', ').join(SQL(tmpl).format(c=Identifier(col)) for col in cols)
+    pg_sql = _pg_sql()
+    return pg_sql.SQL(', ').join(
+        pg_sql.SQL(tmpl).format(c=pg_sql.Identifier(col)) for col in cols
+    )
 
 
 def _cdef(name: str, pg_t: str) -> Composed:
-    return SQL('{} {}').format(Identifier(name), SQL(_lit(pg_t)))
+    pg_sql = _pg_sql()
+    return pg_sql.SQL('{} {}').format(pg_sql.Identifier(name), pg_sql.SQL(_lit(pg_t)))
 
 
 def _sum(
@@ -170,30 +186,44 @@ def _serialize(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _pg_type(s: pd.Series) -> str:
+    pd = require_module('pandas', extra='dataframe', feature='PostgresBackend')
+    pg_types = (
+        (pd.api.types.is_bool_dtype, 'BOOLEAN'),
+        (pd.api.types.is_integer_dtype, 'BIGINT'),
+        (pd.api.types.is_float_dtype, 'DOUBLE PRECISION'),
+    )
     dt = s.dtype
     if pd.api.types.is_datetime64_any_dtype(dt):
         return 'TIMESTAMPTZ' if getattr(dt, 'tz', None) is not None else 'TIMESTAMP'
-    return next((t for p, t in _PG_T if p(dt)), 'TEXT')
+    return next((t for p, t in pg_types if p(dt)), 'TEXT')
 
 
-def _part(t: 'Table') -> Composable:
+def _part(t: Table) -> Composable:
+    pg_sql = _pg_sql()
     pt = str(t.postgres_partition_type or 'RANGE').upper()
     if pt not in {'RANGE', 'LIST', 'HASH'}:
         raise ValueError(f'Unsupported PostgreSQL partition type: {pt}')
     raw_by, pe = t.postgres_partition_by or '', t.postgres_partition_expression
     expr: Composable = (
-        SQL(_lit(pe))
+        pg_sql.SQL(_lit(pe))
         if pe
         else _jc('{c}', [p.strip() for p in raw_by.split(',') if p.strip()])
     )
-    return SQL('PARTITION BY {} ({})').format(SQL(_lit(pt)), expr)
+    return pg_sql.SQL('PARTITION BY {} ({})').format(pg_sql.SQL(_lit(pt)), expr)
 
 
 def _copy_df(
-    cur: 'Cursor[Any]', df: pd.DataFrame, tid: Identifier, cols: list[str]
+    cur: Cursor[Any], df: pd.DataFrame, tid: Identifier, cols: list[str]
 ) -> int:
     if df.empty or not cols:
         return 0
+    pa = require_module(
+        'pyarrow', extra='dataframe', package='pyarrow', feature='PostgresBackend'
+    )
+    pacsv = require_module(
+        'pyarrow.csv', extra='dataframe', package='pyarrow', feature='PostgresBackend'
+    )
+    pg_sql = _pg_sql()
     buf = io.BytesIO()
     pacsv.write_csv(
         pa.Table.from_pandas(df[cols], preserve_index=False),
@@ -201,7 +231,7 @@ def _copy_df(
         write_options=pacsv.WriteOptions(include_header=False),
     )
     with cur.copy(
-        SQL('COPY {} ({}) FROM STDIN (FORMAT CSV, HEADER false)').format(
+        pg_sql.SQL('COPY {} ({}) FROM STDIN (FORMAT CSV, HEADER false)').format(
             tid, _jc('{c}', cols)
         )
     ) as cp:
@@ -220,16 +250,19 @@ def _upsert(
     upd: list[str],
     wx: str | None,
 ) -> Composed:
+    pg_sql = _pg_sql()
     ins_s = 'INSERT INTO {t} AS target ({cols}) SELECT {cols} FROM {s} ON CONFLICT ({c}) DO '
-    head = SQL(ins_s).format(t=tid, s=sid, cols=_jc('{c}', ins), c=_jc('{c}', conf))
+    head = pg_sql.SQL(ins_s).format(
+        t=tid, s=sid, cols=_jc('{c}', ins), c=_jc('{c}', conf)
+    )
     if not upd:
-        return head + SQL('NOTHING')
-    w: Composable = SQL('({t}) IS DISTINCT FROM ({e})').format(
+        return head + pg_sql.SQL('NOTHING')
+    w: Composable = pg_sql.SQL('({t}) IS DISTINCT FROM ({e})').format(
         t=_jc('target.{c}', upd), e=_jc('EXCLUDED.{c}', upd)
     )
     if wx:
-        w = SQL('({b}) AND ({x})').format(b=w, x=SQL(_lit(wx)))
-    return head + SQL('UPDATE SET {s} WHERE {w}').format(
+        w = pg_sql.SQL('({b}) AND ({x})').format(b=w, x=pg_sql.SQL(_lit(wx)))
+    return head + pg_sql.SQL('UPDATE SET {s} WHERE {w}').format(
         s=_jc('{c} = EXCLUDED.{c}', upd), w=w
     )
 
@@ -252,10 +285,15 @@ class PostgresBackend:
         self._session_conn: Any | None = None
         self._pending_on_created: list[Callable[[], None]] = []
 
-    def _get_hook(self) -> 'PostgresHook':
-        from airflow.providers.postgres.hooks.postgres import PostgresHook  # noqa: PLC0415
-
-        return PostgresHook(postgres_conn_id=self.conn_id)
+    def _get_hook(self) -> PostgresHook:
+        hook_cls = require_attr(
+            'airflow.providers.postgres.hooks.postgres',
+            'PostgresHook',
+            extra='postgres',
+            package='apache-airflow-providers-postgres',
+            feature='PostgresBackend',
+        )
+        return hook_cls(postgres_conn_id=self.conn_id)
 
     @contextmanager
     def session(self) -> Generator[Any]:
@@ -287,7 +325,7 @@ class PostgresBackend:
         for cb in cbs:
             cb()
 
-    def _apply_timeouts(self, cur: 'Cursor[Any]') -> None:
+    def _apply_timeouts(self, cur: Cursor[Any]) -> None:
         if self.lock_timeout is not None:
             cur.execute(
                 "SELECT set_config('lock_timeout', %s, true)",
@@ -301,8 +339,8 @@ class PostgresBackend:
 
     @contextmanager
     def _session_cur(
-        self, conn: 'Connection[Any]', *, commit: bool
-    ) -> Generator['Cursor[Any]']:
+        self, conn: Connection[Any], *, commit: bool
+    ) -> Generator[Cursor[Any]]:
         with conn.cursor() as cur:
             self._apply_timeouts(cur)
             if not commit:
@@ -319,7 +357,7 @@ class PostgresBackend:
             cur.execute(_lit(f'RELEASE SAVEPOINT {sp}'))
 
     @contextmanager
-    def _cur(self, *, commit: bool = False) -> Generator['Cursor[Any]']:
+    def _cur(self, *, commit: bool = False) -> Generator[Cursor[Any]]:
         if self._session_conn is not None:
             with self._session_cur(
                 cast('Connection[Any]', self._session_conn), commit=commit
@@ -343,7 +381,7 @@ class PostgresBackend:
                     rollback()
 
     @contextmanager
-    def _rollback_cur(self) -> Generator['Cursor[Any]']:
+    def _rollback_cur(self) -> Generator[Cursor[Any]]:
         conn = self._get_hook().get_conn()
         try:
             with conn.cursor() as cur:
@@ -360,6 +398,12 @@ class PostgresBackend:
     def read_dataframe(
         self, sql: str, *, params: Mapping[str, Any] | None = None
     ) -> pd.DataFrame:
+        pd = require_module(
+            'pandas', extra='dataframe', feature='PostgresBackend.read_dataframe'
+        )
+        _ = require_module(
+            'pyarrow', extra='dataframe', feature='PostgresBackend.read_dataframe'
+        )
         with self._cur() as cur:
             cur.execute(_lit(sql), dict(params) if params else None)
             if not cur.description:
@@ -414,7 +458,8 @@ class PostgresBackend:
                 )
         return _sum('ddl', t0, 'sql', rows, rows, dry=dry_run)
 
-    def drop_table(self, target: 'Table') -> None:
+    def drop_table(self, target: Table) -> None:
+        pg_sql = _pg_sql()
         with self._cur(commit=True) as cur:
             if is_session_temp(target):
                 tid = self._resolve_existing_ident(cur, target)
@@ -422,13 +467,13 @@ class PostgresBackend:
                     return
             else:
                 tid = _ident(target)
-            cur.execute(SQL('DROP TABLE IF EXISTS {}').format(tid))
+            cur.execute(pg_sql.SQL('DROP TABLE IF EXISTS {}').format(tid))
 
-    def table_exists(self, table: 'Table') -> bool:
+    def table_exists(self, table: Table) -> bool:
         with self._cur() as cur:
             return self._exists(cur, table)
 
-    def get_table_schema(self, target: 'Table') -> dict[str, str]:
+    def get_table_schema(self, target: Table) -> dict[str, str]:
         with self._cur() as cur:
             return self._schema(cur, target)
 
@@ -443,7 +488,7 @@ class PostgresBackend:
     def execute_sql_to_table(
         self,
         sql: str,
-        target: 'Table',
+        target: Table,
         mode: modes.WriteMode,
         *,
         dry_run: bool = False,
@@ -461,9 +506,12 @@ class PostgresBackend:
         )
         if dry_run:
             normalized = _validate_single_statement(sql)
+            pg_sql = _pg_sql()
             with self._rollback_cur() as cur:
                 cur.execute('SET LOCAL TRANSACTION READ ONLY')
-                cur.execute(SQL('EXPLAIN {}').format(SQL(_lit(normalized))), qp)
+                cur.execute(
+                    pg_sql.SQL('EXPLAIN {}').format(pg_sql.SQL(_lit(normalized))), qp
+                )
                 return _sum(op, t0, 'sql', dry=True)
         created_in_tx = False
         with self._cur(commit=True) as cur:
@@ -475,7 +523,7 @@ class PostgresBackend:
     def write_dataframe(
         self,
         df: pd.DataFrame,
-        target: 'Table',
+        target: Table,
         mode: modes.WriteMode,
         *,
         dry_run: bool = False,
@@ -487,6 +535,12 @@ class PostgresBackend:
         t0, op = time.monotonic(), type(mode).__name__.lower()
         if dry_run:
             return _sum(op, t0, 'csv', len(df), dry=True)
+        _ = require_module(
+            'pandas', extra='dataframe', feature='PostgresBackend.write_dataframe'
+        )
+        _ = require_module(
+            'pyarrow', extra='dataframe', feature='PostgresBackend.write_dataframe'
+        )
         orig_cols = [str(c) for c in df.columns]
         if not orig_cols:
             raise ValueError('Source DataFrame has no columns')
@@ -505,23 +559,26 @@ class PostgresBackend:
         return _sum(op, t0, 'csv', rows_in, loaded)
 
     def _prep_replace(
-        self, cur: 'Cursor[Any]', target: 'Table', *, truncate: bool
+        self, cur: Cursor[Any], target: Table, *, truncate: bool
     ) -> Identifier | None:
+        pg_sql = _pg_sql()
         existing = self._resolve_existing_ident(cur, target)
         if truncate:
             if existing is not None:
-                cur.execute(SQL('TRUNCATE TABLE {} RESTART IDENTITY').format(existing))
+                cur.execute(
+                    pg_sql.SQL('TRUNCATE TABLE {} RESTART IDENTITY').format(existing)
+                )
             return existing
         if existing is not None:
-            cur.execute(SQL('DROP TABLE IF EXISTS {}').format(existing))
+            cur.execute(pg_sql.SQL('DROP TABLE IF EXISTS {}').format(existing))
         elif not is_session_temp(target):
-            cur.execute(SQL('DROP TABLE IF EXISTS {}').format(_ident(target)))
+            cur.execute(pg_sql.SQL('DROP TABLE IF EXISTS {}').format(_ident(target)))
         return None
 
     def _prep(
         self,
-        cur: 'Cursor[Any]',
-        target: 'Table',
+        cur: Cursor[Any],
+        target: Table,
         mode: modes.WriteMode,
         qp: dict[str, Any] | None = None,
     ) -> Identifier | None:
@@ -536,9 +593,10 @@ class PostgresBackend:
         if isinstance(mode, modes.DeleteInsert):
             existing = self._resolve_existing_ident(cur, target)
             if existing is not None:
+                pg_sql = _pg_sql()
                 cur.execute(
-                    SQL('DELETE FROM {} WHERE {}').format(
-                        existing, SQL(_lit(mode.where))
+                    pg_sql.SQL('DELETE FROM {} WHERE {}').format(
+                        existing, pg_sql.SQL(_lit(mode.where))
                     ),
                     qp,
                 )
@@ -549,20 +607,23 @@ class PostgresBackend:
 
     def _run_sql(
         self,
-        cur: 'Cursor[Any]',
+        cur: Cursor[Any],
         sql: str,
-        target: 'Table',
+        target: Table,
         mode: modes.WriteMode,
         qp: dict[str, Any] | None,
     ) -> tuple[int, bool]:
+        pg_sql = _pg_sql()
         normalized = _validate_single_statement(sql)
-        tid, raw = _ident(target), SQL(_lit(normalized))
+        tid, raw = _ident(target), pg_sql.SQL(_lit(normalized))
         if isinstance(mode, modes.Merge):
-            cur.execute(SQL('SELECT * FROM ({}) AS _src WHERE false').format(raw), qp)
+            cur.execute(
+                pg_sql.SQL('SELECT * FROM ({}) AS _src WHERE false').format(raw), qp
+            )
             cols = [d.name for d in (cur.description or ())]
             return (
                 self._exec_merge(
-                    cur, target, Identifier('_src'), cols, mode, raw=raw, qp=qp
+                    cur, target, pg_sql.Identifier('_src'), cols, mode, raw=raw, qp=qp
                 ),
                 False,
             )
@@ -573,7 +634,9 @@ class PostgresBackend:
             # positional `SELECT *` insert breaks when the query emits fewer or
             # differently ordered columns than the target (e.g. a serial id or a
             # column default the query does not produce).
-            cur.execute(SQL('SELECT * FROM ({}) AS _src WHERE false').format(raw), qp)
+            cur.execute(
+                pg_sql.SQL('SELECT * FROM ({}) AS _src WHERE false').format(raw), qp
+            )
             src_cols = [str(d.name) for d in (cur.description or ())]
             cols = (
                 _bk.validate_matched_columns(
@@ -583,11 +646,11 @@ class PostgresBackend:
                 else []
             )
             ins = (
-                SQL('INSERT INTO {} ({}) SELECT {} FROM ({}) AS _src').format(
+                pg_sql.SQL('INSERT INTO {} ({}) SELECT {} FROM ({}) AS _src').format(
                     write_tid, _jc('{c}', cols), _jc('{c}', cols), raw
                 )
                 if cols
-                else SQL('INSERT INTO {} SELECT * FROM ({}) AS _src').format(
+                else pg_sql.SQL('INSERT INTO {} SELECT * FROM ({}) AS _src').format(
                     write_tid, raw
                 )
             )
@@ -598,9 +661,9 @@ class PostgresBackend:
 
     def _exec_df_merge(
         self,
-        cur: 'Cursor[Any]',
+        cur: Cursor[Any],
         df: pd.DataFrame,
-        target: 'Table',
+        target: Table,
         mode: modes.Merge,
         orig_cols: list[str],
         timestamp_column: str | None,
@@ -619,7 +682,8 @@ class PostgresBackend:
                 self, df, target, timestamp_column, schema=schema
             )
         )
-        stg = Identifier(f'_airsql_stg_{uuid4().hex[:8]}')
+        pg_sql = _pg_sql()
+        stg = pg_sql.Identifier(f'_airsql_stg_{uuid4().hex[:8]}')
         loaded = self._exec_merge(
             cur, target, stg, [str(c) for c in prep.columns], mode, df=prep
         )
@@ -627,9 +691,9 @@ class PostgresBackend:
 
     def _run_df(
         self,
-        cur: 'Cursor[Any]',
+        cur: Cursor[Any],
         df: pd.DataFrame,
-        target: 'Table',
+        target: Table,
         mode: modes.WriteMode,
         *,
         orig_cols: list[str],
@@ -682,44 +746,48 @@ class PostgresBackend:
 
     def _create_tbl(
         self,
-        cur: 'Cursor[Any]',
+        cur: Cursor[Any],
         tid: Identifier,
         defs: Composed,
-        target: 'Table',
+        target: Table,
     ) -> None:
+        pg_sql = _pg_sql()
         _ensure_temp_schema(cur, target)
         kw = (
-            SQL('CREATE TEMP TABLE') if is_session_temp(target) else SQL('CREATE TABLE')
+            pg_sql.SQL('CREATE TEMP TABLE')
+            if is_session_temp(target)
+            else pg_sql.SQL('CREATE TABLE')
         )
         q = (
-            SQL('{} {} ({}) {}').format(kw, tid, defs, _part(target))
+            pg_sql.SQL('{} {} ({}) {}').format(kw, tid, defs, _part(target))
             if target.postgres_partition_by
-            else SQL('{} {} ({})').format(kw, tid, defs)
+            else pg_sql.SQL('{} {} ({})').format(kw, tid, defs)
         )
         cur.execute(q)
 
     def _create_sql(
         self,
-        cur: 'Cursor[Any]',
-        target: 'Table',
+        cur: Cursor[Any],
+        target: Table,
         tid: Identifier,
         raw: SQL,
         qp: dict[str, Any] | None,
     ) -> None:
+        pg_sql = _pg_sql()
         if not target.postgres_partition_by:
             _ensure_temp_schema(cur, target)
             kw = (
-                SQL('CREATE TEMP TABLE')
+                pg_sql.SQL('CREATE TEMP TABLE')
                 if is_session_temp(target)
-                else SQL('CREATE TABLE')
+                else pg_sql.SQL('CREATE TABLE')
             )
-            cur.execute(SQL('{} {} AS {}').format(kw, tid, raw), qp)
+            cur.execute(pg_sql.SQL('{} {} AS {}').format(kw, tid, raw), qp)
             return
         probe_name = f'_airsql_probe_{uuid4().hex[:8]}'
         cur.execute(
-            SQL(
+            pg_sql.SQL(
                 'CREATE TEMP TABLE {} ON COMMIT DROP AS SELECT * FROM ({}) AS _src WHERE false'
-            ).format(Identifier(probe_name), raw),
+            ).format(pg_sql.Identifier(probe_name), raw),
             qp,
         )
         cur.execute(
@@ -732,21 +800,25 @@ class PostgresBackend:
         self._create_tbl(
             cur,
             tid,
-            SQL(', ').join(_cdef(n, t) for n, t in cur.fetchall()),
+            pg_sql.SQL(', ').join(_cdef(n, t) for n, t in cur.fetchall()),
             target,
         )
         ins_tid = self._created_target_ident(cur, target, tid)
         cur.execute(
-            SQL('INSERT INTO {} SELECT * FROM ({}) AS _src').format(ins_tid, raw), qp
+            pg_sql.SQL('INSERT INTO {} SELECT * FROM ({}) AS _src').format(
+                ins_tid, raw
+            ),
+            qp,
         )
 
     def _create_df(
         self,
-        cur: 'Cursor[Any]',
+        cur: Cursor[Any],
         df: pd.DataFrame,
-        target: 'Table',
+        target: Table,
         tid: Identifier,
     ) -> None:
+        pg_sql = _pg_sql()
         defs = [_cdef(str(c), _pg_type(df[c])) for c in df.columns]
         if target.postgres_partition_by:
             pcol = target.postgres_partition_by.split(',')[0].strip()
@@ -761,12 +833,12 @@ class PostgresBackend:
                     else 'TEXT'
                 )
                 defs.append(_cdef(pcol, pt))
-        self._create_tbl(cur, tid, SQL(', ').join(defs), target)
+        self._create_tbl(cur, tid, pg_sql.SQL(', ').join(defs), target)
 
     def _merge_cols(
         self,
-        cur: 'Cursor[Any]',
-        target: 'Table',
+        cur: Cursor[Any],
+        target: Table,
         scols: list[str],
         mode: modes.Merge,
         *,
@@ -793,8 +865,8 @@ class PostgresBackend:
 
     def _exec_merge(
         self,
-        cur: 'Cursor[Any]',
-        target: 'Table',
+        cur: Cursor[Any],
+        target: Table,
         sid: Identifier,
         scols: list[str],
         mode: modes.Merge,
@@ -803,6 +875,7 @@ class PostgresBackend:
         qp: dict[str, Any] | None = None,
         df: pd.DataFrame | None = None,
     ) -> int:
+        pg_sql = _pg_sql()
         if is_session_temp(target):
             tid = self._resolve_existing_ident(cur, target)
             if tid is None:
@@ -820,7 +893,7 @@ class PostgresBackend:
         copied = 0
         if df is not None:
             tmp = 'CREATE TEMP TABLE {} (LIKE {} INCLUDING DEFAULTS) ON COMMIT DROP'
-            cur.execute(SQL(tmp).format(sid, tid))
+            cur.execute(pg_sql.SQL(tmp).format(sid, tid))
             copied = _copy_df(cur, df, sid, ins)
         if df is not None and copied == 0:
             if mode.pre_truncate:
@@ -829,10 +902,10 @@ class PostgresBackend:
                 )
             return 0
         if mode.pre_truncate:
-            cur.execute(SQL('TRUNCATE TABLE {} RESTART IDENTITY').format(tid))
+            cur.execute(pg_sql.SQL('TRUNCATE TABLE {} RESTART IDENTITY').format(tid))
         up_sql = _upsert(tid, sid, ins, mode.conflict_columns, upd, mode.update_where)
         stmt = (
-            (SQL('WITH _src AS ({}) ').format(raw) + up_sql)
+            (pg_sql.SQL('WITH _src AS ({}) ').format(raw) + up_sql)
             if raw is not None
             else up_sql
         )
@@ -848,7 +921,7 @@ class PostgresBackend:
             return affected
         return max(rc or 0, 0)
 
-    def _session_temp_schema(self, cur: 'Cursor[Any]', table_name: str) -> str | None:
+    def _session_temp_schema(self, cur: Cursor[Any], table_name: str) -> str | None:
         cur.execute(
             'SELECT table_schema FROM information_schema.tables '
             'WHERE table_schema = (SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema()) '
@@ -861,24 +934,26 @@ class PostgresBackend:
         return row[0] if isinstance(row[0], str) else 'pg_temp'
 
     def _resolve_existing_ident(
-        self, cur: 'Cursor[Any]', target: 'Table'
+        self, cur: Cursor[Any], target: Table
     ) -> Identifier | None:
         if is_session_temp(target):
             _, table_name = target.effective_postgres_name()
             temp_schema = self._session_temp_schema(cur, table_name)
-            return Identifier(temp_schema, table_name) if temp_schema else None
+            return (
+                _pg_sql().Identifier(temp_schema, table_name) if temp_schema else None
+            )
         return _ident(target) if self._exists(cur, target) else None
 
     def _created_target_ident(
-        self, cur: 'Cursor[Any]', target: 'Table', fallback: Identifier
+        self, cur: Cursor[Any], target: Table, fallback: Identifier
     ) -> Identifier:
         if not is_session_temp(target):
             return fallback
         _, table_name = target.effective_postgres_name()
         temp_schema = self._session_temp_schema(cur, table_name)
-        return Identifier(temp_schema or 'pg_temp', table_name)
+        return _pg_sql().Identifier(temp_schema or 'pg_temp', table_name)
 
-    def _exists(self, cur: 'Cursor[Any]', target: 'Table') -> bool:
+    def _exists(self, cur: Cursor[Any], target: Table) -> bool:
         if is_session_temp(target):
             _, table_name = target.effective_postgres_name()
             return self._session_temp_schema(cur, table_name) is not None
@@ -890,7 +965,7 @@ class PostgresBackend:
         row = cur.fetchone()
         return bool(row and row[0])
 
-    def _schema(self, cur: 'Cursor[Any]', target: 'Table') -> dict[str, str]:
+    def _schema(self, cur: Cursor[Any], target: Table) -> dict[str, str]:
         schema_name, table_name = target.effective_postgres_name()
         if schema_name is None:
             cur.execute(

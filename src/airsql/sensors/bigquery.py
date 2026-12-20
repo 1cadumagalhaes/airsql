@@ -1,31 +1,28 @@
 """BigQuery SQL and table existence sensors with retry-before-skip semantics."""
 
+from __future__ import annotations
+
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
-from airflow.providers.google.cloud.sensors.bigquery import (
-    BigQueryTableExistenceSensor as BaseBigQueryTableExistenceSensor,
-)
-from airflow.providers.google.cloud.triggers.bigquery import BigQueryInsertJobTrigger
-from airflow.providers.standard.triggers.temporal import TimeDeltaTrigger
-from airflow.sdk import timezone
+from airflow.sdk import BaseSensorOperator, timezone
 from airflow.sdk.exceptions import (
     AirflowException,
     AirflowSensorTimeout,
     AirflowSkipException,
 )
-from google.cloud import bigquery
 
-from airsql.backends.bigquery import _qp
+from airsql._extras import require_attr, require_module
 from airsql.sensors import RetryingSqlSensor
 from airsql.table import Table
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Collection, Iterable, Sequence
 
     from airflow.providers.google.cloud.hooks.bigquery import BigQueryHook
     from airflow.sdk import Context
+    from google.cloud import bigquery
 
 _BQ_THREE_PART = 3
 _DEADLINE_XCOM_KEY = '_airsql_sensor_deadline'
@@ -76,9 +73,7 @@ class BigQuerySqlSensor(RetryingSqlSensor):
         self.maximum_bytes_billed = maximum_bytes_billed
         self._deadline: datetime | None = None
 
-    def _ensure_deadline(
-        self, context: 'Mapping[str, Any]'
-    ) -> tuple[datetime, datetime]:
+    def _ensure_deadline(self, context: Mapping[str, Any]) -> tuple[datetime, datetime]:
         now = timezone.utcnow()
         ti = context.get('ti') or context.get('task_instance')
         xcom_pull = getattr(ti, 'xcom_pull', None)
@@ -95,7 +90,7 @@ class BigQuerySqlSensor(RetryingSqlSensor):
             self._deadline = now + timedelta(seconds=self.timeout)
         return self._deadline, now
 
-    def _remaining_timeout(self, context: 'Mapping[str, Any]') -> timedelta:
+    def _remaining_timeout(self, context: Mapping[str, Any]) -> timedelta:
         deadline, now = self._ensure_deadline(context)
         remaining = deadline - now
         if remaining <= timedelta(0):
@@ -106,10 +101,18 @@ class BigQuerySqlSensor(RetryingSqlSensor):
             )
         return remaining
 
-    def _effective_location(self, hook: 'BigQueryHook') -> str:
+    def _effective_location(self, hook: BigQueryHook) -> str:
         return self.location or hook.location or 'us-central1'
 
-    def _start_query_job(self, hook: 'BigQueryHook') -> bigquery.QueryJob:
+    def _start_query_job(self, hook: BigQueryHook) -> bigquery.QueryJob:
+        bigquery = require_module(
+            'google.cloud.bigquery',
+            extra='bigquery',
+            package='google-cloud-bigquery',
+            feature='BigQuerySqlSensor',
+        )
+        from airsql.backends.bigquery import _qp  # noqa: PLC0415
+
         loc = self._effective_location(hook)
         cfg_kw: dict[str, Any] = {}
         if self.maximum_bytes_billed is not None:
@@ -131,11 +134,18 @@ class BigQuerySqlSensor(RetryingSqlSensor):
             project=hook.project_id,
         )
 
-    def _defer_query(self, context: 'Context') -> NoReturn:
+    def _defer_query(self, context: Context) -> NoReturn:
         timeout = max(timedelta(seconds=1), self._remaining_timeout(context))
         hook = self._get_hook()
         loc = self._effective_location(hook)
         job = self._start_query_job(hook)
+        BigQueryInsertJobTrigger = require_attr(
+            'airflow.providers.google.cloud.triggers.bigquery',
+            'BigQueryInsertJobTrigger',
+            extra='bigquery',
+            package='apache-airflow-providers-google',
+            feature='BigQuerySqlSensor (deferrable)',
+        )
         self.defer(
             trigger=BigQueryInsertJobTrigger(
                 conn_id=self.conn_id,
@@ -147,7 +157,9 @@ class BigQuerySqlSensor(RetryingSqlSensor):
             timeout=timeout,
         )
 
-    def _defer_retry_delay(self, context: 'Context') -> NoReturn:
+    def _defer_retry_delay(self, context: Context) -> NoReturn:
+        from airflow.providers.standard.triggers.temporal import TimeDeltaTrigger  # noqa: PLC0415
+
         timeout = max(timedelta(seconds=1), self._remaining_timeout(context))
         self.defer(
             trigger=TimeDeltaTrigger(timedelta(seconds=self.poke_interval)),
@@ -155,19 +167,19 @@ class BigQuerySqlSensor(RetryingSqlSensor):
             timeout=timeout,
         )
 
-    def execute_retry_delay(self, context: 'Context', event: object = None) -> NoReturn:
+    def execute_retry_delay(self, context: Context, event: object = None) -> NoReturn:
         """Re-launch the BigQuery SQL trigger after waiting poke_interval."""
         _ = event
         self._defer_query(context)
 
-    def execute(self, context: 'Context') -> Any:  # noqa: ANN401
+    def execute(self, context: Context) -> Any:  # noqa: ANN401
         """Run the sensor synchronously or defer to BigQueryInsertJobTrigger."""
         if not self.deferrable:
             return super().execute(context)
         return self._defer_query(context)
 
     def execute_complete(  # ty: ignore[incompatible-method-override]  # upstream SqlSensor.execute_complete stub returns None
-        self, context: 'Context', event: dict[str, Any] | None = None
+        self, context: Context, event: dict[str, Any] | None = None
     ) -> bool:
         """Fetch completed BigQuery job results and evaluate retry/skip rules."""
         if not event:
@@ -202,7 +214,7 @@ class BigQuerySqlSensor(RetryingSqlSensor):
             return True
         return self._defer_retry_delay(context)
 
-    def poke(self, context: 'Context') -> bool:
+    def poke(self, context: Context) -> bool:
         """Execute the sensor query against BigQuery with bounded retries."""
         attempt = self._next_poke_count(context)
         hook = self._get_hook()
@@ -210,20 +222,34 @@ class BigQuerySqlSensor(RetryingSqlSensor):
         rows = list(cast('Iterable[Any]', job.result(max_results=1, timeout=300)))
         return self._evaluate_poke(passed=bool(rows and rows[0][0]), attempt=attempt)
 
-    def _get_hook(self, location: str | None = None) -> 'BigQueryHook':
-        from airflow.providers.google.cloud.hooks.bigquery import BigQueryHook  # noqa: PLC0415
-
+    def _get_hook(self, location: str | None = None) -> BigQueryHook:
+        hook_cls = require_attr(
+            'airflow.providers.google.cloud.hooks.bigquery',
+            'BigQueryHook',
+            extra='bigquery',
+            package='apache-airflow-providers-google',
+            feature='BigQuerySqlSensor',
+        )
         if (explicit := (self.location or location)) is not None:
-            return BigQueryHook(
+            return hook_cls(
                 gcp_conn_id=self.conn_id,
                 use_legacy_sql=False,
                 location=explicit,
             )
-        return BigQueryHook(gcp_conn_id=self.conn_id, use_legacy_sql=False)
+        return hook_cls(gcp_conn_id=self.conn_id, use_legacy_sql=False)
 
 
-class BigQueryTableExistenceSensor(BaseBigQueryTableExistenceSensor):
+class BigQueryTableExistenceSensor(BaseSensorOperator):
     """BigQuery table existence sensor accepting Table or 3-part string references."""
+
+    template_fields: Collection[str] = (
+        'project_id',
+        'dataset_id',
+        'table_id',
+        'impersonation_chain',
+        'gcp_conn_id',
+    )
+    ui_color = '#f0eee4'
 
     def __init__(
         self,
@@ -233,6 +259,7 @@ class BigQueryTableExistenceSensor(BaseBigQueryTableExistenceSensor):
         table_id: str | None = None,
         gcp_conn_id: str | None = None,
         *,
+        impersonation_chain: str | Sequence[str] | None = None,
         deferrable: bool = False,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
@@ -242,14 +269,74 @@ class BigQueryTableExistenceSensor(BaseBigQueryTableExistenceSensor):
             if gcp_conn_id is not None
             else (table.conn_id if isinstance(table, Table) else 'google_cloud_default')
         )
-        super().__init__(
-            project_id=proj,
-            dataset_id=ds,
-            table_id=tbl,
-            gcp_conn_id=conn_id,
-            deferrable=deferrable,
-            **kwargs,
+        if deferrable:
+            kwargs.setdefault('poke_interval', 5)
+        super().__init__(**kwargs)
+        self.project_id = proj
+        self.dataset_id = ds
+        self.table_id = tbl
+        self.gcp_conn_id = conn_id
+        self.impersonation_chain = impersonation_chain
+        self.deferrable = deferrable
+
+    def _get_hook(self) -> BigQueryHook:
+        hook_cls = require_attr(
+            'airflow.providers.google.cloud.hooks.bigquery',
+            'BigQueryHook',
+            extra='bigquery',
+            package='apache-airflow-providers-google',
+            feature='BigQueryTableExistenceSensor',
         )
+        return hook_cls(
+            gcp_conn_id=self.gcp_conn_id,
+            impersonation_chain=self.impersonation_chain,
+        )
+
+    def poke(self, context: Context) -> bool:
+        _ = context
+        return bool(
+            self._get_hook().table_exists(
+                project_id=self.project_id,
+                dataset_id=self.dataset_id,
+                table_id=self.table_id,
+            )
+        )
+
+    def execute(self, context: Context) -> Any:  # noqa: ANN401
+        if not self.deferrable:
+            return super().execute(context)
+        if not self.poke(context):
+            BigQueryTableExistenceTrigger = require_attr(
+                'airflow.providers.google.cloud.triggers.bigquery',
+                'BigQueryTableExistenceTrigger',
+                extra='bigquery',
+                package='apache-airflow-providers-google',
+                feature='BigQueryTableExistenceSensor (deferrable)',
+            )
+            self.defer(
+                timeout=timedelta(seconds=self.timeout),
+                trigger=BigQueryTableExistenceTrigger(
+                    dataset_id=self.dataset_id,
+                    table_id=self.table_id,
+                    project_id=self.project_id,
+                    poll_interval=self.poke_interval,
+                    gcp_conn_id=self.gcp_conn_id,
+                    impersonation_chain=self.impersonation_chain,
+                    hook_params={'impersonation_chain': self.impersonation_chain},
+                ),
+                method_name='execute_complete',
+            )
+        return None
+
+    def execute_complete(
+        self, context: Context, event: dict[str, Any] | None = None
+    ) -> str:
+        _ = context
+        if not event:
+            raise AirflowException('No event received in trigger callback')
+        if event.get('status') == 'success':
+            return str(event.get('message', ''))
+        raise AirflowException(str(event.get('message', 'BigQuery trigger failed')))
 
 
 __all__ = ['BigQuerySqlSensor', 'BigQueryTableExistenceSensor']

@@ -10,6 +10,7 @@ A decorator-based SQL execution framework for Airflow providing:
 import sys
 from importlib.metadata import PackageNotFoundError, version
 
+from airsql._extras import MissingExtraError
 from airsql.decorators import sql
 from airsql.enums import PostgresPartitionType
 from airsql.file import File
@@ -33,6 +34,7 @@ __all__ = [
     'DeleteInsert',
     'File',
     'LoadStrategy',
+    'MissingExtraError',
     'OperationSummary',
     'PostgresPartitionType',
     'SourceSpec',

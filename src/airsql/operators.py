@@ -18,6 +18,7 @@ from airflow.sdk.bases.hook import BaseHook
 from airflow.sdk.definitions._internal.types import SET_DURING_EXECUTION
 
 from airsql import modes
+from airsql._extras import require_module
 from airsql._lineage import build_openlineage_facets
 from airsql.backends import Backend, resolve_backend
 from airsql.definition import (
@@ -884,7 +885,7 @@ class DataFrameToTableOperator(BaseOperator):
         self.dynamic_params = _attach_dyn(self, extra, dynamic_params)
 
     def _resolve_dataframe(self, context: 'Context') -> 'pd.DataFrame':
-        import pandas as pd  # noqa: PLC0415
+        pd = require_module('pandas', extra='dataframe', feature=type(self).__name__)
 
         if self.dataframe is not None:
             df = _resolve_xcom(self.dataframe, context)
