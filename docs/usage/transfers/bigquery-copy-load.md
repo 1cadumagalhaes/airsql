@@ -45,6 +45,11 @@ copy_task = BigQueryCopyTableOperator(
 | `create_disposition` | `str` | No | `CREATE_IF_NEEDED` or `CREATE_NEVER` (default: `'CREATE_IF_NEEDED'`) |
 | `emit_asset` | `bool` | No | Emit Airflow Asset `inlets`/`outlets` (default: `True`) |
 | `dry_run` | `bool` | No | Simulate without executing BigQuery copy job (default: `False`) |
+| `job_timeout_ms` | `int \| None` | No | BigQuery job timeout in milliseconds |
+| `deferrable` | `bool` | No | Release the Airflow worker slot using `BigQueryInsertJobTrigger` (default: `False`) |
+| `durable` | `bool` | No | Enable Airflow 3.3+ task-state-store checkpointing and deterministic job ID reconciliation (default: `True`) |
+| `poll_interval` | `float` | No | Trigger polling interval in seconds when `deferrable=True` (default: `4.0`) |
+| `cancel_on_kill` | `bool` | No | Cancel the remote BigQuery job on kill or timeout (default: `True`) |
 
 **Templated fields (`template_fields`)**: `('source_table_ids', 'destination_table_id')`.
 
@@ -94,7 +99,21 @@ load_task = BigQueryLoadRecordsOperator(
 | `create_disposition` | `str` | No | `CREATE_IF_NEEDED` or `CREATE_NEVER` (default: `'CREATE_IF_NEEDED'`) |
 | `emit_asset` | `bool` | No | Emit Airflow Asset `inlets`/`outlets` (default: `True`) |
 | `dry_run` | `bool` | No | Simulate without executing BigQuery load job (default: `False`) |
+| `job_timeout_ms` | `int \| None` | No | BigQuery job timeout in milliseconds |
+| `deferrable` | `bool` | No | Release the Airflow worker slot using `BigQueryInsertJobTrigger` (default: `False`) |
+| `durable` | `bool` | No | Enable Airflow 3.3+ task-state-store checkpointing and deterministic job ID reconciliation (default: `True`) |
+| `poll_interval` | `float` | No | Trigger polling interval in seconds when `deferrable=True` (default: `4.0`) |
+| `cancel_on_kill` | `bool` | No | Cancel the remote BigQuery job on kill or timeout (default: `True`) |
 
 *Provide exactly one of `records` or `source_uris`. Explicit operator arguments override inherited `Table` attributes.
 
 **Templated fields (`template_fields`)**: `('destination_table_id', 'records', 'source_uris')`.
+
+## Deferrable Execution, Timeouts, and Recovery
+
+Both operators support same-connection BigQuery deferral and Airflow 3.3+ task-state-store recovery (for both `records` and `source_uris` on `BigQueryLoadRecordsOperator`). See [BigQuery Deferrable Execution and Durable Recovery](../query/index.md#bigquery-deferrable-execution-and-durable-recovery) for the full design and upstream comparison.
+
+- **Synchronous fallbacks**: `deferrable=False`, `dry_run=True`, and empty `records=[]` loads remain synchronous and never defer.
+- **Deadlines and cancellation**: remaining deadline from `execution_timeout` / `job_timeout_ms` is carried across resume on a fresh worker; `cancel_on_kill` is forwarded to `BigQueryInsertJobTrigger` only when the installed `apache-airflow-providers-google` trigger accepts it.
+- **Outlets**: when `emit_asset=True`, exactly one Airflow Asset outlet is emitted on final task success (zero on defer, error, cancel, or timeout).
+- **Checkpoint safety**: only JSON primitives are persisted; raw `records` payloads and secret keys/patterns are rejected or excluded.

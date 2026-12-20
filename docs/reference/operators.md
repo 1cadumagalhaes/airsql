@@ -7,6 +7,17 @@ description: "API reference for the operator classes, for wiring tasks with >> i
 
 AirSQL operators share the same immutable logical definition: `op.definition` returns a `SQLTransformationDefinition` and `op.inspect_static()` returns a `StaticSQLInspection` without reading files or resolving connections. Direct operators accept inline SQL, `sql=File(...)`, or `sql_file=...`; SQL files are read lazily at task runtime.
 
+## Deferrable Execution and Durable Recovery
+
+All SQL operators, `SQLCheckOperator`, `DataFrameLoadOperator`, `DataFrameMergeOperator`, [`BigQueryCopyTableOperator`](../usage/transfers/bigquery-copy-load.md#bigquerycopytableoperator), and [`BigQueryLoadRecordsOperator`](../usage/transfers/bigquery-copy-load.md#bigqueryloadrecordsoperator) (as well as all `@sql.*` decorators, keyword-only) accept:
+
+- `deferrable: bool = False` — releases the Airflow worker slot via `BigQueryInsertJobTrigger` on same-connection BigQuery operations (`ValueError` on non-BigQuery or cross-database targets).
+- `durable: bool = True` — enables Airflow 3.3+ `task_state_store` checkpointing and deterministic job ID reconciliation for both sync and deferred BigQuery jobs (gracefully disabled on Airflow `< 3.3` or when the store is unavailable).
+- `poll_interval: float = 4.0` — trigger polling interval in seconds when `deferrable=True`.
+- `cancel_on_kill: bool = True` — cancels the remote BigQuery job on kill or timeout (forwarded to `BigQueryInsertJobTrigger` only when accepted by the installed `apache-airflow-providers-google`).
+
+`job_timeout_ms` is also accepted on `DataFrameLoadOperator`, `DataFrameMergeOperator`, `BigQueryCopyTableOperator`, and `BigQueryLoadRecordsOperator`. Sync mode (`deferrable=False`), `dry_run=True`, and empty `records=[]` loads stay synchronous; exactly one Airflow Asset outlet is emitted on final task success; and temporary/staging tables are dropped in `execute_complete()`. See the [Query Guide](../usage/query/index.md#bigquery-deferrable-execution-and-durable-recovery) and [BigQuery Copy & Load](../usage/transfers/bigquery-copy-load.md) guides for details.
+
 ## BaseSQLOperator
 
 ::: airsql.operators.BaseSQLOperator
