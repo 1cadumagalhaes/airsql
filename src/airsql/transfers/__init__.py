@@ -12,11 +12,20 @@ if TYPE_CHECKING:
     )
     from airsql.transfers.bigquery_postgres import BigQueryToPostgresOperator
     from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-    from airsql.transfers.multi import MultiTransferOperator
+    from airsql.transfers.multi import (
+        AmbiguousNonIdempotentRetryError,
+        CheckpointPlanMismatchError,
+        MultiTransferCheckpointError,
+        MultiTransferOperator,
+    )
     from airsql.transfers.postgres_bigquery import PostgresToBigQueryOperator
     from airsql.transfers.postgres_gcs import PostgresToGCSOperator
 
 _EXPORTS: dict[str, tuple[str, str]] = {
+    'AmbiguousNonIdempotentRetryError': (
+        'airsql.transfers.multi',
+        'AmbiguousNonIdempotentRetryError',
+    ),
     'BigQueryCopyTableOperator': (
         'airsql.transfers.bigquery_ops',
         'BigQueryCopyTableOperator',
@@ -29,9 +38,17 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         'airsql.transfers.bigquery_postgres',
         'BigQueryToPostgresOperator',
     ),
+    'CheckpointPlanMismatchError': (
+        'airsql.transfers.multi',
+        'CheckpointPlanMismatchError',
+    ),
     'GCSToPostgresOperator': (
         'airsql.transfers.gcs_postgres',
         'GCSToPostgresOperator',
+    ),
+    'MultiTransferCheckpointError': (
+        'airsql.transfers.multi',
+        'MultiTransferCheckpointError',
     ),
     'MultiTransferOperator': (
         'airsql.transfers.multi',
@@ -52,10 +69,13 @@ _EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    'AmbiguousNonIdempotentRetryError',
     'BigQueryCopyTableOperator',
     'BigQueryLoadRecordsOperator',
     'BigQueryToPostgresOperator',
+    'CheckpointPlanMismatchError',
     'GCSToPostgresOperator',
+    'MultiTransferCheckpointError',
     'MultiTransferOperator',
     'PostgresToBigQueryOperator',
     'PostgresToGCSOperator',
