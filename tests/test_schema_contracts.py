@@ -15,6 +15,12 @@ import pytest
 from google.cloud import bigquery as bq
 from pydantic import ValidationError
 
+from airsql import modes
+from airsql.backends.bigquery import (
+    BigQueryBackend,
+    BigQuerySubmitOptions,
+    _target_fingerprint,
+)
 from airsql.schema import (
     CanonicalType,
     ChangeKind,
@@ -36,6 +42,7 @@ from airsql.schema import (
     schema_from_postgres_columns,
 )
 from airsql.table import Table
+from tests.conftest import FakeBigQueryHook, FakeBQClient, FakeBQJob
 
 
 def _col(
@@ -1966,3 +1973,816 @@ class TestSchemaModelSerialization:
         assert schema_from_dataframe(df).by_name['x'].canonical_type is (
             CanonicalType.UNKNOWN
         )
+
+
+class _UpdatingBQClient(FakeBQClient):
+    """FakeBQClient variant supporting schema update_table calls."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.updates: list[tuple[str, list[str], list[dict[str, Any]]]] = []
+
+    def update_table(self, table: bq.Table, fields: list[str]) -> bq.Table:
+        key = f'{table.project}.{table.dataset_id}.{table.table_id}'
+        self.tables[key] = table
+        self.updates.append((
+            key,
+            list(fields),
+            [field.to_api_repr() for field in table.schema],
+        ))
+        return table
+
+
+def _bq_backend(
+    monkeypatch: pytest.MonkeyPatch,
+    client: FakeBQClient | None = None,
+) -> tuple[BigQueryBackend, FakeBQClient]:
+    chosen = client or FakeBQClient()
+    hook = FakeBigQueryHook(client=chosen)
+    backend = BigQueryBackend('bigquery_conn')
+    monkeypatch.setattr(backend, '_get_hook', lambda: hook)
+    return backend, chosen
+
+
+def _bq_target(
+    name: str = 'orders',
+    *,
+    contract: SchemaContract | None = None,
+    schema_fields: list[dict[str, Any]] | None = None,
+) -> Table:
+    return Table(
+        conn_id='bigquery_conn',
+        table_name=f'ds.{name}',
+        project='test-project',
+        db_type='bigquery',
+        schema_contract=contract,
+        schema_fields=schema_fields,
+    )
+
+
+def _seed_bq_table(
+    client: FakeBQClient,
+    table_id: str,
+    fields: list[bq.SchemaField],
+) -> bq.Table:
+    table = bq.Table(table_id, schema=list(fields))
+    client.tables[table_id] = table
+    return table
+
+
+def _install_query_schema(
+    client: FakeBQClient,
+    source_fields: list[bq.SchemaField],
+    *,
+    affected: int = 3,
+) -> None:
+    def _handler(sql: str, cfg: Any, loc: str | None) -> FakeBQJob:
+        _ = (sql, loc)
+        if getattr(cfg, 'dry_run', False):
+            return FakeBQJob(schema=list(source_fields))
+        return FakeBQJob(num_dml_affected_rows=affected)
+
+    client.query_handler = _handler
+
+
+def _actual_queries(client: FakeBQClient) -> list[tuple[str, Any]]:
+    return [
+        (sql, cfg)
+        for sql, cfg, _ in client.queries
+        if not getattr(cfg, 'dry_run', False)
+    ]
+
+
+def _assert_untouched(client: FakeBQClient, *, dry_runs: int = 0) -> None:
+    assert len(client.queries) == dry_runs
+    assert all(getattr(cfg, 'dry_run', False) for _, cfg, _ in client.queries)
+    assert client.loads == []
+    assert client.created_tables == []
+    assert client.deleted_tables == []
+
+
+class TestBigQuerySchemaContracts:
+    def test_get_table_schema_spec_live_fallback_and_empty(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        backend, client = _bq_backend(monkeypatch)
+        target = _bq_target()
+        fields = [
+            bq.SchemaField('id', 'INT64', mode='REQUIRED'),
+            bq.SchemaField('name', 'STRING'),
+        ]
+        _seed_bq_table(client, 'test-project.ds.orders', fields)
+
+        live = backend.get_table_schema_spec(target)
+        assert live.dialect == 'bigquery'
+        assert live.names == ('id', 'name')
+        assert live.by_name['id'].nullable is False
+        assert live.by_name['name'].nullable is True
+
+        fallback_target = _bq_target(
+            'declared',
+            schema_fields=[
+                {'name': 'id', 'type': 'INT64', 'mode': 'REQUIRED'},
+            ],
+        )
+        missing = backend.get_table_schema_spec(fallback_target)
+        assert missing.names == ('id',)
+        assert missing.by_name['id'].nullable is False
+
+        empty = backend.get_table_schema_spec(_bq_target('missing'))
+        assert empty.columns == ()
+        assert empty.dialect == 'bigquery'
+
+    def test_target_fingerprint_only_includes_contract_when_set(self) -> None:
+        plain = _bq_target()
+        plain_fp = _target_fingerprint(plain, 'proj.ds.orders')
+        assert 'schema_contract' not in plain_fp
+        assert set(plain_fp) == {
+            'tid',
+            'location',
+            'project',
+            'partition_by',
+            'partition_type',
+            'cluster_by',
+            'schema_fields',
+        }
+
+        contract = SchemaContract.strict()
+        contracted = _bq_target(contract=contract)
+        contracted_fp = _target_fingerprint(contracted, 'proj.ds.orders')
+        assert contracted_fp['schema_contract'] == contract.to_dict()
+        without_contract = dict(contracted_fp)
+        without_contract.pop('schema_contract')
+        assert without_contract == plain_fp
+
+    @pytest.mark.parametrize(
+        ('mode', 'expected'),
+        [
+            (modes.Append(), 'SELECT `value`, `name`, `id` FROM ('),
+            (modes.Replace(truncate=True), 'SELECT `value`, `name`, `id` FROM ('),
+            (
+                modes.DeleteInsert(where='id > 0'),
+                'INSERT INTO `test-project.ds.orders` (`value`, `name`, `id`) '
+                'SELECT `value`, `name`, `id` FROM (',
+            ),
+            (
+                modes.Merge(conflict_columns=('id',)),
+                'USING (SELECT `value`, `name`, `id` FROM (',
+            ),
+        ],
+    )
+    def test_sql_reordered_columns_emit_projection(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: Any,
+        expected: str,
+    ) -> None:
+        backend, client = _bq_backend(monkeypatch)
+        target_fields = [
+            bq.SchemaField('id', 'INT64'),
+            bq.SchemaField('name', 'STRING'),
+            bq.SchemaField('value', 'INT64'),
+        ]
+        source_fields = [
+            bq.SchemaField('value', 'INT64'),
+            bq.SchemaField('name', 'STRING'),
+            bq.SchemaField('id', 'INT64'),
+        ]
+        _seed_bq_table(client, 'test-project.ds.orders', target_fields)
+        _install_query_schema(client, source_fields)
+        contract = SchemaContract.compatible()
+        target = _bq_target(contract=contract)
+
+        summary = backend.execute_sql_to_table(
+            'SELECT value, name, id FROM src', target, mode
+        )
+
+        actual = _actual_queries(client)
+        assert len(actual) == 1
+        assert expected in actual[0][0]
+        assert 'AS _src' in actual[0][0]
+        assert summary.validation_errors == ()
+
+    @pytest.mark.parametrize(
+        'mode',
+        [
+            modes.Append(),
+            modes.Replace(truncate=True),
+            modes.DeleteInsert(where='id > 0'),
+            modes.Merge(conflict_columns=('id',)),
+        ],
+    )
+    def test_dataframe_reordered_extra_columns_sliced_by_name(
+        self, monkeypatch: pytest.MonkeyPatch, mode: Any
+    ) -> None:
+        backend, client = _bq_backend(monkeypatch)
+        target_fields = [
+            bq.SchemaField('id', 'INT64'),
+            bq.SchemaField('name', 'STRING'),
+        ]
+        _seed_bq_table(client, 'test-project.ds.orders', target_fields)
+        contract = SchemaContract.compatible()
+        target = _bq_target(contract=contract)
+        df = pd.DataFrame({
+            'extra': ['x', 'y'],
+            'name': ['alice', 'bob'],
+            'id': [1, 2],
+        })
+
+        backend.write_dataframe(df, target, mode)
+
+        assert len(client.loads) == 1
+        loaded_df = client.loads[0][0]
+        assert list(loaded_df.columns) == ['name', 'id']
+        if isinstance(mode, modes.DeleteInsert):
+            actual = _actual_queries(client)
+            assert len(actual) == 1
+            assert (
+                'INSERT INTO `test-project.ds.orders` (`name`, `id`) '
+                'SELECT `name`, `id` FROM `test-project.ds.orders_tmp_'
+            ) in actual[0][0]
+        elif isinstance(mode, modes.Merge):
+            actual = _actual_queries(client)
+            assert len(actual) == 1
+            assert 'MERGE `test-project.ds.orders` AS target' in actual[0][0]
+            assert (
+                'USING (SELECT `name`, `id` FROM `test-project.ds.orders_tmp_'
+                in actual[0][0]
+            )
+            assert 'AS source' in actual[0][0]
+        else:
+            assert _actual_queries(client) == []
+
+    @pytest.mark.parametrize(
+        ('source_field', 'target_field', 'expect_warning'),
+        [
+            (
+                bq.SchemaField('amount', 'NUMERIC', precision=10, scale=2),
+                bq.SchemaField('amount', 'NUMERIC', precision=20, scale=4),
+                'Decimal bounds changed',
+            ),
+            (
+                bq.SchemaField('amount', 'NUMERIC', precision=10, scale=2),
+                bq.SchemaField('amount', 'BIGNUMERIC', precision=40, scale=10),
+                'Lossless cast from decimal to bigdecimal',
+            ),
+        ],
+    )
+    def test_numeric_precision_widening_succeeds(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        source_field: bq.SchemaField,
+        target_field: bq.SchemaField,
+        expect_warning: str,
+    ) -> None:
+        backend, client = _bq_backend(monkeypatch)
+        _seed_bq_table(client, 'test-project.ds.orders', [target_field])
+        _install_query_schema(client, [source_field], affected=1)
+        target = _bq_target(contract=SchemaContract.compatible())
+
+        summary = backend.execute_sql_to_table(
+            'SELECT 1 AS amount', target, modes.Append()
+        )
+
+        assert len(_actual_queries(client)) == 1
+        assert any(expect_warning in w for w in summary.validation_warnings)
+
+    @pytest.mark.parametrize(
+        ('source_field', 'target_field'),
+        [
+            (
+                bq.SchemaField('amount', 'NUMERIC', precision=20, scale=4),
+                bq.SchemaField('amount', 'NUMERIC', precision=10, scale=2),
+            ),
+            (
+                bq.SchemaField('amount', 'INT64'),
+                bq.SchemaField('amount', 'NUMERIC', precision=5, scale=0),
+            ),
+        ],
+    )
+    def test_numeric_narrowing_and_integer_overflow_rejected_untouched(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        source_field: bq.SchemaField,
+        target_field: bq.SchemaField,
+    ) -> None:
+        backend, client = _bq_backend(monkeypatch)
+        table = _seed_bq_table(client, 'test-project.ds.orders', [target_field])
+        before = [field.to_api_repr() for field in table.schema]
+        _install_query_schema(client, [source_field], affected=1)
+        target = _bq_target(contract=SchemaContract.compatible())
+
+        with pytest.raises(SchemaContractError):
+            backend.execute_sql_to_table('SELECT 1 AS amount', target, modes.Append())
+
+        _assert_untouched(client, dry_runs=1)
+        assert [field.to_api_repr() for field in table.schema] == before
+
+    def test_timestamp_vs_datetime_mismatch_and_safe_cast(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        backend, client = _bq_backend(monkeypatch)
+        target_field = bq.SchemaField('ts', 'DATETIME')
+        source_field = bq.SchemaField('ts', 'TIMESTAMP')
+        _seed_bq_table(client, 'test-project.ds.orders', [target_field])
+        _install_query_schema(client, [source_field], affected=1)
+        target = _bq_target(contract=SchemaContract.compatible())
+
+        with pytest.raises(SchemaContractError):
+            backend.execute_sql_to_table('SELECT ts FROM src', target, modes.Append())
+        _assert_untouched(client, dry_runs=1)
+
+        authorized = SchemaContract.compatible(safe_casts=(('TIMESTAMP', 'DATETIME'),))
+        summary = backend.execute_sql_to_table(
+            'SELECT ts FROM src',
+            _bq_target(contract=authorized),
+            modes.Append(),
+        )
+        actual = _actual_queries(client)
+        assert len(actual) == 1
+        assert 'CAST(`ts` AS DATETIME) AS `ts`' in actual[0][0]
+        assert summary.validation_errors == ()
+
+    def test_required_target_rejects_nullable_source(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        backend, client = _bq_backend(monkeypatch)
+        target_fields = [bq.SchemaField('id', 'INT64', mode='REQUIRED')]
+        table = _seed_bq_table(client, 'test-project.ds.orders', target_fields)
+        before = [field.to_api_repr() for field in table.schema]
+        contract = SchemaContract.compatible()
+        target = _bq_target(contract=contract)
+
+        # DataFrame containing None is nullable -> REQUIRED target rejected.
+        df = pd.DataFrame({'id': pd.Series([1, None], dtype='float64')})
+        with pytest.raises(SchemaContractError):
+            backend.write_dataframe(df, target, modes.Append())
+        assert client.queries == []
+        assert client.loads == []
+        assert client.created_tables == []
+        assert client.deleted_tables == []
+
+        # SQL query nullability is unknown from_query -> warning under
+        # allow_widening.
+        source_fields = [bq.SchemaField('id', 'INT64', mode='NULLABLE')]
+        _install_query_schema(client, source_fields, affected=1)
+        summary = backend.execute_sql_to_table(
+            'SELECT id FROM src', target, modes.Append()
+        )
+        assert 'Source column nullability is unknown' in ' '.join(
+            summary.validation_warnings
+        )
+        assert len(_actual_queries(client)) == 1
+
+        # Strict promotes the unknown nullability to error before any write.
+        strict_backend, strict_client = _bq_backend(monkeypatch)
+        _seed_bq_table(strict_client, 'test-project.ds.orders', target_fields)
+        _install_query_schema(strict_client, source_fields, affected=1)
+        with pytest.raises(SchemaContractError):
+            strict_backend.execute_sql_to_table(
+                'SELECT id FROM src',
+                _bq_target(contract=SchemaContract.strict()),
+                modes.Append(),
+            )
+        _assert_untouched(strict_client, dry_runs=1)
+        assert [field.to_api_repr() for field in table.schema] == before
+        assert summary.validation_errors == ()
+
+    def test_omitted_defaulted_and_missing_required_columns(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        backend, client = _bq_backend(monkeypatch)
+        target_fields = [
+            bq.SchemaField('id', 'INT64'),
+            bq.SchemaField(
+                'created_at',
+                'TIMESTAMP',
+                default_value_expression='CURRENT_TIMESTAMP()',
+            ),
+        ]
+        _seed_bq_table(client, 'test-project.ds.orders', target_fields)
+        _install_query_schema(client, [bq.SchemaField('id', 'INT64')], affected=1)
+        contract = SchemaContract.compatible()
+        target = _bq_target(contract=contract)
+
+        summary = backend.execute_sql_to_table(
+            'SELECT id FROM src', target, modes.Append()
+        )
+        actual = _actual_queries(client)
+        assert len(actual) == 1
+        assert actual[0][0] == 'SELECT `id` FROM (SELECT id FROM src) AS _src'
+        assert 'default will be used' in ' '.join(summary.validation_warnings)
+
+        df = pd.DataFrame({'id': [1, 2]})
+        backend.write_dataframe(df, target, modes.Append())
+        assert list(client.loads[-1][0].columns) == ['id']
+
+        req_fields = [
+            bq.SchemaField('id', 'INT64'),
+            bq.SchemaField('req', 'STRING', mode='REQUIRED'),
+        ]
+        req_client = FakeBQClient()
+        req_backend, _ = _bq_backend(monkeypatch, req_client)
+        _seed_bq_table(req_client, 'test-project.ds.orders', req_fields)
+        _install_query_schema(req_client, [bq.SchemaField('id', 'INT64')], affected=1)
+        with pytest.raises(SchemaContractError):
+            req_backend.execute_sql_to_table(
+                'SELECT id FROM src',
+                _bq_target(contract=contract),
+                modes.Append(),
+            )
+        _assert_untouched(req_client, dry_runs=1)
+        req_client.queries.clear()
+
+        with pytest.raises(SchemaContractError):
+            req_backend.write_dataframe(
+                pd.DataFrame({'id': [1]}),
+                _bq_target(contract=contract),
+                modes.Append(),
+            )
+        assert req_client.loads == []
+        assert req_client.queries == []
+
+    def test_new_column_policies_fail_and_ignore(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target_fields = [
+            bq.SchemaField('id', 'INT64'),
+            bq.SchemaField('name', 'STRING'),
+        ]
+        source_fields = [
+            *target_fields,
+            bq.SchemaField('extra', 'STRING'),
+        ]
+
+        fail_backend, fail_client = _bq_backend(monkeypatch)
+        _seed_bq_table(fail_client, 'test-project.ds.orders', target_fields)
+        _install_query_schema(fail_client, source_fields, affected=1)
+        fail_contract = SchemaContract(new_columns='fail')
+        with pytest.raises(SchemaContractError):
+            fail_backend.execute_sql_to_table(
+                'SELECT id, name, extra FROM src',
+                _bq_target(contract=fail_contract),
+                modes.Append(),
+            )
+        _assert_untouched(fail_client, dry_runs=1)
+
+        ignore_backend, ignore_client = _bq_backend(monkeypatch)
+        _seed_bq_table(ignore_client, 'test-project.ds.orders', target_fields)
+        _install_query_schema(ignore_client, source_fields, affected=1)
+        ignore_contract = SchemaContract.compatible()
+        summary = ignore_backend.execute_sql_to_table(
+            'SELECT id, name, extra FROM src',
+            _bq_target(contract=ignore_contract),
+            modes.Append(),
+        )
+        actual = _actual_queries(ignore_client)
+        assert len(actual) == 1
+        assert actual[0][0] == (
+            'SELECT `id`, `name` FROM (SELECT id, name, extra FROM src) AS _src'
+        )
+        assert 'will be ignored' in ' '.join(summary.validation_warnings)
+
+    def test_evolve_new_columns_append_sql_and_dataframe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target_fields = [
+            bq.SchemaField('id', 'INT64'),
+            bq.SchemaField('name', 'STRING'),
+        ]
+        source_fields = [
+            *target_fields,
+            bq.SchemaField('extra', 'STRING'),
+        ]
+        evolve_contract = SchemaContract.evolve()
+
+        evolve_backend, evolve_client = _bq_backend(monkeypatch)
+        _seed_bq_table(evolve_client, 'test-project.ds.orders', target_fields)
+        _install_query_schema(evolve_client, source_fields, affected=1)
+        evolve_backend.execute_sql_to_table(
+            'SELECT id, name, extra FROM src',
+            _bq_target(contract=evolve_contract),
+            modes.Append(),
+        )
+        actual = _actual_queries(evolve_client)
+        assert len(actual) == 1
+        assert actual[0][1].schema_update_options == [
+            bq.SchemaUpdateOption.ALLOW_FIELD_ADDITION
+        ]
+
+        df_fields = [
+            {'name': 'id', 'type': 'INT64', 'mode': 'NULLABLE'},
+            {'name': 'name', 'type': 'STRING', 'mode': 'NULLABLE'},
+        ]
+        df_backend, df_client = _bq_backend(monkeypatch)
+        _seed_bq_table(df_client, 'test-project.ds.orders', target_fields)
+        df_target = _bq_target(contract=evolve_contract, schema_fields=df_fields)
+        df = pd.DataFrame({
+            'id': [1, 2],
+            'name': ['a', 'b'],
+            'extra': ['x', 'y'],
+        })
+        df_backend.write_dataframe(df, df_target, modes.Append())
+        cfg = df_client.loads[-1][2]
+        assert cfg.schema_update_options == [bq.SchemaUpdateOption.ALLOW_FIELD_ADDITION]
+        schema_names = [field.name for field in cfg.schema]
+        assert schema_names == ['id', 'name', 'extra']
+        assert cfg.schema[2].mode == 'NULLABLE'
+
+    def test_evolve_new_columns_merge_and_delete_insert_update_table(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target_fields = [
+            bq.SchemaField('id', 'INT64'),
+            bq.SchemaField('name', 'STRING'),
+        ]
+        source_fields = [
+            *target_fields,
+            bq.SchemaField('extra', 'STRING'),
+        ]
+        evolve_contract = SchemaContract.evolve()
+
+        merge_updating = _UpdatingBQClient()
+        merge_backend, merge_client = _bq_backend(monkeypatch, merge_updating)
+        _seed_bq_table(merge_client, 'test-project.ds.orders', target_fields)
+        _install_query_schema(merge_client, source_fields, affected=1)
+        merge_backend.execute_sql_to_table(
+            'SELECT id, name, extra FROM src',
+            _bq_target(contract=evolve_contract),
+            modes.Merge(conflict_columns=('id',)),
+        )
+        assert len(merge_updating.updates) == 1
+        assert merge_updating.updates[0][0] == 'test-project.ds.orders'
+        extra_field = merge_updating.updates[0][2][-1]
+        assert extra_field['name'] == 'extra'
+        assert extra_field['mode'] == 'NULLABLE'
+        assert '`extra`' in _actual_queries(merge_client)[0][0]
+
+        df_fields = [
+            {'name': 'id', 'type': 'INT64', 'mode': 'NULLABLE'},
+            {'name': 'name', 'type': 'STRING', 'mode': 'NULLABLE'},
+        ]
+        df = pd.DataFrame({
+            'id': [1, 2],
+            'name': ['a', 'b'],
+            'extra': ['x', 'y'],
+        })
+        del_updating = _UpdatingBQClient()
+        del_backend, del_client = _bq_backend(monkeypatch, del_updating)
+        _seed_bq_table(del_client, 'test-project.ds.orders', target_fields)
+        del_target = _bq_target(contract=evolve_contract, schema_fields=df_fields)
+        del_backend.write_dataframe(df, del_target, modes.DeleteInsert(where='id > 0'))
+        assert len(del_updating.updates) == 1
+        assert del_updating.updates[0][2][-1]['name'] == 'extra'
+        assert del_updating.updates[0][2][-1]['mode'] == 'NULLABLE'
+        last_sql = del_client.queries[-1][0]
+        assert (
+            'INSERT INTO `test-project.ds.orders` (`id`, `name`, `extra`)' in last_sql
+        )
+
+    def test_dry_run_reports_validation_errors_and_warnings(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target_fields = [
+            bq.SchemaField('id', 'INT64'),
+            bq.SchemaField('name', 'STRING'),
+        ]
+        source_fields = [
+            *target_fields,
+            bq.SchemaField('extra', 'STRING'),
+        ]
+
+        # SQL warning under ignore policy.
+        backend, client = _bq_backend(monkeypatch)
+        _seed_bq_table(client, 'test-project.ds.orders', target_fields)
+        _install_query_schema(client, source_fields, affected=1)
+        warn_summary = backend.execute_sql_to_table(
+            'SELECT id, name, extra FROM src',
+            _bq_target(contract=SchemaContract.compatible()),
+            modes.Append(),
+            dry_run=True,
+        )
+        assert warn_summary.dry_run is True
+        assert warn_summary.validation_errors == ()
+        assert any('will be ignored' in w for w in warn_summary.validation_warnings)
+        _assert_untouched(client, dry_runs=1)
+
+        # SQL error under fail policy is reported, not raised.
+        err_backend, err_client = _bq_backend(monkeypatch)
+        _seed_bq_table(err_client, 'test-project.ds.orders', target_fields)
+        _install_query_schema(err_client, source_fields, affected=1)
+        err_summary = err_backend.execute_sql_to_table(
+            'SELECT id, name, extra FROM src',
+            _bq_target(contract=SchemaContract(new_columns='fail')),
+            modes.Append(),
+            dry_run=True,
+        )
+        assert err_summary.dry_run is True
+        assert err_summary.validation_errors
+        _assert_untouched(err_client, dry_runs=1)
+
+        # DataFrame dry-run performs no queries, loads, or mutations.
+        df_backend, df_client = _bq_backend(monkeypatch)
+        _seed_bq_table(df_client, 'test-project.ds.orders', target_fields)
+        df = pd.DataFrame({
+            'id': [1, 2],
+            'name': ['a', 'b'],
+            'extra': ['x', 'y'],
+        })
+        df_warn = df_backend.write_dataframe(
+            df,
+            _bq_target(contract=SchemaContract.compatible()),
+            modes.Append(),
+            dry_run=True,
+        )
+        assert df_warn.dry_run is True
+        assert df_warn.validation_errors == ()
+        assert any('will be ignored' in w for w in df_warn.validation_warnings)
+        assert df_client.queries == []
+        assert df_client.loads == []
+        assert df_client.created_tables == []
+        assert df_client.deleted_tables == []
+
+        _seed_bq_table(
+            df_client,
+            'test-project.ds.required',
+            [bq.SchemaField('id', 'INT64', mode='REQUIRED')],
+        )
+        df_err = df_backend.write_dataframe(
+            pd.DataFrame({'id': pd.Series([1, None], dtype='float64')}),
+            _bq_target('required', contract=SchemaContract.compatible()),
+            modes.Append(),
+            dry_run=True,
+        )
+        assert df_err.validation_errors
+        assert df_client.queries == []
+        assert df_client.loads == []
+
+    def test_durable_submitters_reject_incompatible_before_side_effects(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target_fields = [
+            bq.SchemaField('id', 'INT64'),
+            bq.SchemaField('name', 'STRING'),
+        ]
+        source_fields = [
+            *target_fields,
+            bq.SchemaField('extra', 'STRING'),
+        ]
+
+        # Durable SQL submit via target.schema_contract.
+        backend, client = _bq_backend(monkeypatch)
+        _seed_bq_table(client, 'test-project.ds.orders', target_fields)
+        _install_query_schema(client, source_fields, affected=1)
+        target = _bq_target(contract=SchemaContract(new_columns='fail'))
+        with pytest.raises(SchemaContractError):
+            backend.submit_sql_to_table(
+                'SELECT id, name, extra FROM src', target, modes.Append()
+            )
+        _assert_untouched(client, dry_runs=1)
+
+        # Durable DataFrame submit via explicit options contract.
+        df_backend, df_client = _bq_backend(monkeypatch)
+        _seed_bq_table(df_client, 'test-project.ds.orders', target_fields)
+        df = pd.DataFrame({
+            'id': [1, 2],
+            'name': ['a', 'b'],
+            'extra': ['x', 'y'],
+        })
+        with pytest.raises(SchemaContractError):
+            df_backend.submit_load_dataframe(
+                df,
+                _bq_target('orders'),
+                modes.Append(),
+                options=BigQuerySubmitOptions(schema_contract=SchemaContract.strict()),
+            )
+        assert df_client.queries == []
+        assert df_client.loads == []
+        assert df_client.created_tables == []
+        assert df_client.deleted_tables == []
+
+    def test_staged_dataframe_dml_contract_named_projection_with_cast(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        backend, client = _bq_backend(monkeypatch)
+        target_fields = [
+            bq.SchemaField('id', 'INT64'),
+            bq.SchemaField('amount', 'NUMERIC', precision=38, scale=9),
+        ]
+        stage_fields = [
+            bq.SchemaField('id', 'INT64'),
+            bq.SchemaField('amount', 'INT64'),
+        ]
+        _seed_bq_table(client, 'test-project.ds.orders', target_fields)
+        _seed_bq_table(client, 'test-project.ds.orders_tmp_abc', stage_fields)
+        contract = SchemaContract.compatible()
+        target = _bq_target(contract=contract)
+
+        backend.submit_staged_dataframe_dml(
+            stage_table_id='test-project.ds.orders_tmp_abc',
+            stage_columns=('id', 'amount'),
+            target=target,
+            mode=modes.DeleteInsert(where='id > 0'),
+            rows_input=2,
+            options=BigQuerySubmitOptions(schema_contract=contract),
+        )
+
+        actual = _actual_queries(client)
+        assert len(actual) == 1
+        sql = actual[0][0]
+        assert (
+            'INSERT INTO `test-project.ds.orders` (`id`, `amount`) '
+            'SELECT `id`, CAST(`amount` AS NUMERIC) AS `amount` '
+            'FROM `test-project.ds.orders_tmp_abc`'
+        ) in sql
+
+    def test_evolve_replace_truncate_omits_schema_update_options(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # SQL path: WRITE_TRUNCATE must NOT set schema_update_options.
+        backend, client = _bq_backend(monkeypatch)
+        target_fields = [bq.SchemaField('id', 'INT64')]
+        source_fields = [
+            bq.SchemaField('id', 'INT64'),
+            bq.SchemaField('extra', 'STRING'),
+        ]
+        _seed_bq_table(client, 'test-project.ds.orders', target_fields)
+        _install_query_schema(client, source_fields, affected=1)
+        backend.execute_sql_to_table(
+            'SELECT id, extra FROM src',
+            _bq_target(contract=SchemaContract.evolve()),
+            modes.Replace(truncate=True),
+        )
+        _, write_cfg = _actual_queries(client)[-1]
+        assert write_cfg.write_disposition == 'WRITE_TRUNCATE'
+        assert not getattr(write_cfg, 'schema_update_options', None)
+
+        # DataFrame path: WRITE_TRUNCATE omits schema_update_options yet keeps new
+        # evolved column in LoadJobConfig.schema when target.schema_fields is set.
+        df_backend, df_client = _bq_backend(monkeypatch)
+        _seed_bq_table(df_client, 'test-project.ds.orders', target_fields)
+        df_target = _bq_target(contract=SchemaContract.evolve()).model_copy(
+            update={'schema_fields': [{'name': 'id', 'type': 'INT64'}]}
+        )
+        df_backend.write_dataframe(
+            pd.DataFrame({'id': [1, 2], 'extra': ['a', 'b']}),
+            df_target,
+            modes.Replace(truncate=True),
+        )
+        assert len(df_client.loads) == 1
+        _, _, load_cfg, _ = df_client.loads[0]
+        assert load_cfg.write_disposition == 'WRITE_TRUNCATE'
+        assert not getattr(load_cfg, 'schema_update_options', None)
+        assert [f.name for f in load_cfg.schema] == ['id', 'extra']
+        assert load_cfg.schema[1].mode == 'NULLABLE'
+
+    def test_bq_cast_type_array_and_explicit_contract_fingerprint(self) -> None:
+        from airsql.backends.bigquery import (  # noqa: PLC0415
+            _bq_cast_type,
+            _target_fingerprint,
+        )
+
+        assert (
+            _bq_cast_type(
+                _col('tags', CanonicalType.ARRAY, element_type=CanonicalType.INT64)
+            )
+            == 'ARRAY<INT64>'
+        )
+        assert (
+            _bq_cast_type(
+                _col('labels', CanonicalType.ARRAY, element_type=CanonicalType.STRING)
+            )
+            == 'ARRAY<STRING>'
+        )
+        target = _bq_target('orders')
+        fp_none = _target_fingerprint(target, 'test-project.ds.orders')
+        assert 'schema_contract' not in fp_none
+        fp_strict = _target_fingerprint(
+            target, 'test-project.ds.orders', contract=SchemaContract.strict()
+        )
+        assert fp_strict['schema_contract'] == SchemaContract.strict().to_dict()
+        assert fp_strict != fp_none
+
+    def test_dry_run_dataframe_applies_automatic_timestamp_column(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        backend, client = _bq_backend(monkeypatch)
+        _seed_bq_table(
+            client,
+            'test-project.ds.orders',
+            [
+                bq.SchemaField('id', 'INT64', mode='REQUIRED'),
+                bq.SchemaField('updated_at', 'DATETIME', mode='REQUIRED'),
+            ],
+        )
+        summary = backend.write_dataframe(
+            pd.DataFrame({'id': [1, 2]}),
+            _bq_target(contract=SchemaContract.compatible()),
+            modes.Append(),
+            dry_run=True,
+            timestamp_column='updated_at',
+        )
+        assert summary.dry_run is True
+        assert summary.validation_errors == ()
+        assert client.queries == []
+        assert client.loads == []

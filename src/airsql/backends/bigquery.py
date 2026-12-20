@@ -28,6 +28,18 @@ from airsql._recovery import (
     resolve_deadline_utc,
     resolve_timeout_seconds,
 )
+from airsql.schema import (
+    CanonicalType,
+    ColumnSpec,
+    SchemaContract,
+    SchemaContractError,
+    SchemaDiff,
+    SchemaSpec,
+    column_spec_to_bigquery_field,
+    evaluate_schema_contract,
+    schema_from_bigquery_fields,
+    schema_from_dataframe,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -98,6 +110,103 @@ def _q(name: str) -> str:
     return f'`{name}`'
 
 
+def _bq_cast_type(col: ColumnSpec) -> str:
+    field_type = str(column_spec_to_bigquery_field(col)['type'])
+    if col.canonical_type is CanonicalType.ARRAY:
+        return f'ARRAY<{field_type}>'
+    return field_type
+
+
+def _bq_col_list(cols: Sequence[str]) -> str:
+    return ', '.join(_q(name) for name in cols)
+
+
+def _bq_projection(cols: Sequence[str], cast_columns: Mapping[str, ColumnSpec]) -> str:
+    parts: list[str] = []
+    for name in cols:
+        target_col = cast_columns.get(name)
+        if target_col is not None:
+            parts.append(
+                f'CAST({_q(name)} AS {_bq_cast_type(target_col)}) AS {_q(name)}'
+            )
+        else:
+            parts.append(_q(name))
+    return ', '.join(parts)
+
+
+def _bq_projected_source(
+    body_sql: str,
+    cols: Sequence[str],
+    cast_columns: Mapping[str, ColumnSpec],
+) -> str:
+    projected = _bq_projection(cols, cast_columns)
+    return f'SELECT {projected} FROM ({body_sql}) AS _src'  # noqa: S608
+
+
+def _bq_staged_merge_source(
+    table_ref: str,
+    cols: Sequence[str],
+    cast_columns: Mapping[str, ColumnSpec],
+) -> str:
+    projected = _bq_projection(cols, cast_columns)
+    return f'(SELECT {projected} FROM {table_ref})'  # noqa: S608
+
+
+def _bq_named_insert_source(
+    table_ref: str,
+    cols: Sequence[str],
+    cast_columns: Mapping[str, ColumnSpec],
+) -> str:
+    projected = _bq_projection(cols, cast_columns)
+    return f'({_bq_col_list(cols)}) SELECT {projected} FROM {table_ref}'  # noqa: S608
+
+
+def _contract_columns(diff: SchemaDiff) -> tuple[str, ...]:
+    return (*diff.matched_columns, *(col.name for col in diff.columns_to_add))
+
+
+def _needs_bq_projection(diff: SchemaDiff) -> bool:
+    return bool(
+        diff.reordered
+        or diff.cast_columns
+        or diff.ignored_source_columns
+        or diff.omitted_defaulted_columns
+        or diff.columns_to_add
+    )
+
+
+def _add_bq_columns(
+    cl: bq.Client,
+    tid: str,
+    cols_to_add: Sequence[ColumnSpec],
+    type_overrides: Mapping[str, str] | None,
+) -> None:
+    if not cols_to_add:
+        return
+    update_table = getattr(cl, 'update_table', None)
+    if not callable(update_table):
+        raise RuntimeError(  # noqa: TRY004
+            'BigQuery client does not support update_table; cannot evolve schema'
+        )
+    mod = _bq()
+    tbl = cl.get_table(tid)
+    existing = list(tbl.schema or [])
+    existing_names = {field.name for field in existing}
+    additions = [
+        mod.SchemaField.from_api_repr(
+            column_spec_to_bigquery_field(
+                col, type_overrides=type_overrides, for_evolution=True
+            )
+        )
+        for col in cols_to_add
+        if col.name not in existing_names
+    ]
+    if not additions:
+        return
+    tbl.schema = [*existing, *additions]
+    update_table(tbl, ['schema'])
+
+
 def _bq_type(val: object) -> str:
     return next((t for c, t in _BQ_TYPES if isinstance(val, c)), 'STRING')
 
@@ -161,6 +270,36 @@ def _jkw(t: Table, disp: str) -> dict[str, Any]:
     }
 
 
+def _load_schema(
+    target: Table,
+    extra_fields: Sequence[ColumnSpec],
+    type_overrides: Mapping[str, str] | None,
+) -> list[bq.SchemaField] | None:
+    mod = _bq()
+    sf = target.schema_fields
+    schema = [mod.SchemaField.from_api_repr(f) for f in sf] if sf else None
+    if schema is None or not extra_fields:
+        return schema
+    existing = {field.name for field in schema}
+    additions = [
+        mod.SchemaField.from_api_repr(
+            column_spec_to_bigquery_field(
+                col, type_overrides=type_overrides, for_evolution=True
+            )
+        )
+        for col in extra_fields
+        if col.name not in existing
+    ]
+    return [*schema, *additions]
+
+
+def _load_jkw(target: Table, disp: str, *, schema_update: bool) -> dict[str, Any]:
+    jkw = _jkw(target, disp)
+    if schema_update:
+        jkw['schema_update_options'] = [_bq().SchemaUpdateOption.ALLOW_FIELD_ADDITION]
+    return jkw
+
+
 def _job_metrics(job: object) -> tuple[int | None, int | None]:
     nb = getattr(job, 'total_bytes_processed', None)
     dml = getattr(job, 'num_dml_affected_rows', None)
@@ -171,7 +310,7 @@ def _job_metrics(job: object) -> tuple[int | None, int | None]:
     return nb, dml
 
 
-def _sum(
+def _sum(  # noqa: PLR0913
     op: str,
     t0: float,
     fmt: str,
@@ -181,10 +320,11 @@ def _sum(
     dry: bool = False,
     nb: int | None = None,
     warnings: tuple[str, ...] = (),
+    errors: tuple[str, ...] = (),
 ) -> modes.OperationSummary:
     dur = time.monotonic() - t0
     return modes.OperationSummary(
-        op, rows, ld, 0, dur, None, fmt, (), warnings, dry, nb
+        op, rows, ld, 0, dur, None, fmt, errors, warnings, dry, nb
     )
 
 
@@ -227,6 +367,7 @@ class BigQuerySubmitOptions:
     location: str | None = None
     project: str | None = None
     on_job_submitted: Callable[[str, str, str], None] | None = None
+    schema_contract: SchemaContract | None = None
 
 
 def _require_str_field(data: Mapping[str, Any], name: str) -> str:
@@ -414,8 +555,13 @@ def _df_fingerprint(df: pd.DataFrame) -> str:
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:32]
 
 
-def _target_fingerprint(target: Table, tid: str) -> dict[str, Any]:
-    return {
+def _target_fingerprint(
+    target: Table,
+    tid: str,
+    *,
+    contract: SchemaContract | None = None,
+) -> dict[str, Any]:
+    fp: dict[str, Any] = {
         'tid': tid,
         'location': target.location,
         'project': target.project,
@@ -426,6 +572,10 @@ def _target_fingerprint(target: Table, tid: str) -> dict[str, Any]:
         'cluster_by': list(target.cluster_by) if target.cluster_by else None,
         'schema_fields': target.schema_fields,
     }
+    eff_contract = contract if contract is not None else target.schema_contract
+    if eff_contract is not None:
+        fp['schema_contract'] = eff_contract.to_dict()
+    return fp
 
 
 def _mode_fingerprint(mode: modes.WriteMode) -> dict[str, Any]:
@@ -602,6 +752,40 @@ class _ReconcileSpec:
     has_dml_metrics: bool = True
     rows_input: int = 0
     format_used: str = 'sql'
+
+
+@dataclass(frozen=True, slots=True)
+class _SqlContractPlan:
+    diff: SchemaDiff
+    existed: bool
+    query_sql: str
+    merge_source: str
+    delete_insert_src: str
+    schema_update: bool
+    add_columns: tuple[ColumnSpec, ...]
+    source_columns: tuple[str, ...]
+    type_overrides: Mapping[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class _DfContractPlan:
+    diff: SchemaDiff
+    existed: bool
+    prep: pd.DataFrame
+    columns: tuple[str, ...]
+    schema_update: bool
+    load_extra_fields: tuple[ColumnSpec, ...]
+    add_columns: tuple[ColumnSpec, ...]
+    type_overrides: Mapping[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class _StagedDmlPlan:
+    diff: SchemaDiff
+    existed: bool
+    columns: tuple[str, ...]
+    add_columns: tuple[ColumnSpec, ...]
+    type_overrides: Mapping[str, str]
 
 
 class BigQueryBackend:
@@ -1033,11 +1217,21 @@ class BigQueryBackend:
         proj = target.project or opts.project or getattr(cl, 'project', None)
         op = type(mode).__name__.lower()
         qp = _qp(opts.params)
+        contract = (
+            opts.schema_contract
+            if opts.schema_contract is not None
+            else target.schema_contract
+        )
+        plan = None
+        if contract is not None:
+            plan = self._sql_contract_plan(
+                (cl, tid, loc), sql, target, mode, contract, qp
+            )
         fp = compute_operation_fingerprint(
             'bigquery',
             op,
             sql,
-            _target_fingerprint(target, tid),
+            _target_fingerprint(target, tid, contract=contract),
             _mode_fingerprint(mode),
             opts.params,
             loc,
@@ -1057,6 +1251,7 @@ class BigQueryBackend:
                 job_id=job_id,
                 on_table_created=opts.on_table_created,
                 captured=captured,
+                contract_plan=plan,
             )
             return self._finish_submit(job_id, job, cl, loc, opts, captured)
 
@@ -1072,7 +1267,7 @@ class BigQueryBackend:
         )
         return self._reconcile_job(spec, _submit, captured)
 
-    def _submit_sql_write(
+    def _submit_sql_write(  # noqa: PLR0913
         self,
         ctx: tuple[bq.Client, str, str],
         sql: str,
@@ -1083,21 +1278,30 @@ class BigQueryBackend:
         job_id: str | None,
         on_table_created: Callable[[], None] | None,
         captured: dict[str, Any],
+        contract_plan: _SqlContractPlan | None = None,
     ) -> object:
         cl, tid, loc = ctx
         conflict, _ = _bq_exceptions()
-        if isinstance(mode, modes.Merge):
-            pr = cl.query(sql, job_config=self._qcfg(qp, dry=True), location=loc)
-            sc = [f.name for f in pr.schema] if pr.schema else []
-            stmt = self._build_merge_statement(
-                cl, target, tid, mode, f'({sql})', sc, qp
+        if contract_plan is not None and contract_plan.add_columns:
+            _add_bq_columns(
+                cl, tid, contract_plan.add_columns, contract_plan.type_overrides
             )
+        if isinstance(mode, modes.Merge):
+            if contract_plan is not None:
+                sc = list(contract_plan.source_columns)
+                merge_src = f'({contract_plan.merge_source})'
+            else:
+                pr = cl.query(sql, job_config=self._qcfg(qp, dry=True), location=loc)
+                sc = [f.name for f in pr.schema] if pr.schema else []
+                merge_src = f'({sql})'
+            stmt = self._build_merge_statement(cl, target, tid, mode, merge_src, sc, qp)
             return cl.query(
                 stmt,
                 job_config=self._qcfg(qp),
                 location=loc,
                 **_optional_job_id_kw(job_id),
             )
+        eff_sql = contract_plan.query_sql if contract_plan is not None else sql
         check_exists = (
             isinstance(mode, (modes.FailIfExists, modes.DeleteInsert))
             or on_table_created is not None
@@ -1109,7 +1313,9 @@ class BigQueryBackend:
             isinstance(mode, modes.FailIfExists) or on_table_created is not None
         )
         claim_schema = (
-            self._sql_claim_schema(cl, sql, target, loc, qp) if need_schema else None
+            self._sql_claim_schema(cl, eff_sql, target, loc, qp)
+            if need_schema
+            else None
         )
         claimed_tbl, exists_now = self._claim_if_needed(
             ctx,
@@ -1121,23 +1327,31 @@ class BigQueryBackend:
         )
         captured['claimed_table_created'] = _table_created_iso(claimed_tbl)
         if claimed_tbl is None and isinstance(mode, modes.DeleteInsert) and exists_now:
-            stmt = _DELETE_INSERT_TX.substitute(
-                tid=_q(tid), where=mode.where, src=sql.strip().rstrip(';')
+            src = (
+                contract_plan.delete_insert_src
+                if contract_plan is not None
+                else sql.strip().rstrip(';')
             )
+            stmt = _DELETE_INSERT_TX.substitute(tid=_q(tid), where=mode.where, src=src)
             return cl.query(
                 stmt,
                 job_config=self._qcfg(qp),
                 location=loc,
                 **_optional_job_id_kw(job_id),
             )
-        cfg = self._qcfg(qp, destination=tid, jkw=_jkw(target, self._disp(mode)))
+        jkw = _jkw(target, self._disp(mode))
+        if contract_plan is not None and contract_plan.schema_update:
+            jkw['schema_update_options'] = [
+                _bq().SchemaUpdateOption.ALLOW_FIELD_ADDITION
+            ]
+        cfg = self._qcfg(qp, destination=tid, jkw=jkw)
         try:
             job = self._with_ds_submit(
                 cl,
                 tid,
                 loc,
                 lambda: cl.query(
-                    sql,
+                    eff_sql,
                     job_config=cfg,
                     location=loc,
                     **_optional_job_id_kw(job_id),
@@ -1175,11 +1389,21 @@ class BigQueryBackend:
         proj = target.project or opts.project or getattr(cl, 'project', None)
         dest_tid = stage_table_id or tid
         op = 'stage_load' if stage_table_id is not None else type(mode).__name__.lower()
+        contract = (
+            opts.schema_contract
+            if opts.schema_contract is not None
+            else target.schema_contract
+        )
+        plan = None
+        if stage_table_id is None and contract is not None:
+            plan = self._df_contract_plan(
+                (cl, tid, loc), df, target, mode, timestamp_column, contract
+            )
         fp = compute_operation_fingerprint(
             'bigquery',
             op,
             dest_tid,
-            _target_fingerprint(target, tid),
+            _target_fingerprint(target, tid, contract=contract),
             _mode_fingerprint(mode),
             timestamp_column,
             loc,
@@ -1205,6 +1429,7 @@ class BigQueryBackend:
                     on_table_created=opts.on_table_created,
                     job_id=job_id,
                     captured=captured,
+                    contract_plan=plan,
                 )
             return self._finish_submit(job_id, job, cl, loc, opts, captured)
 
@@ -1221,7 +1446,7 @@ class BigQueryBackend:
         )
         return self._reconcile_job(spec, _submit, captured)
 
-    def _submit_df_write(
+    def _submit_df_write(  # noqa: PLR0913
         self,
         ctx: tuple[bq.Client, str, str],
         df: pd.DataFrame,
@@ -1232,22 +1457,31 @@ class BigQueryBackend:
         on_table_created: Callable[[], None] | None,
         job_id: str | None,
         captured: dict[str, Any],
+        contract_plan: _DfContractPlan | None = None,
     ) -> object:
         cl, tid, loc = ctx
         conflict, _ = _bq_exceptions()
-        orig_cols = [str(c) for c in df.columns]
-        existed, schema = self._inspect_table(cl, tid)
-        if isinstance(mode, modes.FailIfExists) and existed:
-            raise ValueError(f'Table {target} already exists')
-        if not isinstance(mode, modes.FailIfExists) and not (
-            isinstance(mode, modes.Replace) and not mode.truncate
-        ):
-            _bk.validate_matched_columns(
-                orig_cols, list(schema), is_empty=df.empty, target_label=target
+        if contract_plan is not None:
+            existed = contract_plan.existed
+            prep = contract_plan.prep
+            if contract_plan.add_columns:
+                _add_bq_columns(
+                    cl, tid, contract_plan.add_columns, contract_plan.type_overrides
+                )
+        else:
+            orig_cols = [str(c) for c in df.columns]
+            existed, schema = self._inspect_table(cl, tid)
+            if isinstance(mode, modes.FailIfExists) and existed:
+                raise ValueError(f'Table {target} already exists')
+            if not isinstance(mode, modes.FailIfExists) and not (
+                isinstance(mode, modes.Replace) and not mode.truncate
+            ):
+                _bk.validate_matched_columns(
+                    orig_cols, list(schema), is_empty=df.empty, target_label=target
+                )
+            prep = _bk.apply_automatic_timestamps(
+                self, df, target, timestamp_column, schema=schema
             )
-        prep = _bk.apply_automatic_timestamps(
-            self, df, target, timestamp_column, schema=schema
-        )
         claim_schema = (
             _df_schema_fields(prep, target)
             if not existed
@@ -1267,7 +1501,24 @@ class BigQueryBackend:
         captured['rows_input'] = len(prep)
         disp = self._disp(mode)
         try:
-            job = self._load_df_submit(cl, prep, target, tid, disp, loc, job_id=job_id)
+            job = self._load_df_submit(
+                cl,
+                prep,
+                target,
+                tid,
+                disp,
+                loc,
+                job_id=job_id,
+                schema_update=contract_plan.schema_update
+                if contract_plan is not None
+                else False,
+                extra_fields=contract_plan.load_extra_fields
+                if contract_plan is not None
+                else (),
+                type_overrides=contract_plan.type_overrides
+                if contract_plan is not None
+                else None,
+            )
         except Exception as exc:
             if not isinstance(exc, conflict):
                 self._cleanup_claimed_shell(cl, tid, claimed_tbl)
@@ -1285,18 +1536,35 @@ class BigQueryBackend:
         mode: modes.Merge | modes.DeleteInsert,
         rows_input: int,
         options: BigQuerySubmitOptions | None = None,
+        schema_diff: SchemaDiff | None = None,
     ) -> tuple[BigQueryJobHandle, Any]:
         opts = options or BigQuerySubmitOptions()
         cl, tid, loc = self._ctx(target)
         proj = target.project or opts.project or getattr(cl, 'project', None)
         op = type(mode).__name__.lower()
         cols = list(stage_columns)
+        contract = (
+            opts.schema_contract
+            if opts.schema_contract is not None
+            else target.schema_contract
+        )
+        plan = None
+        if contract is not None:
+            plan = self._staged_dml_contract_plan(
+                (cl, tid, loc),
+                stage_table_id,
+                cols,
+                target,
+                contract,
+                schema_diff,
+            )
+        dml_cols = list(plan.columns) if plan is not None else cols
         fp = compute_operation_fingerprint(
             'bigquery',
             f'staged_{op}',
             stage_table_id,
             cols,
-            _target_fingerprint(target, tid),
+            _target_fingerprint(target, tid, contract=contract),
             _mode_fingerprint(mode),
             rows_input,
             loc,
@@ -1307,19 +1575,35 @@ class BigQueryBackend:
         def _submit(
             job_id: str | None,
         ) -> tuple[str, Any, str | None, str | None]:
-            if isinstance(mode, modes.Merge):
-                if mode.pre_truncate and rows_input == 0:
-                    raise ValueError(
-                        'Refusing to pre_truncate target with 0 rows in source DataFrame'
-                    )
-                stmt = self._build_merge_statement(
-                    cl, target, tid, mode, _q(stage_table_id), cols, qp=None
+            if isinstance(mode, modes.Merge) and mode.pre_truncate and rows_input == 0:
+                raise ValueError(
+                    'Refusing to pre_truncate target with 0 rows in source DataFrame'
                 )
+            if plan is not None and plan.add_columns:
+                _add_bq_columns(cl, tid, plan.add_columns, plan.type_overrides)
+            if isinstance(mode, modes.Merge):
+                if plan is not None:
+                    merge_src = _bq_staged_merge_source(
+                        _q(stage_table_id), dml_cols, plan.diff.cast_columns
+                    )
+                    stmt = self._build_merge_statement(
+                        cl, target, tid, mode, merge_src, dml_cols, qp=None
+                    )
+                else:
+                    stmt = self._build_merge_statement(
+                        cl, target, tid, mode, _q(stage_table_id), cols, qp=None
+                    )
             else:
+                if plan is not None:
+                    src = _bq_named_insert_source(
+                        _q(stage_table_id), dml_cols, plan.diff.cast_columns
+                    )
+                else:
+                    src = _SELECT_ALL.substitute(src=_q(stage_table_id))
                 stmt = _DELETE_INSERT_TX.substitute(
                     tid=_q(tid),
                     where=mode.where,
-                    src=_SELECT_ALL.substitute(src=_q(stage_table_id)),
+                    src=src,
                 )
             job = cl.query(
                 stmt,
@@ -1642,6 +1926,221 @@ class BigQueryBackend:
             return False, {}
         return True, {f.name: f.field_type for f in tbl.schema}
 
+    def get_table_schema_spec(self, target: Table) -> SchemaSpec:
+        cl, tid, _ = self._ctx(target)
+        _, spec = self._inspect_table_spec(cl, target, tid)
+        return spec
+
+    @staticmethod
+    def _inspect_table_spec(
+        cl: bq.Client, target: Table, tid: str
+    ) -> tuple[bool, SchemaSpec]:
+        _, not_found = _bq_exceptions()
+        try:
+            tbl = cl.get_table(tid)
+        except not_found:
+            if target.schema_fields:
+                return False, schema_from_bigquery_fields(target.schema_fields)
+            return False, SchemaSpec(columns=(), dialect='bigquery')
+        fields = list(tbl.schema or [])
+        if not fields:
+            return True, SchemaSpec(columns=(), dialect='bigquery')
+        return True, schema_from_bigquery_fields(fields)
+
+    def _sql_contract_plan(
+        self,
+        ctx: tuple[bq.Client, str, str],
+        sql: str,
+        target: Table,
+        mode: modes.WriteMode,
+        contract: SchemaContract,
+        qp: Sequence[bq.ScalarQueryParameter | bq.ArrayQueryParameter],
+    ) -> _SqlContractPlan | None:
+        cl, tid, loc = ctx
+        existed, tgt_spec = self._inspect_table_spec(cl, target, tid)
+        if isinstance(mode, modes.FailIfExists) and existed:
+            raise ValueError(f'Table {target} already exists')
+        if not tgt_spec.columns:
+            return None
+        pr = cl.query(sql, job_config=self._qcfg(qp, dry=True), location=loc)
+        if not pr.schema:
+            return None
+        src_spec = schema_from_bigquery_fields(pr.schema, from_query=True)
+        diff = evaluate_schema_contract(
+            src_spec, tgt_spec, contract, allow_target_ddl=True
+        )
+        if not diff.is_compatible:
+            raise SchemaContractError(diff, str(target))
+        cols = _contract_columns(diff)
+        body = sql.strip().rstrip(';')
+        needs = _needs_bq_projection(diff)
+        query_sql = (
+            _bq_projected_source(body, cols, diff.cast_columns) if needs else sql
+        )
+        delete_insert_src = (
+            f'({_bq_col_list(cols)}) '
+            f'{_bq_projected_source(body, cols, diff.cast_columns)}'
+        )
+        evolved = existed and not (
+            isinstance(mode, modes.Replace) and not mode.truncate
+        )
+        schema_update = bool(
+            evolved and diff.columns_to_add and isinstance(mode, modes.Append)
+        )
+        add_columns = (
+            diff.columns_to_add
+            if evolved
+            and diff.columns_to_add
+            and isinstance(mode, (modes.Merge, modes.DeleteInsert))
+            else ()
+        )
+        source_columns = tuple(cols) if needs else tuple(f.name for f in pr.schema)
+        return _SqlContractPlan(
+            diff=diff,
+            existed=existed,
+            query_sql=query_sql,
+            merge_source=query_sql,
+            delete_insert_src=delete_insert_src,
+            schema_update=schema_update,
+            add_columns=add_columns,
+            source_columns=source_columns,
+            type_overrides=dict(contract.type_overrides),
+        )
+
+    def _df_contract_plan(
+        self,
+        ctx: tuple[bq.Client, str, str],
+        df: pd.DataFrame,
+        target: Table,
+        mode: modes.WriteMode,
+        timestamp_column: str | None,
+        contract: SchemaContract,
+    ) -> _DfContractPlan | None:
+        cl, tid, _ = ctx
+        existed, tgt_spec = self._inspect_table_spec(cl, target, tid)
+        if isinstance(mode, modes.FailIfExists) and existed:
+            raise ValueError(f'Table {target} already exists')
+        if not tgt_spec.columns:
+            return None
+        schema = {col.name: col.raw_type for col in tgt_spec.columns}
+        _bk.validate_matched_columns(
+            [str(c) for c in df.columns],
+            list(schema),
+            is_empty=df.empty,
+            target_label=target,
+        )
+        prep = _bk.apply_automatic_timestamps(
+            self, df, target, timestamp_column, schema=schema
+        )
+        src_spec = schema_from_dataframe(
+            prep,
+            dialect='bigquery',
+            type_overrides=contract.type_overrides or None,
+        )
+        diff = evaluate_schema_contract(
+            src_spec, tgt_spec, contract, allow_target_ddl=True
+        )
+        if not diff.is_compatible:
+            raise SchemaContractError(diff, str(target))
+        cols = _contract_columns(diff)
+        sliced = prep.loc[:, list(cols)] if cols else prep
+        evolved = existed and not (
+            isinstance(mode, modes.Replace) and not mode.truncate
+        )
+        schema_update = bool(
+            evolved and diff.columns_to_add and isinstance(mode, modes.Append)
+        )
+        load_extra_fields = (
+            diff.columns_to_add
+            if evolved
+            and diff.columns_to_add
+            and isinstance(mode, (modes.Append, modes.Replace))
+            else ()
+        )
+        add_columns = (
+            diff.columns_to_add
+            if evolved
+            and diff.columns_to_add
+            and isinstance(mode, (modes.Merge, modes.DeleteInsert))
+            else ()
+        )
+        return _DfContractPlan(
+            diff=diff,
+            existed=existed,
+            prep=sliced,
+            columns=cols,
+            schema_update=schema_update,
+            load_extra_fields=load_extra_fields,
+            add_columns=add_columns,
+            type_overrides=dict(contract.type_overrides),
+        )
+
+    @staticmethod
+    def _stage_source_spec(
+        cl: bq.Client,
+        stage_table_id: str,
+        stage_columns: Sequence[str],
+        tgt_spec: SchemaSpec,
+    ) -> SchemaSpec:
+        _, not_found = _bq_exceptions()
+        try:
+            stage_tbl = cl.get_table(stage_table_id)
+        except not_found:
+            fields: list[Any] = []
+        else:
+            fields = list(stage_tbl.schema or [])
+        if fields:
+            return schema_from_bigquery_fields(fields)
+        columns: list[ColumnSpec] = []
+        for ordinal, raw_name in enumerate(stage_columns):
+            name = str(raw_name)
+            existing = tgt_spec.by_name.get(name)
+            if existing is not None:
+                columns.append(existing)
+            else:
+                columns.append(
+                    ColumnSpec(
+                        name=name,
+                        raw_type='UNKNOWN',
+                        canonical_type=CanonicalType.UNKNOWN,
+                        nullable=True,
+                        ordinal=ordinal,
+                    )
+                )
+        return SchemaSpec(columns=tuple(columns), dialect='bigquery')
+
+    def _staged_dml_contract_plan(
+        self,
+        ctx: tuple[bq.Client, str, str],
+        stage_table_id: str,
+        stage_columns: Sequence[str],
+        target: Table,
+        contract: SchemaContract,
+        schema_diff: SchemaDiff | None,
+    ) -> _StagedDmlPlan | None:
+        cl, tid, _ = ctx
+        existed, tgt_spec = self._inspect_table_spec(cl, target, tid)
+        if not tgt_spec.columns:
+            return None
+        diff = schema_diff
+        if diff is None:
+            src_spec = self._stage_source_spec(
+                cl, stage_table_id, stage_columns, tgt_spec
+            )
+            diff = evaluate_schema_contract(
+                src_spec, tgt_spec, contract, allow_target_ddl=True
+            )
+        if not diff.is_compatible:
+            raise SchemaContractError(diff, str(target))
+        add_columns = diff.columns_to_add if existed and diff.columns_to_add else ()
+        return _StagedDmlPlan(
+            diff=diff,
+            existed=existed,
+            columns=_contract_columns(diff),
+            add_columns=add_columns,
+            type_overrides=dict(contract.type_overrides),
+        )
+
     def execute_sql_to_table(  # noqa: PLR0913
         self,
         sql: str,
@@ -1654,6 +2153,7 @@ class BigQueryBackend:
         on_table_created: Callable[[], None] | None = None,
         context: Mapping[str, Any] | None = None,
         durable: bool = True,
+        schema_contract: SchemaContract | None = None,
     ) -> modes.OperationSummary:
         _ = timestamp_column
         if isinstance(mode, modes.ExecuteDDL):
@@ -1666,6 +2166,9 @@ class BigQueryBackend:
                 context=context,
                 durable=durable,
             )
+        contract = (
+            schema_contract if schema_contract is not None else target.schema_contract
+        )
         t0, op = time.monotonic(), type(mode).__name__.lower()
         if not dry_run and _is_durable_active(context, durable=durable):
             handle, job = self.submit_sql_to_table(
@@ -1677,6 +2180,7 @@ class BigQueryBackend:
                     context=context,
                     durable=durable,
                     on_table_created=on_table_created,
+                    schema_contract=contract,
                 ),
             )
             summary = self._run_durable_write(
@@ -1693,16 +2197,13 @@ class BigQueryBackend:
         qp = _qp(params)
         cl, tid, loc = self._ctx(target)
         if dry_run:
-            job = cl.query(sql, job_config=self._qcfg(qp, dry=True), location=loc)
-            return _sum(op, t0, 'sql', dry=True, nb=job.total_bytes_processed)
-        if isinstance(mode, modes.Merge):
-            pr = cl.query(sql, job_config=self._qcfg(qp, dry=True), location=loc)
-            sc = [f.name for f in pr.schema] if pr.schema else []
-            nb, dml = self._merge(cl, target, tid, mode, loc, f'({sql})', sc, qp)
-        else:
-            nb, dml = self._exec_sql_write(
-                (cl, tid, loc), sql, target, mode, qp, on_table_created
+            return self._dry_run_sql_summary(
+                (cl, tid, loc), sql, target, op, t0, qp, contract
             )
+        plan = self._plan_sql_write((cl, tid, loc), sql, target, mode, contract, qp)
+        nb, dml = self._run_sql_write(
+            (cl, tid, loc), sql, target, mode, qp, on_table_created, plan
+        )
         warnings: tuple[str, ...] = ()
         if dml is None:
             rows = 0
@@ -1712,7 +2213,86 @@ class BigQueryBackend:
             )
         else:
             rows = dml
+        if plan is not None:
+            warnings = (*warnings, *plan.diff.warnings)
         return _sum(op, t0, 'sql', rows, rows, nb=nb, warnings=warnings)
+
+    def _dry_run_sql_summary(
+        self,
+        ctx: tuple[bq.Client, str, str],
+        sql: str,
+        target: Table,
+        op: str,
+        t0: float,
+        qp: Sequence[bq.ScalarQueryParameter | bq.ArrayQueryParameter],
+        contract: SchemaContract | None,
+    ) -> modes.OperationSummary:
+        cl, tid, loc = ctx
+        job = cl.query(sql, job_config=self._qcfg(qp, dry=True), location=loc)
+        if contract is None:
+            return _sum(op, t0, 'sql', dry=True, nb=job.total_bytes_processed)
+        _, tgt_spec = self._inspect_table_spec(cl, target, tid)
+        if not (tgt_spec.columns and job.schema):
+            return _sum(op, t0, 'sql', dry=True, nb=job.total_bytes_processed)
+        src_spec = schema_from_bigquery_fields(job.schema, from_query=True)
+        diff = evaluate_schema_contract(
+            src_spec, tgt_spec, contract, allow_target_ddl=True
+        )
+        return _sum(
+            op,
+            t0,
+            'sql',
+            dry=True,
+            nb=job.total_bytes_processed,
+            errors=diff.errors,
+            warnings=diff.warnings,
+        )
+
+    def _plan_sql_write(
+        self,
+        ctx: tuple[bq.Client, str, str],
+        sql: str,
+        target: Table,
+        mode: modes.WriteMode,
+        contract: SchemaContract | None,
+        qp: Sequence[bq.ScalarQueryParameter | bq.ArrayQueryParameter],
+    ) -> _SqlContractPlan | None:
+        if contract is None:
+            return None
+        plan = self._sql_contract_plan(ctx, sql, target, mode, contract, qp)
+        if plan is not None and plan.add_columns:
+            _add_bq_columns(ctx[0], ctx[1], plan.add_columns, plan.type_overrides)
+        return plan
+
+    def _run_sql_write(
+        self,
+        ctx: tuple[bq.Client, str, str],
+        sql: str,
+        target: Table,
+        mode: modes.WriteMode,
+        qp: Sequence[bq.ScalarQueryParameter | bq.ArrayQueryParameter],
+        on_table_created: Callable[[], None] | None,
+        plan: _SqlContractPlan | None,
+    ) -> tuple[int | None, int | None]:
+        cl, tid, loc = ctx
+        if not isinstance(mode, modes.Merge):
+            return self._exec_sql_write(
+                ctx,
+                sql,
+                target,
+                mode,
+                qp,
+                on_table_created,
+                contract_plan=plan,
+            )
+        if plan is not None:
+            sc = list(plan.source_columns)
+            merge_src = plan.merge_source
+        else:
+            pr = cl.query(sql, job_config=self._qcfg(qp, dry=True), location=loc)
+            sc = [f.name for f in pr.schema] if pr.schema else []
+            merge_src = sql
+        return self._merge(cl, target, tid, mode, loc, f'({merge_src})', sc, qp)
 
     def _durable_staged_df_write(
         self,
@@ -1723,18 +2303,28 @@ class BigQueryBackend:
         context: Mapping[str, Any] | None,
         durable: bool,
         t0: float,
+        contract: SchemaContract | None = None,
+        timestamp_column: str | None = None,
     ) -> modes.OperationSummary:
         cl, tid, loc = self._ctx(target)
+        plan = None
+        if contract is not None:
+            plan = self._df_contract_plan(
+                (cl, tid, loc), df, target, mode, timestamp_column, contract
+            )
+        work_df = plan.prep if plan is not None else df
         identity = extract_task_identity(context)
         if identity is not None:
-            stage_fp = compute_operation_fingerprint('stage', tid, _df_fingerprint(df))
+            stage_fp = compute_operation_fingerprint(
+                'stage', tid, _df_fingerprint(work_df)
+            )
             stage_tid = f'{tid}_tmp_{stage_fp[:12]}'
         else:
             stage_tid = f'{tid}_tmp_{uuid4().hex[:12]}'
-        stage_cols = [str(c) for c in df.columns]
+        stage_cols = [str(c) for c in work_df.columns]
         try:
             stage_handle, stage_job = self.submit_load_dataframe(
-                df,
+                work_df,
                 target,
                 mode,
                 stage_table_id=stage_tid,
@@ -1759,14 +2349,16 @@ class BigQueryBackend:
                 stage_columns=stage_cols,
                 target=target,
                 mode=mode,
-                rows_input=len(df),
+                rows_input=len(work_df),
                 options=BigQuerySubmitOptions(
                     context=context,
                     durable=durable,
                     phase_key='stage_dml',
                     location=loc,
                     project=target.project,
+                    schema_contract=contract,
                 ),
+                schema_diff=plan.diff if plan is not None else None,
             )
             return self._run_durable_write(
                 dml_handle, dml_job, context=context, durable=durable, t0=t0
@@ -1774,7 +2366,7 @@ class BigQueryBackend:
         finally:
             cl.delete_table(stage_tid, not_found_ok=True)
 
-    def _durable_write_dataframe(
+    def _durable_write_dataframe(  # noqa: PLR0913
         self,
         df: pd.DataFrame,
         target: Table,
@@ -1785,10 +2377,18 @@ class BigQueryBackend:
         context: Mapping[str, Any] | None,
         durable: bool,
         t0: float,
+        contract: SchemaContract | None = None,
     ) -> modes.OperationSummary:
         if isinstance(mode, modes.Merge):
             return self._durable_staged_df_write(
-                df, target, mode, context=context, durable=durable, t0=t0
+                df,
+                target,
+                mode,
+                context=context,
+                durable=durable,
+                t0=t0,
+                contract=contract,
+                timestamp_column=timestamp_column,
             )
         if isinstance(mode, modes.DeleteInsert):
             store = TaskStateCheckpointStore(context, durable=durable)
@@ -1799,7 +2399,14 @@ class BigQueryBackend:
             )
             if has_stage or (not has_main and self.table_exists(target)):
                 return self._durable_staged_df_write(
-                    df, target, mode, context=context, durable=durable, t0=t0
+                    df,
+                    target,
+                    mode,
+                    context=context,
+                    durable=durable,
+                    t0=t0,
+                    contract=contract,
+                    timestamp_column=timestamp_column,
                 )
         handle, job = self.submit_load_dataframe(
             df,
@@ -1810,6 +2417,7 @@ class BigQueryBackend:
                 context=context,
                 durable=durable,
                 on_table_created=on_table_created,
+                schema_contract=contract,
             ),
         )
         summary = self._run_durable_write(
@@ -1824,7 +2432,7 @@ class BigQueryBackend:
         )
         return summary
 
-    def write_dataframe(
+    def write_dataframe(  # noqa: PLR0913
         self,
         df: pd.DataFrame,
         target: Table,
@@ -1835,12 +2443,18 @@ class BigQueryBackend:
         on_table_created: Callable[[], None] | None = None,
         context: Mapping[str, Any] | None = None,
         durable: bool = True,
+        schema_contract: SchemaContract | None = None,
     ) -> modes.OperationSummary:
         if isinstance(mode, modes.ExecuteDDL):
             raise TypeError('ExecuteDDL mode is not supported for write_dataframe')
+        contract = (
+            schema_contract if schema_contract is not None else target.schema_contract
+        )
         t0, op = time.monotonic(), type(mode).__name__.lower()
         if dry_run:
-            return _sum(op, t0, 'dataframe', len(df), dry=True)
+            return self._dry_run_df_summary(
+                df, target, op, t0, contract, timestamp_column=timestamp_column
+            )
         _ = _bq()
         _ = require_module(
             'pandas', extra='dataframe', feature='BigQueryBackend.write_dataframe'
@@ -1858,8 +2472,92 @@ class BigQueryBackend:
                 context=context,
                 durable=durable,
                 t0=t0,
+                contract=contract,
             )
         ctx = self._ctx(target)
+        prep, existed, plan = self._prepare_df_sync(
+            ctx, df, target, mode, timestamp_column, orig_cols, contract
+        )
+        nb, dml, is_dml_query = self._exec_write_df(
+            ctx,
+            prep,
+            target,
+            mode,
+            existed=existed,
+            on_table_created=on_table_created,
+            contract_plan=plan,
+        )
+        warnings: tuple[str, ...] = ()
+        if is_dml_query and dml is None:
+            ld = 0
+            warnings = (
+                'BigQuery DML job did not report num_dml_affected_rows; '
+                'rows_loaded is unreported (0).',
+            )
+        else:
+            ld = dml if dml is not None else 0
+        if plan is not None:
+            warnings = (*warnings, *plan.diff.warnings)
+        return _sum(op, t0, 'dataframe', len(prep), ld, nb=nb, warnings=warnings)
+
+    def _dry_run_df_summary(
+        self,
+        df: pd.DataFrame,
+        target: Table,
+        op: str,
+        t0: float,
+        contract: SchemaContract | None,
+        *,
+        timestamp_column: str | None = None,
+    ) -> modes.OperationSummary:
+        if contract is None:
+            return _sum(op, t0, 'dataframe', len(df), dry=True)
+        cl, tid, _ = self._ctx(target)
+        _, tgt_spec = self._inspect_table_spec(cl, target, tid)
+        if not tgt_spec.columns:
+            return _sum(op, t0, 'dataframe', len(df), dry=True)
+        schema = {col.name: col.raw_type for col in tgt_spec.columns}
+        prep = _bk.apply_automatic_timestamps(
+            self, df, target, timestamp_column, schema=schema
+        )
+        src_spec = schema_from_dataframe(
+            prep,
+            dialect='bigquery',
+            type_overrides=contract.type_overrides or None,
+        )
+        diff = evaluate_schema_contract(
+            src_spec, tgt_spec, contract, allow_target_ddl=True
+        )
+        return _sum(
+            op,
+            t0,
+            'dataframe',
+            len(df),
+            dry=True,
+            errors=diff.errors,
+            warnings=diff.warnings,
+        )
+
+    def _prepare_df_sync(
+        self,
+        ctx: tuple[bq.Client, str, str],
+        df: pd.DataFrame,
+        target: Table,
+        mode: modes.WriteMode,
+        timestamp_column: str | None,
+        orig_cols: list[str],
+        contract: SchemaContract | None,
+    ) -> tuple[pd.DataFrame, bool, _DfContractPlan | None]:
+        if contract is not None:
+            plan = self._df_contract_plan(
+                ctx, df, target, mode, timestamp_column, contract
+            )
+            if plan is not None:
+                if plan.add_columns:
+                    _add_bq_columns(
+                        ctx[0], ctx[1], plan.add_columns, plan.type_overrides
+                    )
+                return plan.prep, plan.existed, plan
         existed, schema = self._inspect_table(ctx[0], ctx[1])
         if isinstance(mode, modes.FailIfExists) and existed:
             raise ValueError(f'Table {target} already exists')
@@ -1872,24 +2570,7 @@ class BigQueryBackend:
         prep = _bk.apply_automatic_timestamps(
             self, df, target, timestamp_column, schema=schema
         )
-        nb, dml, is_dml_query = self._exec_write_df(
-            ctx,
-            prep,
-            target,
-            mode,
-            existed=existed,
-            on_table_created=on_table_created,
-        )
-        warnings: tuple[str, ...] = ()
-        if is_dml_query and dml is None:
-            ld = 0
-            warnings = (
-                'BigQuery DML job did not report num_dml_affected_rows; '
-                'rows_loaded is unreported (0).',
-            )
-        else:
-            ld = dml if dml is not None else 0
-        return _sum(op, t0, 'dataframe', len(prep), ld, nb=nb, warnings=warnings)
+        return prep, existed, None
 
     def _exec_write_df(
         self,
@@ -1900,17 +2581,24 @@ class BigQueryBackend:
         *,
         existed: bool,
         on_table_created: Callable[[], None] | None,
+        contract_plan: _DfContractPlan | None = None,
     ) -> tuple[int | None, int | None, bool]:
         cl, tid, loc = ctx
+        cols = [str(c) for c in prep.columns]
         if isinstance(mode, modes.Merge):
-            cols = [str(c) for c in prep.columns]
 
             def _run_merge(tmp: str) -> tuple[int | None, int | None]:
                 if mode.pre_truncate and len(prep) == 0:
                     raise ValueError(
                         'Refusing to pre_truncate target with 0 rows in source DataFrame'
                     )
-                return self._merge(cl, target, tid, mode, loc, _q(tmp), cols)
+                if contract_plan is not None:
+                    merge_src = _bq_staged_merge_source(
+                        _q(tmp), cols, contract_plan.diff.cast_columns
+                    )
+                else:
+                    merge_src = _q(tmp)
+                return self._merge(cl, target, tid, mode, loc, merge_src, cols)
 
             nb, dml = self._with_staged_df(cl, prep, target, tid, loc, _run_merge)
             return nb, dml, True
@@ -1930,20 +2618,37 @@ class BigQueryBackend:
             schema=claim_schema,
         )
         if claimed_tbl is None and isinstance(mode, modes.DeleteInsert) and exists_now:
-            nb, dml = self._with_staged_df(
+
+            def _run_delete(tmp: str) -> tuple[int | None, int | None]:
+                if contract_plan is not None:
+                    src = _bq_named_insert_source(
+                        _q(tmp), cols, contract_plan.diff.cast_columns
+                    )
+                else:
+                    src = _SELECT_ALL.substitute(src=_q(tmp))
+                return self._delete_insert_tx(cl, tid, mode.where, src, loc)
+
+            nb, dml = self._with_staged_df(cl, prep, target, tid, loc, _run_delete)
+            return nb, dml, True
+        disp = self._disp(mode)
+        try:
+            job = self._load_df(
                 cl,
                 prep,
                 target,
                 tid,
+                disp,
                 loc,
-                lambda tmp: self._delete_insert_tx(
-                    cl, tid, mode.where, _SELECT_ALL.substitute(src=_q(tmp)), loc
-                ),
+                schema_update=contract_plan.schema_update
+                if contract_plan is not None
+                else False,
+                extra_fields=contract_plan.load_extra_fields
+                if contract_plan is not None
+                else (),
+                type_overrides=contract_plan.type_overrides
+                if contract_plan is not None
+                else None,
             )
-            return nb, dml, True
-        disp = self._disp(mode)
-        try:
-            job = self._load_df(cl, prep, target, tid, disp, loc)
         except Exception:
             self._cleanup_claimed_shell(cl, tid, claimed_tbl)
             raise
@@ -2031,8 +2736,11 @@ class BigQueryBackend:
         mode: modes.WriteMode,
         qp: Sequence[bq.ScalarQueryParameter | bq.ArrayQueryParameter],
         on_table_created: Callable[[], None] | None,
+        *,
+        contract_plan: _SqlContractPlan | None = None,
     ) -> tuple[int | None, int | None]:
         cl, tid, loc = ctx
+        eff_sql = contract_plan.query_sql if contract_plan is not None else sql
         check_exists = (
             isinstance(mode, (modes.FailIfExists, modes.DeleteInsert))
             or on_table_created is not None
@@ -2044,7 +2752,9 @@ class BigQueryBackend:
             isinstance(mode, modes.FailIfExists) or on_table_created is not None
         )
         claim_schema = (
-            self._sql_claim_schema(cl, sql, target, loc, qp) if need_schema else None
+            self._sql_claim_schema(cl, eff_sql, target, loc, qp)
+            if need_schema
+            else None
         )
         claimed_tbl, exists_now = self._claim_if_needed(
             ctx,
@@ -2055,11 +2765,22 @@ class BigQueryBackend:
             schema=claim_schema,
         )
         if claimed_tbl is None and isinstance(mode, modes.DeleteInsert) and exists_now:
-            return self._delete_insert_tx(
-                cl, tid, mode.where, sql.strip().rstrip(';'), loc, qp
+            src = (
+                contract_plan.delete_insert_src
+                if contract_plan is not None
+                else sql.strip().rstrip(';')
             )
+            return self._delete_insert_tx(cl, tid, mode.where, src, loc, qp)
         metrics = self._query_to_table(
-            ctx, sql, target, self._disp(mode), qp, claimed_tbl=claimed_tbl
+            ctx,
+            eff_sql,
+            target,
+            self._disp(mode),
+            qp,
+            claimed_tbl=claimed_tbl,
+            schema_update=contract_plan.schema_update
+            if contract_plan is not None
+            else False,
         )
         self._notify_if_created(cl, tid, claimed_tbl, on_table_created)
         return metrics
@@ -2172,9 +2893,11 @@ class BigQueryBackend:
         qp: Sequence[bq.ScalarQueryParameter | bq.ArrayQueryParameter],
         *,
         claimed_tbl: bq.Table | None,
+        schema_update: bool = False,
     ) -> tuple[int | None, int | None]:
         cl, tid, loc = ctx
-        cfg = self._qcfg(qp, destination=tid, jkw=_jkw(target, disp))
+        jkw = _load_jkw(target, disp, schema_update=schema_update)
+        cfg = self._qcfg(qp, destination=tid, jkw=jkw)
         try:
             job = self._with_ds(
                 cl, tid, loc, lambda: cl.query(sql, job_config=cfg, location=loc)
@@ -2207,7 +2930,7 @@ class BigQueryBackend:
             self._ensure_ds(cl, tid, loc)
             return fn()
 
-    def _load_df(
+    def _load_df(  # noqa: PLR0913
         self,
         cl: bq.Client,
         df: pd.DataFrame,
@@ -2215,17 +2938,23 @@ class BigQueryBackend:
         tid: str,
         disp: str,
         loc: str,
+        *,
+        schema_update: bool = False,
+        extra_fields: Sequence[ColumnSpec] = (),
+        type_overrides: Mapping[str, str] | None = None,
     ) -> bq.LoadJob:
         mod = _bq()
-        sf = target.schema_fields
-        schema = [mod.SchemaField.from_api_repr(f) for f in sf] if sf else None
-        cfg = mod.LoadJobConfig(schema=schema, **_jkw(target, disp))
+        schema = _load_schema(target, extra_fields, type_overrides)
+        cfg = mod.LoadJobConfig(
+            schema=schema,
+            **_load_jkw(target, disp, schema_update=schema_update),
+        )
         ld = cl.load_table_from_dataframe
         return self._with_ds(
             cl, tid, loc, lambda: ld(df, tid, job_config=cfg, location=loc)
         )
 
-    def _load_df_submit(
+    def _load_df_submit(  # noqa: PLR0913
         self,
         cl: bq.Client,
         df: pd.DataFrame,
@@ -2235,11 +2964,16 @@ class BigQueryBackend:
         loc: str,
         *,
         job_id: str | None = None,
+        schema_update: bool = False,
+        extra_fields: Sequence[ColumnSpec] = (),
+        type_overrides: Mapping[str, str] | None = None,
     ) -> bq.LoadJob:
         mod = _bq()
-        sf = target.schema_fields
-        schema = [mod.SchemaField.from_api_repr(f) for f in sf] if sf else None
-        cfg = mod.LoadJobConfig(schema=schema, **_jkw(target, disp))
+        schema = _load_schema(target, extra_fields, type_overrides)
+        cfg = mod.LoadJobConfig(
+            schema=schema,
+            **_load_jkw(target, disp, schema_update=schema_update),
+        )
         ld = cl.load_table_from_dataframe
         return self._with_ds_submit(
             cl,
