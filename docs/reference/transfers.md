@@ -85,6 +85,46 @@ description: "API reference for the transfer operators across BigQuery, PostgreS
       show_source: false
       members: false
 
+## MultiTransferTaskGroup
+
+::: airsql.transfers.watcher.MultiTransferTaskGroup
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## MultiTransferWatcherSensor
+
+::: airsql.transfers.watcher.MultiTransferWatcherSensor
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## MultiTransferWatcherTrigger
+
+::: airsql.transfers.watcher.MultiTransferWatcherTrigger
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## MultiTransferExecutionMode
+
+::: airsql.transfers.watcher.MultiTransferExecutionMode
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## build_multi_transfer
+
+::: airsql.transfers.watcher.build_multi_transfer
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
 ## LoadReaderSafeReplace
 
 ::: airsql.modes.LoadReaderSafeReplace
