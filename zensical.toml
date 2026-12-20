@@ -26,6 +26,7 @@ nav = [
   ]},
   { Usage = [
     "usage/index.md",
+    { "Offline CLI" = "usage/cli.md" },
     { Query = [
       "usage/query/index.md",
       { "Return DataFrame" = "usage/query/dataframe.md" },
@@ -204,6 +205,9 @@ markdown_description = "AirSQL is a decorator-based SQL execution and transfer f
   { "getting-started.md" = "Install airsql for Airflow 3, define Table, and run a first @sql.dataframe DAG" },
   { "core-concepts.md" = "Table metadata, Airflow conn_id resolution, dynamic_params, and execution model" },
   { "compatibility.md" = "Supported Python, Apache Airflow, Task SDK, provider, pandas, and modular extra compatibility matrix and documented incompatibilities" },
+]
+"Offline CLI" = [
+  { "usage/cli.md" = "Offline CI CLI for validating SQL, explaining cross-engine plans, and inspecting column lineage without running a DAG" },
 ]
 "Query Decorators" = [
   { "usage/index.md" = "Overview of AirSQL decorators, SQL sensors, and cross-database transfer operators" },

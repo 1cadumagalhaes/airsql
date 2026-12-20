@@ -16,3 +16,7 @@ This section contains auto-generated API documentation for all AirSQL components
 - [Operators](operators.md) - Main SQL operation classes
 - [Sensors](sensors.md) - SQL sensor classes
 - [Transfers](transfers.md) - Data transfer operators
+
+## CLI
+
+- [Offline CLI](../usage/cli.md) - Offline validation, cross-engine explain plans, and column lineage CLI
