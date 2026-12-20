@@ -5,6 +5,25 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from airsql.transfers._arrow import (
+        ArrowSchemaDriftError,
+        ArrowStreamStats,
+        ArrowTransportConfig,
+        BoundedArrowBatchQueue,
+        stream_arrow_batches,
+    )
+    from airsql.transfers._bq_storage_read import (
+        BigQueryReadSessionInfo,
+        BigQueryStorageArrowReader,
+        BigQueryStoragePermissionError,
+        BigQueryStorageReadConfig,
+        BigQueryStorageReadError,
+        BigQueryStorageUnsupportedTableError,
+    )
+    from airsql.transfers._pg_copy import (
+        PostgresArrowCopyWriter,
+        load_arrow_to_postgres,
+    )
     from airsql.transfers._predicates import lookback_where
     from airsql.transfers.bigquery_ops import (
         BigQueryCopyTableOperator,
@@ -33,6 +52,18 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         'airsql.transfers.multi',
         'AmbiguousNonIdempotentRetryError',
     ),
+    'ArrowSchemaDriftError': (
+        'airsql.transfers._arrow',
+        'ArrowSchemaDriftError',
+    ),
+    'ArrowStreamStats': (
+        'airsql.transfers._arrow',
+        'ArrowStreamStats',
+    ),
+    'ArrowTransportConfig': (
+        'airsql.transfers._arrow',
+        'ArrowTransportConfig',
+    ),
     'BigQueryCopyTableOperator': (
         'airsql.transfers.bigquery_ops',
         'BigQueryCopyTableOperator',
@@ -41,9 +72,37 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         'airsql.transfers.bigquery_ops',
         'BigQueryLoadRecordsOperator',
     ),
+    'BigQueryReadSessionInfo': (
+        'airsql.transfers._bq_storage_read',
+        'BigQueryReadSessionInfo',
+    ),
+    'BigQueryStorageArrowReader': (
+        'airsql.transfers._bq_storage_read',
+        'BigQueryStorageArrowReader',
+    ),
+    'BigQueryStoragePermissionError': (
+        'airsql.transfers._bq_storage_read',
+        'BigQueryStoragePermissionError',
+    ),
+    'BigQueryStorageReadConfig': (
+        'airsql.transfers._bq_storage_read',
+        'BigQueryStorageReadConfig',
+    ),
+    'BigQueryStorageReadError': (
+        'airsql.transfers._bq_storage_read',
+        'BigQueryStorageReadError',
+    ),
+    'BigQueryStorageUnsupportedTableError': (
+        'airsql.transfers._bq_storage_read',
+        'BigQueryStorageUnsupportedTableError',
+    ),
     'BigQueryToPostgresOperator': (
         'airsql.transfers.bigquery_postgres',
         'BigQueryToPostgresOperator',
+    ),
+    'BoundedArrowBatchQueue': (
+        'airsql.transfers._arrow',
+        'BoundedArrowBatchQueue',
     ),
     'CheckpointPlanMismatchError': (
         'airsql.transfers.multi',
@@ -77,6 +136,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         'airsql.transfers.watcher',
         'MultiTransferWatcherTrigger',
     ),
+    'PostgresArrowCopyWriter': (
+        'airsql.transfers._pg_copy',
+        'PostgresArrowCopyWriter',
+    ),
     'PostgresToBigQueryOperator': (
         'airsql.transfers.postgres_bigquery',
         'PostgresToBigQueryOperator',
@@ -89,17 +152,35 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         'airsql.transfers.watcher',
         'build_multi_transfer',
     ),
+    'load_arrow_to_postgres': (
+        'airsql.transfers._pg_copy',
+        'load_arrow_to_postgres',
+    ),
     'lookback_where': (
         'airsql.transfers._predicates',
         'lookback_where',
+    ),
+    'stream_arrow_batches': (
+        'airsql.transfers._arrow',
+        'stream_arrow_batches',
     ),
 }
 
 __all__ = [
     'AmbiguousNonIdempotentRetryError',
+    'ArrowSchemaDriftError',
+    'ArrowStreamStats',
+    'ArrowTransportConfig',
     'BigQueryCopyTableOperator',
     'BigQueryLoadRecordsOperator',
+    'BigQueryReadSessionInfo',
+    'BigQueryStorageArrowReader',
+    'BigQueryStoragePermissionError',
+    'BigQueryStorageReadConfig',
+    'BigQueryStorageReadError',
+    'BigQueryStorageUnsupportedTableError',
     'BigQueryToPostgresOperator',
+    'BoundedArrowBatchQueue',
     'CheckpointPlanMismatchError',
     'GCSToPostgresOperator',
     'MultiTransferCheckpointError',
@@ -108,10 +189,13 @@ __all__ = [
     'MultiTransferTaskGroup',
     'MultiTransferWatcherSensor',
     'MultiTransferWatcherTrigger',
+    'PostgresArrowCopyWriter',
     'PostgresToBigQueryOperator',
     'PostgresToGCSOperator',
     'build_multi_transfer',
+    'load_arrow_to_postgres',
     'lookback_where',
+    'stream_arrow_batches',
 ]
 
 

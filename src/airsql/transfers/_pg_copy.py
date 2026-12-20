@@ -5,20 +5,25 @@ from __future__ import annotations
 import csv
 import datetime
 import hashlib
+import importlib.util
 import inspect
 import io
+import ipaddress
+import itertools
 import json
 import logging
 import math
 import re
+import struct
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath
-from typing import IO, TYPE_CHECKING, Any, assert_never, cast
+from typing import IO, TYPE_CHECKING, Any, Literal, assert_never, cast
 
 from airsql import modes
 from airsql._extras import optional_exception_types, require_module
@@ -34,7 +39,14 @@ from airsql.schema import (
 from airsql.transfers import _common as cmn
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+    from collections.abc import (
+        Callable,
+        Generator,
+        Iterable,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
     from types import ModuleType
     from typing import LiteralString
 
@@ -45,8 +57,13 @@ if TYPE_CHECKING:
     from psycopg.sql import Identifier
 
     from airsql.schema import SchemaContract, SchemaDiff
+    from airsql.transfers._arrow import (
+        ArrowBatchReader,
+        ArrowTransportConfig,
+    )
 
     type _Cur = Cursor[Any]
+    type _FastBatch = tuple[int, int]
     type _Map = Mapping[str, str]
     type _Seq = Sequence[str]
     type _Strat = modes.LoadStrategy
@@ -118,6 +135,47 @@ _DESTRUCTIVE_STRATEGIES = (
     modes.LoadUpsert,
     modes.LoadPartitionSwap,
 )
+_PGCOPY_HEADER = b'PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00'
+_PGCOPY_TRAILER = b'\xff\xff'
+_NULL_FIELD = b'\xff\xff\xff\xff'
+_PG_EPOCH_DATE = datetime.date(2000, 1, 1)
+_PG_EPOCH_NAIVE = datetime.datetime.fromisoformat('2000-01-01T00:00:00')
+_PG_EPOCH_UTC = datetime.datetime.fromisoformat('2000-01-01T00:00:00+00:00')
+_MICROS_PER_SECOND = 1_000_000
+_ARROW_COPY_FORMATS = frozenset({'csv', 'binary', 'adbc', 'auto'})
+_FAST_BINARY_PG = frozenset({
+    'bool',
+    'boolean',
+    'int2',
+    'smallint',
+    'int4',
+    'integer',
+    'int8',
+    'bigint',
+    'float4',
+    'real',
+    'float8',
+    'double precision',
+    'text',
+    'varchar',
+    'character varying',
+    'bpchar',
+    'char',
+    'character',
+    'name',
+    'bytea',
+    'date',
+    'time',
+    'time without time zone',
+    'timestamp',
+    'timestamp without time zone',
+    'timestamptz',
+    'timestamp with time zone',
+    'json',
+    'jsonb',
+})
+
+type ArrowCopyFormat = Literal['csv', 'binary', 'adbc', 'auto']
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +262,28 @@ def _arrow_cast_errs() -> tuple[type[Exception], ...]:
 def _nested_arrow_types() -> tuple[type, ...]:
     pa = _pa()
     return (pa.StructType, pa.ListType, pa.LargeListType, pa.MapType)
+
+
+def _is_pg_array_type(pg_lower: str) -> bool:
+    return pg_lower.startswith('_') or pg_lower.endswith('[]')
+
+
+def _is_arrow_list_type(t: pa.DataType) -> bool:
+    pt = _pt()
+    is_fixed = getattr(pt, 'is_fixed_size_list', None)
+    return bool(
+        pt.is_list(t) or pt.is_large_list(t) or (is_fixed is not None and is_fixed(t))
+    )
+
+
+def _is_fixed_size_binary_arrow(t: pa.DataType) -> bool:
+    pred = getattr(_pt(), 'is_fixed_size_binary', None)
+    return bool(pred is not None and pred(t))
+
+
+def _arrow_is_json_type(t: pa.DataType) -> bool:
+    pred = getattr(_pt(), 'is_json', None)
+    return bool(pred is not None and pred(t))
 
 
 def _arrow_pg_map() -> tuple[tuple[Callable[[pa.DataType], bool], str], ...]:
@@ -440,17 +520,21 @@ def _pg_col_type(
 ) -> str:
     if col in ct.type_overrides:
         return ct.type_overrides[col]
-    if (bq := ct.source_schema.get(col, '').upper()) in cmn.BQ_TO_PG_TYPE_MAP:
-        return cmn.BQ_TO_PG_TYPE_MAP[bq]
+    bq = ct.source_schema.get(col, '').upper()
+    special = 'TEXT' if bq == 'GEOGRAPHY' else cmn.BQ_TO_PG_TYPE_MAP.get(bq)
+    if special is not None:
+        return special
     if t is None:
         return dflt
     if _pt().is_timestamp(t):
         return 'TIMESTAMPTZ' if t.tz else 'TIMESTAMP'
-    return (
-        'JSONB'
-        if isinstance(t, _nested_arrow_types())
-        else next((p for f, p in _arrow_pg_map() if f(t)), 'TEXT')
-    )
+    if (
+        _arrow_is_json_type(t)
+        or _is_arrow_list_type(t)
+        or isinstance(t, _nested_arrow_types())
+    ):
+        return 'JSONB'
+    return next((p for f, p in _arrow_pg_map() if f(t)), 'TEXT')
 
 
 def _create_tbl(ld: _Load, inc: pa.Schema, ct: modes.CreateTable) -> None:
@@ -603,8 +687,10 @@ def _dumps_json_scalar(val: object) -> str:
         if not math.isfinite(val):
             raise ValueError(f'Non-finite float value {val!r} is not valid JSON')
         out = json.dumps(val)
-    elif isinstance(val, (datetime.datetime, datetime.date)):
+    elif isinstance(val, (datetime.datetime, datetime.date, datetime.time)):
         out = json.dumps(val.isoformat())
+    elif isinstance(val, (bytes, bytearray, memoryview)):
+        out = json.dumps('\\x' + bytes(val).hex())
     else:
         out = json.dumps(val)
     return out
@@ -623,15 +709,56 @@ def _dumps_json_lossless(val: object) -> str:
     return _dumps_json_scalar(val)
 
 
+def _pg_quote_array_str(text: str) -> str:
+    return '"' + text.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def _pg_array_atom(val: object) -> str:
+    if isinstance(val, bool):
+        return 'true' if val else 'false'
+    if isinstance(val, (int, float, Decimal)):
+        return str(val)
+    if isinstance(val, (datetime.datetime, datetime.date, datetime.time)):
+        return _pg_quote_array_str(val.isoformat())
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return _pg_quote_array_str('\\x' + bytes(val).hex())
+    if isinstance(val, dict):
+        return _pg_quote_array_str(_dumps_json_lossless(val))
+    return _pg_quote_array_str(str(val))
+
+
+def _pg_array_element(val: object) -> str:
+    if val is None:
+        return 'NULL'
+    if isinstance(val, (list, tuple)):
+        return _format_pg_array_literal(val)
+    return _pg_array_atom(val)
+
+
+def _format_pg_array_literal(val: object) -> str:
+    if isinstance(val, (list, tuple)):
+        return '{' + ','.join(_pg_array_element(v) for v in val) + '}'
+    return _pg_array_element(val)
+
+
 def _normalize_arrow_column(arr: pa.Array[Any], pg_type: str) -> pa.Array[Any]:
     pa, pt = _pa(), _pt()
     t, pg_lower = arr.type, pg_type.lower()
     out: pa.Array[Any] = arr
     if pt.is_null(t):
         out = pa.nulls(len(arr), type=pa.string())
+    elif pt.is_decimal256(t):
+        out = _map_py(arr, str)
+    elif _is_arrow_list_type(t):
+        fn = (
+            _format_pg_array_literal
+            if _is_pg_array_type(pg_lower)
+            else _dumps_json_lossless
+        )
+        out = _map_py(arr, fn)
     elif isinstance(t, _nested_arrow_types()):
         out = _map_py(arr, _dumps_json_lossless)
-    elif pt.is_binary(t) or pt.is_large_binary(t):
+    elif pt.is_binary(t) or pt.is_large_binary(t) or _is_fixed_size_binary_arrow(t):
         out = _map_py(arr, lambda v: f'\\x{v.hex()}')
     elif pg_lower in _INT_PG:
         out = _cast_int64(arr)
@@ -874,18 +1001,24 @@ def _incompat_rules() -> tuple[
 ]:
     pt = _pt()
     nested = _nested_arrow_types()
+    scalar_bad = (
+        _INT_PG | _NUMERIC_PG | _FLOAT_PG | _BOOL_PG | _TEMPORAL_PG | {'bytea', 'uuid'}
+    )
     return (
         (
-            lambda t: isinstance(t, nested),
-            _INT_PG
-            | _NUMERIC_PG
-            | _FLOAT_PG
-            | _BOOL_PG
-            | _TEMPORAL_PG
-            | {'bytea', 'uuid'},
+            lambda t: isinstance(t, nested) and not _is_arrow_list_type(t),
+            scalar_bad,
         ),
         (
-            lambda t: pt.is_binary(t) or pt.is_large_binary(t),
+            _is_arrow_list_type,
+            scalar_bad,
+        ),
+        (
+            lambda t: (
+                pt.is_binary(t)
+                or pt.is_large_binary(t)
+                or _is_fixed_size_binary_arrow(t)
+            ),
             _INT_PG | _NUMERIC_PG | _FLOAT_PG | _BOOL_PG | _TEMPORAL_PG,
         ),
         (
@@ -897,7 +1030,10 @@ def _incompat_rules() -> tuple[
             _INT_PG | _NUMERIC_PG | _FLOAT_PG | _TEMPORAL_PG | {'bytea'},
         ),
         (pt.is_floating, _BOOL_PG | _TEMPORAL_PG | {'bytea'}),
-        (lambda t: pt.is_integer(t) or pt.is_decimal(t), _TEMPORAL_PG | {'bytea'}),
+        (
+            lambda t: pt.is_integer(t) or pt.is_decimal(t) or pt.is_decimal256(t),
+            _TEMPORAL_PG | {'bytea'},
+        ),
     )
 
 
@@ -905,6 +1041,12 @@ def _is_compatible_arrow_type(t: pa.DataType, pg_lower: str) -> bool:
     pt = _pt()
     if pt.is_null(t) or pt.is_string(t) or pt.is_large_string(t):
         return True
+    if (
+        isinstance(t, _nested_arrow_types())
+        and not _is_arrow_list_type(t)
+        and _is_pg_array_type(pg_lower)
+    ):
+        return False
     return not any(pred(t) and pg_lower in bad for pred, bad in _incompat_rules())
 
 
@@ -1006,6 +1148,528 @@ def _write_batches(
             nb, rows = nb + len(pl), rows + batch.num_rows
             copy.write(pl)
     return (_rc(cur, rows) if rows else 0), nb
+
+
+def _copy_from_stdin_sql(
+    dest: Identifier, cols: Sequence[str], fmt: str
+) -> sql.Composed:
+    SQL, Identifier = _pg_sql().SQL, _pg_sql().Identifier
+    cs = SQL(', ').join(Identifier(c) for c in cols)
+    if fmt == 'binary':
+        return SQL('COPY {} ({}) FROM STDIN (FORMAT BINARY)').format(dest, cs)
+    return SQL('COPY {} ({}) FROM STDIN (FORMAT CSV, HEADER false)').format(dest, cs)
+
+
+def _can_use_fast_binary(cols: Sequence[str], pg_cols: _Map) -> bool:
+    return bool(cols) and all(pg_cols[c].lower() in _FAST_BINARY_PG for c in cols)
+
+
+def _as_date_value(val: Any) -> datetime.date:  # noqa: ANN401
+    if isinstance(val, datetime.datetime):
+        return val.date()
+    if isinstance(val, datetime.date):
+        return val
+    if isinstance(val, str):
+        return datetime.date.fromisoformat(val[:10])
+    raise ValueError(f'Unsupported date value {val!r}')
+
+
+def _as_datetime_value(val: Any) -> datetime.datetime:  # noqa: ANN401
+    if isinstance(val, datetime.datetime):
+        return val
+    if isinstance(val, datetime.date):
+        return datetime.datetime.fromisoformat(f'{val.isoformat()}T00:00:00')
+    if isinstance(val, str):
+        return datetime.datetime.fromisoformat(val)
+    raise ValueError(f'Unsupported timestamp value {val!r}')
+
+
+def _as_time_value(val: Any) -> datetime.time:  # noqa: ANN401
+    if isinstance(val, datetime.time):
+        return val
+    if isinstance(val, datetime.datetime):
+        return val.time()
+    if isinstance(val, str):
+        return datetime.time.fromisoformat(val)
+    raise ValueError(f'Unsupported time value {val!r}')
+
+
+def _datetime_to_micros(dt: datetime.datetime, epoch: datetime.datetime) -> int:
+    delta = dt - epoch
+    return (
+        delta.days * 86400 + delta.seconds
+    ) * _MICROS_PER_SECOND + delta.microseconds
+
+
+def _bool_value(val: Any) -> bool:  # noqa: ANN401
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in {'true', 't', '1', 'yes', 'y', 'on'}:
+            return True
+        if low in {'false', 'f', '0', 'no', 'n', 'off'}:
+            return False
+        raise ValueError(f'Invalid boolean value {val!r}')
+    return bool(val)
+
+
+def _exact_int_value(val: Any) -> int:  # noqa: ANN401
+    if isinstance(val, Decimal):
+        if not val.is_finite() or val != val.to_integral_value():
+            raise ValueError(f'Non-integral Decimal {val!r} is not a valid integer')
+        return int(val)
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            raise ValueError(f'Non-integral float {val!r} is not a valid integer')
+        return int(val)
+    if isinstance(val, str):
+        parsed = _parse_decimal(val, 'integer')
+        if parsed is None or parsed != parsed.to_integral_value():
+            raise ValueError(
+                f'Non-integral numeric string {val!r} is not a valid integer'
+            )
+        return int(parsed)
+    if isinstance(val, bool):
+        return int(val)
+    return int(val)
+
+
+def _pack_signed(val: Any, fmt: str, bits: int) -> bytes:  # noqa: ANN401
+    n = _exact_int_value(val)
+    limit = 1 << (bits - 1)
+    if n < -limit or n >= limit:
+        raise ValueError(f'Integer value {val!r} overflows {bits}-bit signed range')
+    return struct.pack(fmt, n)
+
+
+def _text_payload(val: Any) -> str:  # noqa: ANN401
+    if isinstance(val, bool):
+        return 'true' if val else 'false'
+    if isinstance(val, Decimal):
+        return str(val)
+    if isinstance(val, (datetime.datetime, datetime.date, datetime.time)):
+        return val.isoformat()
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return '\\x' + bytes(val).hex()
+    if isinstance(val, (dict, list, tuple)):
+        return _dumps_json_lossless(val)
+    return str(val)
+
+
+def _json_payload(val: Any) -> bytes:  # noqa: ANN401
+    if isinstance(val, str):
+        return val.encode('utf-8')
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return bytes(val)
+    return _dumps_json_lossless(val).encode('utf-8')
+
+
+def _bytes_payload(val: Any) -> bytes:  # noqa: ANN401
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return bytes(val)
+    if isinstance(val, str):
+        if val.startswith('\\x'):
+            try:
+                return bytes.fromhex(val[2:])
+            except ValueError:
+                return val.encode('utf-8')
+        return val.encode('utf-8')
+    raise ValueError(f'Unsupported bytea value {val!r}')
+
+
+def _encode_bool(val: Any) -> bytes:  # noqa: ANN401
+    return b'\x01' if _bool_value(val) else b'\x00'
+
+
+def _encode_int2(val: Any) -> bytes:  # noqa: ANN401
+    return _pack_signed(val, '!h', 16)
+
+
+def _encode_int4(val: Any) -> bytes:  # noqa: ANN401
+    return _pack_signed(val, '!i', 32)
+
+
+def _encode_int8(val: Any) -> bytes:  # noqa: ANN401
+    return _pack_signed(val, '!q', 64)
+
+
+def _encode_float4(val: Any) -> bytes:  # noqa: ANN401
+    return struct.pack('!f', float(val))
+
+
+def _encode_float8(val: Any) -> bytes:  # noqa: ANN401
+    return struct.pack('!d', float(val))
+
+
+def _encode_date(val: Any) -> bytes:  # noqa: ANN401
+    return struct.pack('!i', (_as_date_value(val) - _PG_EPOCH_DATE).days)
+
+
+def _encode_time(val: Any) -> bytes:  # noqa: ANN401
+    t = _as_time_value(val)
+    micros = (
+        t.hour * 3600 + t.minute * 60 + t.second
+    ) * _MICROS_PER_SECOND + t.microsecond
+    return struct.pack('!q', micros)
+
+
+def _encode_timestamp(val: Any) -> bytes:  # noqa: ANN401
+    dt = _as_datetime_value(val)
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(datetime.UTC).replace(tzinfo=None)
+    return struct.pack('!q', _datetime_to_micros(dt, _PG_EPOCH_NAIVE))
+
+
+def _encode_timestamptz(val: Any) -> bytes:  # noqa: ANN401
+    dt = _as_datetime_value(val)
+    dt = (
+        dt.replace(tzinfo=datetime.UTC)
+        if dt.tzinfo is None
+        else dt.astimezone(datetime.UTC)
+    )
+    return struct.pack('!q', _datetime_to_micros(dt, _PG_EPOCH_UTC))
+
+
+def _encode_text(val: Any) -> bytes:  # noqa: ANN401
+    return _text_payload(val).encode('utf-8')
+
+
+def _encode_json(val: Any) -> bytes:  # noqa: ANN401
+    return _json_payload(val)
+
+
+def _encode_jsonb(val: Any) -> bytes:  # noqa: ANN401
+    return b'\x01' + _json_payload(val)
+
+
+def _encode_bytea(val: Any) -> bytes:  # noqa: ANN401
+    return _bytes_payload(val)
+
+
+def _binary_encoder_map() -> dict[str, Callable[[Any], bytes]]:
+    encoders: dict[str, Callable[[Any], bytes]] = {
+        'date': _encode_date,
+        'time': _encode_time,
+        'time without time zone': _encode_time,
+        'timestamp': _encode_timestamp,
+        'timestamp without time zone': _encode_timestamp,
+        'timestamptz': _encode_timestamptz,
+        'timestamp with time zone': _encode_timestamptz,
+        'json': _encode_json,
+        'jsonb': _encode_jsonb,
+        'bytea': _encode_bytea,
+    }
+    encoders.update(dict.fromkeys(_BOOL_PG, _encode_bool))
+    encoders.update({
+        'int2': _encode_int2,
+        'smallint': _encode_int2,
+        'int4': _encode_int4,
+        'integer': _encode_int4,
+        'int8': _encode_int8,
+        'bigint': _encode_int8,
+        'float4': _encode_float4,
+        'real': _encode_float4,
+        'float8': _encode_float8,
+        'double precision': _encode_float8,
+    })
+    for name in (
+        'text',
+        'varchar',
+        'character varying',
+        'bpchar',
+        'char',
+        'character',
+        'name',
+    ):
+        encoders[name] = _encode_text
+    return encoders
+
+
+def _binary_encoder(pg_lower: str) -> Callable[[Any], bytes]:
+    return _binary_encoder_map()[pg_lower]
+
+
+def _encode_fast_batch(
+    batch: pa.RecordBatch,
+    cols: Sequence[str],
+    encoders: Sequence[Callable[[Any], bytes]],
+    target_schema: pa.Schema | None,
+) -> bytes:
+    vals = [_batch_col(batch, c, target_schema).to_pylist() for c in cols]
+    buf = bytearray()
+    count = struct.pack('!h', len(cols))
+    for i in range(batch.num_rows):
+        buf.extend(count)
+        for j, enc in enumerate(encoders):
+            val = vals[j][i]
+            if val is None:
+                buf.extend(_NULL_FIELD)
+            else:
+                payload = enc(val)
+                buf.extend(struct.pack('!i', len(payload)))
+                buf.extend(payload)
+    return bytes(buf)
+
+
+def _write_fast_pgcopy(
+    cur: _Cur,
+    dest: Identifier,
+    cols: Sequence[str],
+    batches: Iterator[pa.RecordBatch],
+    pg_cols: _Map,
+    target_schema: pa.Schema | None,
+) -> tuple[int, int]:
+    csql = _copy_from_stdin_sql(dest, cols, 'binary')
+    encoders = [_binary_encoder(pg_cols[c].lower()) for c in cols]
+    rows, nb = 0, 0
+    cm = None
+    cp = None
+    try:
+        for batch in batches:
+            if batch.num_rows == 0:
+                continue
+            payload = _encode_fast_batch(batch, cols, encoders, target_schema)
+            if cp is None:
+                cm = cur.copy(csql)
+                cp = cm.__enter__()
+                cp.write(_PGCOPY_HEADER)
+                nb += len(_PGCOPY_HEADER)
+            cp.write(payload)
+            rows += batch.num_rows
+            nb += len(payload)
+        if cp is not None:
+            cp.write(_PGCOPY_TRAILER)
+            nb += len(_PGCOPY_TRAILER)
+            assert cm is not None  # noqa: S101
+            cm.__exit__(None, None, None)
+            cm = None
+            cp = None
+    except BaseException as exc:
+        if cm is not None:
+            cm.__exit__(type(exc), exc, exc.__traceback__)
+            cm = None
+            cp = None
+        raise
+    return (_rc(cur, rows) if rows else 0), nb
+
+
+def _psycopg_type_name(pg_lower: str) -> str:
+    if pg_lower.endswith('[]'):
+        return f'{_psycopg_type_name(pg_lower[:-2].strip())}[]'
+    if pg_lower.startswith('_') and len(pg_lower) > 1:
+        return f'{_psycopg_type_name(pg_lower[1:])}[]'
+    if pg_lower == 'bpchar':
+        return 'text'
+    return '"char"' if pg_lower == 'char' else pg_lower
+
+
+def _pg_array_element_type(pg_lower: str) -> str:
+    if pg_lower.startswith('_'):
+        return pg_lower[1:]
+    if pg_lower.endswith('[]'):
+        return pg_lower[:-2].strip()
+    return 'text'
+
+
+def _json_wrapper(val: Any, pg_lower: str) -> Any:  # noqa: ANN401
+    mod = require_module(
+        'psycopg.types.json',
+        extra='postgres',
+        package='psycopg',
+        feature='PostgreSQL COPY transfer',
+    )
+    cls = mod.Jsonb if pg_lower == 'jsonb' else mod.Json
+    if isinstance(val, str):
+        obj = json.loads(val, parse_float=Decimal)
+    elif isinstance(val, (bytes, bytearray, memoryview)):
+        obj = json.loads(bytes(val).decode('utf-8'), parse_float=Decimal)
+    else:
+        obj = val
+    return cls(obj, dumps=_dumps_json_lossless)
+
+
+def _general_bool(val: Any) -> bool:  # noqa: ANN401
+    return _bool_value(val)
+
+
+def _general_int(val: Any) -> int | None:  # noqa: ANN401
+    return _to_exact_int64(val)
+
+
+def _general_float(val: Any) -> float:  # noqa: ANN401
+    return float(val)
+
+
+def _general_timestamp(val: Any) -> datetime.datetime:  # noqa: ANN401
+    dt = _as_datetime_value(val)
+    if dt.tzinfo is not None:
+        return dt.astimezone(datetime.UTC).replace(tzinfo=None)
+    return dt
+
+
+def _general_timestamptz(val: Any) -> datetime.datetime:  # noqa: ANN401
+    dt = _as_datetime_value(val)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=datetime.UTC)
+    return dt.astimezone(datetime.UTC)
+
+
+def _general_timetz(val: Any) -> datetime.time:  # noqa: ANN401
+    t = _as_time_value(val)
+    return t.replace(tzinfo=datetime.UTC) if t.tzinfo is None else t
+
+
+def _general_inet(val: Any) -> Any:  # noqa: ANN401
+    return ipaddress.ip_interface(val) if isinstance(val, str) else val
+
+
+def _general_cidr(val: Any) -> Any:  # noqa: ANN401
+    return ipaddress.ip_network(val) if isinstance(val, str) else val
+
+
+def _build_general_scalar_handlers() -> dict[str, Callable[[Any], Any]]:
+    handlers: dict[str, Callable[[Any], Any]] = {
+        'bytea': _bytes_payload,
+        'uuid': lambda v: uuid.UUID(str(v)),
+        'inet': _general_inet,
+        'cidr': _general_cidr,
+        'date': _as_date_value,
+        'time': _as_time_value,
+        'time without time zone': _as_time_value,
+        'timetz': _general_timetz,
+        'timestamp': _general_timestamp,
+        'timestamp without time zone': _general_timestamp,
+        'timestamptz': _general_timestamptz,
+        'timestamp with time zone': _general_timestamptz,
+    }
+    handlers.update(dict.fromkeys(_BOOL_PG, _general_bool))
+    handlers.update(dict.fromkeys(_INT_PG, _general_int))
+    handlers.update(dict.fromkeys(_FLOAT_PG, _general_float))
+    return handlers
+
+
+_GENERAL_SCALAR_HANDLERS = _build_general_scalar_handlers()
+
+
+def _general_scalar_value(val: Any, pg_lower: str) -> Any:  # noqa: ANN401
+    if pg_lower in {'json', 'jsonb'}:
+        return _json_wrapper(val, pg_lower)
+    if pg_lower in _NUMERIC_PG:
+        return _parse_decimal(val, 'numeric')
+    handler = _GENERAL_SCALAR_HANDLERS.get(pg_lower)
+    if handler is not None:
+        return handler(val)
+    return val
+
+
+def _general_array_value(val: Any, elem_type: str) -> Any:  # noqa: ANN401
+    if val is None:
+        return None
+    if isinstance(val, (list, tuple)):
+        return [_general_array_value(item, elem_type) for item in val]
+    return _general_scalar_value(val, elem_type)
+
+
+def _general_binary_value(val: Any, pg_lower: str) -> Any:  # noqa: ANN401
+    if val is None:
+        return None
+    if _is_pg_array_type(pg_lower) and isinstance(val, (list, tuple)):
+        elem = _pg_array_element_type(pg_lower)
+        while _is_pg_array_type(elem):
+            elem = _pg_array_element_type(elem)
+        return _general_array_value(val, elem)
+    if pg_lower in {'json', 'jsonb'}:
+        return _json_wrapper(val, pg_lower)
+    if pg_lower in _ADBC_TEXT_PG:
+        return _text_payload(val)
+    if isinstance(val, (list, tuple)):
+        return [_general_binary_value(item, pg_lower) for item in val]
+    return _general_scalar_value(val, pg_lower)
+
+
+def _general_row_size(row: Sequence[Any]) -> int:
+    total = 0
+    for val in row:
+        if val is None:
+            total += 4
+        elif isinstance(val, (bytes, bytearray, memoryview)):
+            total += len(val)
+        elif isinstance(val, str):
+            total += len(val.encode('utf-8'))
+        else:
+            total += len(str(val).encode('utf-8'))
+    return total
+
+
+def _write_general_rows(
+    copy_obj: Any,  # noqa: ANN401
+    batch: pa.RecordBatch,
+    cols: Sequence[str],
+    pg_lower: Sequence[str],
+    target_schema: pa.Schema | None,
+) -> tuple[int, int]:
+    vals = [_batch_col(batch, c, target_schema).to_pylist() for c in cols]
+    nb = 0
+    for i in range(batch.num_rows):
+        row = [_general_binary_value(vals[j][i], pg_lower[j]) for j in range(len(cols))]
+        copy_obj.write_row(row)
+        nb += _general_row_size(row)
+    return batch.num_rows, nb
+
+
+def _write_general_pgcopy(
+    cur: _Cur,
+    dest: Identifier,
+    cols: Sequence[str],
+    batches: Iterator[pa.RecordBatch],
+    pg_cols: _Map,
+    target_schema: pa.Schema | None,
+) -> tuple[int, int]:
+    csql = _copy_from_stdin_sql(dest, cols, 'binary')
+    pg_lower = [pg_cols[c].lower() for c in cols]
+    pg_types = [_psycopg_type_name(t) for t in pg_lower]
+    rows, nb = 0, 0
+    cm = None
+    cp = None
+    try:
+        for batch in batches:
+            if batch.num_rows == 0:
+                continue
+            if cp is None:
+                cm = cur.copy(csql)
+                cp = cm.__enter__()
+                cp.set_types(pg_types)
+            batch_rows, batch_nb = _write_general_rows(
+                cp, batch, cols, pg_lower, target_schema
+            )
+            rows += batch_rows
+            nb += batch_nb
+        if cp is not None:
+            assert cm is not None  # noqa: S101
+            cm.__exit__(None, None, None)
+            cm = None
+            cp = None
+    except BaseException as exc:
+        if cm is not None:
+            cm.__exit__(type(exc), exc, exc.__traceback__)
+            cm = None
+            cp = None
+        raise
+    return (_rc(cur, rows) if rows else 0), nb
+
+
+def _write_batches_binary(
+    cur: _Cur,
+    dest: Identifier,
+    cols: Sequence[str],
+    batches: Iterator[pa.RecordBatch],
+    pg_cols: _Map,
+    target_schema: pa.Schema | None = None,
+) -> tuple[int, int]:
+    if _can_use_fast_binary(cols, pg_cols):
+        return _write_fast_pgcopy(cur, dest, cols, batches, pg_cols, target_schema)
+    return _write_general_pgcopy(cur, dest, cols, batches, pg_cols, target_schema)
 
 
 def _stream_obj(
@@ -2269,4 +2933,1608 @@ def export_postgres_to_gcs(
     )
 
 
-__all__ = ['ExportResult', 'export_postgres_to_gcs', 'load_gcs_to_postgres']
+def _tx_action(conn: object, method: str) -> None:
+    fn = getattr(conn, method, None)
+    if callable(fn):
+        fn()
+
+
+def _commit_conn(conn: object) -> None:
+    _tx_action(conn, 'commit')
+
+
+def _rollback_conn(conn: object) -> None:
+    _tx_action(conn, 'rollback')
+
+
+def _quiet_call(fn: object, message: str) -> None:
+    if not callable(fn):
+        return
+    try:
+        fn()
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning('%s: %s', message, exc)
+
+
+def _guard_empty_destructive(rows: int, strategy: _Strat) -> None:
+    if rows == 0 and isinstance(strategy, _DESTRUCTIVE_STRATEGIES):
+        raise ValueError(
+            'Preflight detected data rows, but 0 rows were copied; '
+            'aborting destructive load'
+        )
+
+
+def _arrow_transport() -> ModuleType:
+    return importlib.import_module('airsql.transfers._arrow')
+
+
+def is_adbc_postgresql_available() -> bool:
+    return importlib.util.find_spec('adbc_driver_postgresql') is not None
+
+
+_ADBC_TEXT_PG = frozenset({
+    'text',
+    'varchar',
+    'character varying',
+    'bpchar',
+    'char',
+    'character',
+    'name',
+})
+
+
+def _adbc_int_pg_allowed(arrow_type: pa.DataType, pg_lower: str) -> bool:
+    pt = _pt()
+    if pt.is_int16(arrow_type):
+        return pg_lower in {'int2', 'smallint', 'smallserial'}
+    if pt.is_int32(arrow_type):
+        return pg_lower in {'int4', 'integer', 'int', 'serial', 'serial4'}
+    if pt.is_int64(arrow_type):
+        return pg_lower in {'int8', 'bigint', 'bigserial', 'serial8'}
+    return False
+
+
+def _adbc_float_pg_allowed(arrow_type: pa.DataType, pg_lower: str) -> bool:
+    pt = _pt()
+    if pt.is_float32(arrow_type):
+        return pg_lower in {'float4', 'real'}
+    if pt.is_float64(arrow_type):
+        return pg_lower in {'float8', 'double precision'}
+    return False
+
+
+def _adbc_other_pg_allowed(arrow_type: pa.DataType, pg_lower: str) -> bool:
+    pt = _pt()
+    if pt.is_binary(arrow_type) or pt.is_large_binary(arrow_type):
+        return pg_lower == 'bytea'
+    if pt.is_date32(arrow_type):
+        return pg_lower == 'date'
+    if pt.is_time64(arrow_type):
+        return pg_lower in {'time', 'time without time zone'}
+    if pt.is_timestamp(arrow_type):
+        allowed = (
+            {'timestamptz', 'timestamp with time zone'}
+            if arrow_type.tz
+            else {'timestamp', 'timestamp without time zone'}
+        )
+        return pg_lower in allowed
+    return False
+
+
+def _adbc_pg_supported(arrow_type: pa.DataType, pg_lower: str) -> bool:
+    pt = _pt()
+    if pt.is_boolean(arrow_type):
+        return pg_lower in _BOOL_PG
+    if pt.is_integer(arrow_type):
+        return _adbc_int_pg_allowed(arrow_type, pg_lower)
+    if pt.is_floating(arrow_type):
+        return _adbc_float_pg_allowed(arrow_type, pg_lower)
+    if pt.is_string(arrow_type) or pt.is_large_string(arrow_type):
+        return pg_lower in _ADBC_TEXT_PG
+    return _adbc_other_pg_allowed(arrow_type, pg_lower)
+
+
+def is_adbc_schema_supported(schema: pa.Schema, pg_cols: Mapping[str, str]) -> bool:
+    matched = [f for f in schema if f.name in pg_cols]
+    if not matched:
+        return False
+    return all(_adbc_pg_supported(f.type, pg_cols[f.name].lower()) for f in matched)
+
+
+def _extract_pg_uri(pg_hook: Any) -> str | None:  # noqa: ANN401
+    url = getattr(pg_hook, '_connection_url', None)
+    if callable(url):
+        try:
+            url = url()
+        except Exception:  # noqa: BLE001
+            return None
+    if not isinstance(url, str) or not url:
+        get_uri = getattr(pg_hook, 'get_uri', None)
+        if not callable(get_uri):
+            return None
+        try:
+            url = get_uri()
+        except Exception:  # noqa: BLE001
+            return None
+    if not isinstance(url, str) or not url:
+        return None
+    for prefix in ('postgresql+psycopg://', 'postgresql+psycopg2://'):
+        if url.startswith(prefix):
+            return 'postgresql://' + url[len(prefix) :]
+    return url
+
+
+def _project_adbc_batch(
+    batch: pa.RecordBatch,
+    cols: Sequence[str],
+    projected_schema: pa.Schema,
+) -> pa.RecordBatch:
+    pa = _pa()
+    arrs = [_batch_col(batch, c, projected_schema) for c in cols]
+    return pa.RecordBatch.from_arrays(arrs, schema=projected_schema)
+
+
+def _write_batches_adbc(
+    conn_uri: str,
+    schema_name: str,
+    table_name: str,
+    cols: list[str],
+    batches: Iterator[pa.RecordBatch],
+    arrow_schema: pa.Schema,
+) -> tuple[int, int]:
+    pa = _pa()
+    adbc_dbapi = require_module(
+        'adbc_driver_postgresql.dbapi',
+        extra='postgres',
+        package='adbc-driver-postgresql',
+        feature='PostgreSQL ADBC COPY',
+    )
+    projected_schema = pa.schema([arrow_schema.field(c) for c in cols])
+    counts = [0, 0]
+
+    def _projected() -> Iterator[pa.RecordBatch]:
+        for batch in batches:
+            if batch.num_rows == 0:
+                continue
+            counts[0] += batch.num_rows
+            counts[1] += int(batch.nbytes)
+            yield _project_adbc_batch(batch, cols, projected_schema)
+
+    reader = pa.RecordBatchReader.from_batches(projected_schema, _projected())
+    with adbc_dbapi.connect(conn_uri) as conn, conn.cursor() as cur:
+        cur.adbc_ingest(
+            table_name,
+            reader,
+            mode='append',
+            db_schema_name=schema_name,
+        )
+        conn.commit()
+    return counts[0], counts[1]
+
+
+def _require_adbc_available() -> None:
+    if not is_adbc_postgresql_available():
+        raise ImportError(
+            "copy_format='adbc' requires optional package "
+            "'adbc-driver-postgresql'; install airsql[postgres] "
+            'and adbc-driver-postgresql'
+        )
+
+
+def _validate_adbc_request(
+    pg_hook: PostgresHook,
+    schema: pa.Schema,
+    pg_cols: _Map,
+) -> None:
+    _require_adbc_available()
+    if not is_adbc_schema_supported(schema, pg_cols):
+        raise ValueError(
+            "copy_format='adbc' requires compatible Arrow primitive "
+            'and PostgreSQL column types'
+        )
+    if _extract_pg_uri(pg_hook) is None:
+        raise ValueError("copy_format='adbc' requires a PostgreSQL connection URI")
+
+
+def _resolve_pg_hook(pg_hook: PostgresHook | str) -> PostgresHook:
+    if isinstance(pg_hook, str):
+        return _pg_hook_cls()(postgres_conn_id=pg_hook)
+    return pg_hook
+
+
+def _validate_arrow_load_args(
+    copy_format: str,
+    parallel_copy_workers: object,
+    strategy: _Strat,
+    table_creation: _TC,
+) -> None:
+    if copy_format not in _ARROW_COPY_FORMATS:
+        raise ValueError(
+            f'Unsupported copy_format {copy_format!r}; expected one of '
+            "'csv', 'binary', 'adbc', 'auto'"
+        )
+    if isinstance(parallel_copy_workers, bool) or not isinstance(
+        parallel_copy_workers, int
+    ):
+        raise TypeError('parallel_copy_workers must be an integer > 0')
+    if parallel_copy_workers < 1:
+        raise ValueError('parallel_copy_workers must be an integer > 0')
+    if isinstance(strategy, modes.LoadReaderSafeReplace) and isinstance(
+        table_creation, modes.CreateTable
+    ):
+        raise ValueError(  # noqa: TRY004
+            'LoadReaderSafeReplace does not allow target DDL (CreateTable)'
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ArrowLoadState:
+    pg: PostgresHook
+    s: str
+    t: str
+    tgt: Identifier
+    strategy: _Strat
+    table_creation: _TC
+    source_schema: Mapping[str, str] | None
+    schema_contract: SchemaContract | None
+    inc_schema: pa.Schema
+    base_schema: pa.Schema
+    data_iter: Iterator[pa.RecordBatch]
+    stream_config: ArrowTransportConfig
+    copy_format: ArrowCopyFormat
+    workers: int
+    grant: bool
+    lock_timeout: int | str | None
+    statement_timeout: int | str | None
+    log: cmn.LoggerLike
+    t0: float
+    op: str
+
+
+def _arrow_dry_run(
+    pg_hook: PostgresHook | str,
+    target_table: str,
+    strategy: _Strat,
+    table_creation: _TC,
+    *,
+    schema: pa.Schema | None,
+    source_schema: Mapping[str, str] | None,
+    copy_format: ArrowCopyFormat,
+    schema_contract: SchemaContract | None,
+    t0: float,
+) -> _Sum:
+    op = _OP[type(strategy)]
+    if schema is None or schema_contract is None:
+        return modes.OperationSummary(
+            op, 0, 0, 0, time.monotonic() - t0, None, copy_format, dry_run=True
+        )
+    pg = _resolve_pg_hook(pg_hook)
+    s, t = cmn.parse_pg_table(target_table)
+    tc_src = (
+        table_creation.source_schema
+        if isinstance(table_creation, modes.CreateTable)
+        else None
+    )
+    eff_src = source_schema or tc_src
+    inc = _with_source_columns(schema, tc_src) if tc_src else schema
+    env = _ContractEnv(
+        op=op,
+        fmt='arrow',
+        t0=t0,
+        mb=None,
+        s=s,
+        t=t,
+        eff_src=eff_src,
+        overrides=_merged_type_overrides(table_creation, schema_contract),
+        contract=schema_contract,
+        source_schema=source_schema,
+    )
+    return _contract_dry_run(pg, env, inc, has_rows=True, strategy=strategy)
+
+
+def _open_reader(reader: ArrowBatchReader | None) -> None:
+    if reader is None:
+        return
+    open_fn = getattr(reader, 'open', None)
+    if callable(open_fn):
+        open_fn()
+
+
+def _resolve_stream_schema(
+    schema: pa.Schema | None,
+    reader: ArrowBatchReader | None,
+    iterator: Iterator[pa.RecordBatch],
+) -> tuple[pa.Schema | None, Iterator[pa.RecordBatch]]:
+    if schema is not None:
+        return schema, iterator
+    if reader is not None:
+        rschema = getattr(reader, 'schema', None)
+        if rschema is not None:
+            return cast('pa.Schema', rschema), iterator
+    fallback_schema: pa.Schema | None = None
+    for batch in iterator:
+        if batch.num_rows > 0:
+            return batch.schema, _prepend_batch(batch, iterator)
+        if len(batch.schema) > 0 and fallback_schema is None:
+            fallback_schema = batch.schema
+    return fallback_schema, iterator
+
+
+def _prepend_batch(
+    head: pa.RecordBatch, iterator: Iterator[pa.RecordBatch]
+) -> Iterator[pa.RecordBatch]:
+    return itertools.chain((head,), iterator)
+
+
+def _peek_first_data_batch(
+    iterator: Iterator[pa.RecordBatch],
+) -> tuple[Iterator[pa.RecordBatch], bool]:
+    for batch in iterator:
+        if batch.num_rows > 0:
+            return _prepend_batch(batch, iterator), True
+    return iterator, False
+
+
+def _adopt_null_arrow_schema(
+    arrow_schema: pa.Schema,
+    batch: pa.RecordBatch,
+    cols: Sequence[str],
+) -> tuple[pa.Schema, pa.RecordBatch]:
+    pa, pt = _pa(), _pt()
+    names = set(arrow_schema.names)
+    adopted: dict[str, pa.DataType] = {}
+    for col in cols:
+        if col not in batch.schema.names:
+            continue
+        ft = arrow_schema.field(col).type if col in names else None
+        if ft is not None and not pt.is_null(ft):
+            continue
+        bt = batch.schema.field(col).type
+        if not pt.is_null(bt):
+            adopted[col] = bt
+    if not adopted:
+        return arrow_schema, batch
+    schema = pa.schema([
+        pa.field(f.name, adopted.get(f.name, f.type), f.nullable) for f in arrow_schema
+    ])
+    arrays = [
+        batch.column(c).cast(adopted[c])
+        if c in adopted and c in batch.schema.names
+        else _batch_col(batch, c, schema)
+        for c in schema.names
+    ]
+    return schema, pa.RecordBatch.from_arrays(arrays, schema=schema)
+
+
+def _reconcile_arrow_stream(
+    batches: Iterator[pa.RecordBatch],
+    arrow_schema: pa.Schema,
+    stream_config: ArrowTransportConfig | None,
+) -> Iterator[pa.RecordBatch]:
+    if stream_config is not None and not stream_config.validate_batch_schema:
+        for incoming in batches:
+            if incoming.num_rows > 0:
+                yield incoming
+        return
+    arrow = _arrow_transport()
+    reconcile = arrow.reconcile_arrow_batch
+    drift_error = arrow.ArrowSchemaDriftError
+    state: dict[str, Any] = {'schema': arrow_schema, 'adopted_null': False}
+    for incoming in batches:
+        if incoming.num_rows == 0:
+            continue
+        active = state['schema']
+        batch = incoming
+        if not state['adopted_null']:
+            state['adopted_null'] = True
+            active, batch = _adopt_null_arrow_schema(active, incoming, active.names)
+            state['schema'] = active
+        try:
+            rb = reconcile(
+                batch,
+                active,
+                allow_column_reordering=(
+                    stream_config.allow_column_reordering
+                    if stream_config is not None
+                    else True
+                ),
+                allow_extra_columns=(
+                    stream_config.allow_extra_columns
+                    if stream_config is not None
+                    else False
+                ),
+                allow_missing_nullable=(
+                    stream_config.allow_missing_nullable
+                    if stream_config is not None
+                    else False
+                ),
+            )
+        except drift_error as exc:
+            raise drift_error(str(exc)) from exc
+        state['schema'] = rb.schema
+        yield rb
+
+
+def _resolve_copy_format(
+    copy_format: ArrowCopyFormat,
+    *,
+    cols: Sequence[str],
+    pg_cols: _Map,
+    schema: pa.Schema,
+    parallel_workers: int,
+    pg_hook: PostgresHook,
+) -> str:
+    if copy_format == 'adbc':
+        _validate_adbc_request(pg_hook, schema, pg_cols)
+        return 'adbc'
+    if copy_format == 'auto':
+        if (
+            parallel_workers == 1
+            and is_adbc_postgresql_available()
+            and is_adbc_schema_supported(schema, pg_cols)
+            and _extract_pg_uri(pg_hook) is not None
+        ):
+            return 'adbc'
+        # Fallback to PyArrow C++ CSV writer (17x faster than Python-packed binary on PG16).
+        del cols
+        return 'csv'
+    if copy_format == 'binary':
+        return 'binary'
+    return 'csv'
+
+
+def _empty_format_label(copy_format: ArrowCopyFormat) -> str:
+    if copy_format == 'auto':
+        return 'csv'
+    return copy_format
+
+
+def _arrow_empty_summary(
+    op: str, fmt: str, t0: float, warnings: tuple[str, ...]
+) -> _Sum:
+    return modes.OperationSummary(
+        op, 0, 0, 0, time.monotonic() - t0, None, fmt, (), warnings
+    )
+
+
+def _arrow_rows_summary(
+    state: _ArrowLoadState,
+    fmt: str,
+    rows: int,
+    inserted: int,
+    nb: int,
+    warnings: tuple[str, ...],
+) -> _Sum:
+    snapshot = isinstance(state.strategy, modes.LoadReaderSafeReplace)
+    skipped = max(0, rows - inserted) if snapshot else 0
+    loaded = inserted if snapshot else rows
+    return modes.OperationSummary(
+        state.op,
+        rows,
+        loaded,
+        skipped,
+        time.monotonic() - state.t0,
+        None,
+        fmt,
+        (),
+        warnings,
+        bytes_processed=nb,
+    )
+
+
+def _arrow_contract_env(
+    state: _ArrowLoadState, contract: SchemaContract
+) -> _ContractEnv:
+    tc_src = (
+        state.table_creation.source_schema
+        if isinstance(state.table_creation, modes.CreateTable)
+        else None
+    )
+    return _ContractEnv(
+        op=state.op,
+        fmt='arrow',
+        t0=state.t0,
+        mb=None,
+        s=state.s,
+        t=state.t,
+        eff_src=state.source_schema or tc_src,
+        overrides=_merged_type_overrides(state.table_creation, contract),
+        contract=contract,
+        source_schema=state.source_schema,
+    )
+
+
+def _prepare_arrow_target(
+    cur: _Cur, state: _ArrowLoadState, ld: _Load
+) -> tuple[_Map, list[str], tuple[str, ...]]:
+    if state.schema_contract is not None:
+        env = _arrow_contract_env(state, state.schema_contract)
+        exists = _table_exists(cur, state.s, state.t)
+        return _contract_prepare(cur, ld, env, state.inc_schema, exists=exists)
+    pg_cols = _ensure_table(ld, state.inc_schema)
+    _validate_load_schema(state.inc_schema, pg_cols, state.strategy, state.s, state.t)
+    if isinstance(state.strategy, modes.LoadUpsert) and '_airsql_seq' in pg_cols:
+        raise ValueError('Target table cannot contain reserved column _airsql_seq')
+    dcols = [f.name for f in state.inc_schema if f.name in pg_cols]
+    return pg_cols, dcols, ()
+
+
+def _write_arrow_dest(
+    cur: _Cur,
+    dest: Identifier,
+    state: _ArrowLoadState,
+    cols: list[str],
+    pg_cols: _Map,
+    batches: Iterator[pa.RecordBatch],
+    fmt: str,
+) -> tuple[int, int]:
+    if fmt == 'binary':
+        return _write_batches_binary(
+            cur, dest, cols, batches, pg_cols, state.inc_schema
+        )
+    return _write_batches(cur, dest, cols, batches, pg_cols, state.inc_schema)
+
+
+def _grant_if_requested(ld: _Load) -> None:
+    if ld.grant:
+        _exec(ld.cur, 'GRANT ALL PRIVILEGES ON {} TO PUBLIC', ld.tgt)
+
+
+def _execute_direct_arrow(
+    cur: _Cur,
+    conn: Any,  # noqa: ANN401
+    state: _ArrowLoadState,
+    pg_cols: _Map,
+    dcols: list[str],
+    warnings: tuple[str, ...],
+    fmt: str,
+) -> _Sum:
+    ld = _Load(
+        cur,
+        state.s,
+        state.t,
+        state.tgt,
+        state.strategy,
+        state.table_creation,
+        state.lock_timeout,
+        state.grant,
+    )
+    batches = _reconcile_arrow_stream(
+        state.data_iter, state.base_schema, state.stream_config
+    )
+    dest = _prepare_arrow_destination(cur, state, ld, pg_cols, dcols)
+    rows, nb = _write_arrow_dest(cur, dest, state, dcols, pg_cols, batches, fmt)
+    _guard_empty_destructive(rows, state.strategy)
+    if isinstance(state.strategy, modes.LoadReaderSafeReplace):
+        inserted = _snapshot_replace_swap(ld, dest, dcols, rows)
+        _grant_if_requested(ld)
+    else:
+        _finalize(ld, dest, pg_cols, dcols)
+        inserted = rows
+    _commit_conn(conn)
+    summary = _arrow_rows_summary(state, fmt, rows, inserted, nb, warnings)
+    state.log.info(summary.to_log_summary())
+    return summary
+
+
+def _prepare_arrow_destination(
+    cur: _Cur,
+    state: _ArrowLoadState,
+    ld: _Load,
+    pg_cols: _Map,
+    dcols: list[str],
+) -> Identifier:
+    if isinstance(state.strategy, modes.LoadReaderSafeReplace):
+        _acquire_snapshot_writer_lock(cur, state.s, state.t, state.strategy)
+        return _prepare_snap_dest(ld, dcols)
+    return _prepare_dest(ld, pg_cols)
+
+
+def _adbc_ingest_cols(state: _ArrowLoadState, dcols: Sequence[str]) -> list[str]:
+    adbc_cols = [c for c in dcols if c in state.base_schema.names]
+    if not adbc_cols:
+        raise ValueError('No incoming columns are supported by ADBC ingest')
+    return adbc_cols
+
+
+def _execute_direct_adbc(
+    conn: Any,  # noqa: ANN401
+    state: _ArrowLoadState,
+    dcols: Sequence[str],
+) -> _FastBatch:
+    _commit_conn(conn)
+    uri = _extract_pg_uri(state.pg)
+    if uri is None:
+        raise ValueError('copy_format=adbc requires a PostgreSQL connection URI')
+    adbc_cols = _adbc_ingest_cols(state, dcols)
+    batches = _reconcile_arrow_stream(
+        state.data_iter, state.base_schema, state.stream_config
+    )
+    rows, nb = _write_batches_adbc(
+        uri, state.s, state.t, adbc_cols, batches, state.base_schema
+    )
+    if state.grant:
+        with conn.cursor() as cur:
+            _timeouts(cur, state.lock_timeout, state.statement_timeout)
+            _exec(cur, 'GRANT ALL PRIVILEGES ON {} TO PUBLIC', state.tgt)
+        _commit_conn(conn)
+    return rows, nb
+
+
+def _create_unlogged_staging(
+    conn: Any,  # noqa: ANN401
+    tgt: Identifier,
+    staging: Identifier,
+    strategy: _Strat,
+) -> None:
+    with conn.cursor() as cur:
+        if isinstance(strategy, modes.LoadPartitionSwap):
+            _exec(
+                cur,
+                'CREATE UNLOGGED TABLE {} (LIKE {} INCLUDING DEFAULTS INCLUDING CONSTRAINTS)',
+                staging,
+                tgt,
+            )
+        else:
+            _exec(
+                cur,
+                'CREATE UNLOGGED TABLE {} (LIKE {} INCLUDING DEFAULTS)',
+                staging,
+                tgt,
+            )
+        if isinstance(strategy, modes.LoadUpsert):
+            _exec(
+                cur,
+                'ALTER TABLE {} ADD COLUMN _airsql_seq BIGSERIAL',
+                staging,
+            )
+    _commit_conn(conn)
+
+
+def _queue_batches(queue: Any) -> Iterator[pa.RecordBatch]:  # noqa: ANN401
+    while True:
+        batch = queue.get()
+        if batch is None:
+            return
+        yield batch
+
+
+def _with_upsert_seq(
+    batch: pa.RecordBatch, start_seq: int
+) -> tuple[pa.RecordBatch, int]:
+    pa = _pa()
+    end_seq = start_seq + batch.num_rows
+    seq_arr = pa.array(range(start_seq, end_seq), type=pa.int64())
+    arrays = [
+        batch.column(i)
+        for i, name in enumerate(batch.schema.names)
+        if name != '_airsql_seq'
+    ]
+    names = [name for name in batch.schema.names if name != '_airsql_seq']
+    arrays.append(seq_arr)
+    names.append('_airsql_seq')
+    return pa.record_batch(arrays, names=names), end_seq
+
+
+def _join_parallel_workers(threads: Sequence[threading.Thread], queue: Any) -> None:  # noqa: ANN401
+    interrupted: BaseException | None = None
+    while any(thread.is_alive() for thread in threads):
+        try:
+            for thread in threads:
+                thread.join(timeout=0.5)
+        except BaseException as exc:  # noqa: BLE001
+            if interrupted is None:
+                interrupted = exc
+            queue.cancel(exc)
+    if interrupted is not None:
+        raise interrupted
+
+
+def _parallel_copy_worker(
+    state: _ArrowLoadState,
+    staging: Identifier,
+    cols: Sequence[str],
+    pg_cols: _Map,
+    worker_schema: pa.Schema,
+    fmt: str,
+    queue: Any,  # noqa: ANN401
+    lock: threading.Lock,
+    errors: list[BaseException],
+    results: list[_FastBatch],
+) -> None:
+    rows, nb = 0, 0
+    try:
+        with state.pg.get_conn() as conn:
+            try:
+                with conn.cursor() as cur:
+                    _timeouts(cur, state.lock_timeout, state.statement_timeout)
+                    iterator = _queue_batches(queue)
+                    if fmt == 'binary':
+                        rows, nb = _write_batches_binary(
+                            cur, staging, cols, iterator, pg_cols, worker_schema
+                        )
+                    else:
+                        rows, nb = _write_batches(
+                            cur,
+                            staging,
+                            list(cols),
+                            iterator,
+                            pg_cols,
+                            worker_schema,
+                        )
+                _commit_conn(conn)
+            except BaseException:
+                _rollback_conn(conn)
+                raise
+        with lock:
+            results.append((rows, nb))
+    except BaseException as exc:  # noqa: BLE001
+        with lock:
+            if not errors:
+                errors.append(exc)
+        queue.cancel(exc)
+
+
+def _parallel_worker_target(
+    state: _ArrowLoadState,
+    cols: Sequence[str],
+    pg_cols: _Map,
+) -> tuple[list[str], _Map, pa.Schema, bool]:
+    if not isinstance(state.strategy, modes.LoadUpsert):
+        return list(cols), pg_cols, state.inc_schema, False
+    pa = _pa()
+    worker_cols = [*cols, '_airsql_seq']
+    worker_pg_cols = {**pg_cols, '_airsql_seq': 'int8'}
+    worker_schema = pa.schema(
+        [
+            *[f for f in state.inc_schema if f.name != '_airsql_seq'],
+            pa.field('_airsql_seq', pa.int64()),
+        ],
+        metadata=state.inc_schema.metadata,
+    )
+    return worker_cols, worker_pg_cols, worker_schema, True
+
+
+def _finish_parallel_copy(
+    errors: Sequence[BaseException],
+    producer_error: BaseException | None,
+    results: Sequence[_FastBatch],
+    expected_workers: int,
+) -> _FastBatch:
+    if errors:
+        raise errors[0]
+    if producer_error is not None:
+        raise producer_error
+    if len(results) != expected_workers:
+        raise RuntimeError(
+            f'Parallel COPY completed with {len(results)} of {expected_workers} workers'
+        )
+    return sum(r for r, _ in results), sum(nb for _, nb in results)
+
+
+def _run_parallel_copy_staging(
+    state: _ArrowLoadState,
+    staging: Identifier,
+    cols: Sequence[str],
+    pg_cols: _Map,
+    fmt: str,
+    batches: Iterator[pa.RecordBatch],
+) -> _FastBatch:
+    transport = _arrow_transport()
+    cfg = state.stream_config or transport.ArrowTransportConfig()
+    queue = transport.BoundedArrowBatchQueue(
+        max_batches=cfg.max_queue_batches,
+        max_bytes=cfg.max_queue_bytes,
+        put_timeout_seconds=cfg.put_timeout_seconds,
+        producer_count=1,
+    )
+    worker_cols, worker_pg_cols, worker_schema, add_seq = _parallel_worker_target(
+        state, cols, pg_cols
+    )
+    lock = threading.Lock()
+    errors: list[BaseException] = []
+    results: list[_FastBatch] = []
+    threads = [
+        threading.Thread(
+            target=_parallel_copy_worker,
+            args=(
+                state,
+                staging,
+                worker_cols,
+                worker_pg_cols,
+                worker_schema,
+                fmt,
+                queue,
+                lock,
+                errors,
+                results,
+            ),
+            name=f'airsql-pg-copy-{index}',
+            daemon=True,
+        )
+        for index in range(state.workers)
+    ]
+    producer_error: BaseException | None = None
+    next_seq = 1
+    for thread in threads:
+        thread.start()
+    try:
+        for incoming in batches:
+            if errors:
+                break
+            item = incoming
+            if add_seq:
+                item, next_seq = _with_upsert_seq(incoming, next_seq)
+            if not queue.put(item):
+                break
+        queue.finish_producer()
+    except BaseException as exc:  # noqa: BLE001
+        producer_error = exc
+        queue.finish_producer(exc)
+    finally:
+        try:
+            _join_parallel_workers(threads, queue)
+        finally:
+            queue.close()
+    return _finish_parallel_copy(errors, producer_error, results, state.workers)
+
+
+def _execute_staging_adbc(
+    state: _ArrowLoadState, staging_name: str, dcols: Sequence[str]
+) -> _FastBatch:
+    uri = _extract_pg_uri(state.pg)
+    if uri is None:
+        raise ValueError('copy_format=adbc requires a PostgreSQL connection URI')
+    adbc_cols = _adbc_ingest_cols(state, dcols)
+    batches = _reconcile_arrow_stream(
+        state.data_iter, state.base_schema, state.stream_config
+    )
+    return _write_batches_adbc(
+        uri,
+        state.s,
+        staging_name,
+        adbc_cols,
+        batches,
+        state.base_schema,
+    )
+
+
+def _insert_from_staging(
+    cur: _Cur,
+    tgt: Identifier,
+    staging: Identifier,
+    cols: Sequence[str],
+) -> None:
+    SQL, Identifier = _pg_sql().SQL, _pg_sql().Identifier
+    cs = SQL(', ').join(Identifier(c) for c in cols)
+    q: LiteralString = 'INSERT INTO {} ({}) SELECT {} FROM {}'
+    _exec(cur, q, tgt, cs, cs, staging)
+
+
+def _finalize_staged_load(
+    cur: _Cur,
+    ld: _Load,
+    staging: Identifier,
+    dcols: Sequence[str],
+    pg_cols: _Map,
+    rows: int,
+) -> tuple[int, int]:
+    st = ld.st
+    if isinstance(st, modes.LoadReaderSafeReplace):
+        _acquire_snapshot_writer_lock(cur, ld.s, ld.t, st)
+        inserted = _snapshot_replace_swap(ld, staging, dcols, rows)
+        _grant_if_requested(ld)
+        return rows, inserted
+    if isinstance(st, modes.LoadReplace):
+        _exec(cur, 'TRUNCATE TABLE {}', ld.tgt)
+    elif isinstance(st, modes.LoadDeleteInsert):
+        _exec(cur, 'DELETE FROM {} WHERE {}', ld.tgt, _RW(st.where))
+    if isinstance(st, modes.LoadUpsert):
+        _upsert_merge(ld, staging, dcols, st)
+    elif isinstance(st, modes.LoadPartitionSwap):
+        _swap_parts(ld, staging, st, pg_cols)
+    else:
+        _insert_from_staging(cur, ld.tgt, staging, dcols)
+    _grant_if_requested(ld)
+    return rows, rows
+
+
+def _drop_staging_table(
+    conn: Any,  # noqa: ANN401
+    staging: Identifier,
+    log: cmn.LoggerLike,
+    *,
+    rollback_first: bool,
+) -> None:
+    try:
+        if rollback_first:
+            _rollback_conn(conn)
+        with conn.cursor() as cur:
+            _exec(cur, 'DROP TABLE IF EXISTS {}', staging)
+        _commit_conn(conn)
+    except Exception as exc:  # noqa: BLE001
+        log.warning('Failed to drop staging table %s: %s', staging, exc)
+
+
+def _execute_staging_arrow(
+    conn: Any,  # noqa: ANN401
+    state: _ArrowLoadState,
+    pg_cols: _Map,
+    dcols: list[str],
+    fmt: str,
+) -> tuple[int, int, int]:
+    staging_name = _temp_name('_air_arrow_stg', state.t)
+    staging = _pg_sql().Identifier(state.s, staging_name)
+    failed = True
+    created = False
+    try:
+        created = True
+        _create_unlogged_staging(conn, state.tgt, staging, state.strategy)
+        if fmt == 'adbc':
+            rows, nb = _execute_staging_adbc(state, staging_name, dcols)
+        else:
+            batches = _reconcile_arrow_stream(
+                state.data_iter, state.base_schema, state.stream_config
+            )
+            rows, nb = _run_parallel_copy_staging(
+                state, staging, dcols, pg_cols, fmt, batches
+            )
+        _guard_empty_destructive(rows, state.strategy)
+        with conn.cursor() as cur:
+            _timeouts(cur, state.lock_timeout, state.statement_timeout)
+            ld = _Load(
+                cur,
+                state.s,
+                state.t,
+                state.tgt,
+                state.strategy,
+                state.table_creation,
+                state.lock_timeout,
+                state.grant,
+            )
+            rows, inserted = _finalize_staged_load(
+                cur, ld, staging, dcols, pg_cols, rows
+            )
+            _commit_conn(conn)
+        failed = False
+        return rows, inserted, nb
+    finally:
+        if created:
+            _drop_staging_table(conn, staging, state.log, rollback_first=failed)
+
+
+def _execute_arrow_data(
+    conn: Any,  # noqa: ANN401
+    state: _ArrowLoadState,
+) -> _Sum:
+    with conn.cursor() as cur:
+        _timeouts(cur, state.lock_timeout, state.statement_timeout)
+        ld = _Load(
+            cur,
+            state.s,
+            state.t,
+            state.tgt,
+            state.strategy,
+            state.table_creation,
+            state.lock_timeout,
+            state.grant,
+        )
+        pg_cols, dcols, warnings = _prepare_arrow_target(cur, state, ld)
+        fmt = _resolve_copy_format(
+            state.copy_format,
+            cols=dcols,
+            pg_cols=pg_cols,
+            schema=state.base_schema,
+            parallel_workers=state.workers,
+            pg_hook=state.pg,
+        )
+        use_staging = state.workers > 1 or (
+            fmt == 'adbc' and not isinstance(state.strategy, modes.LoadAppend)
+        )
+        if not use_staging and fmt != 'adbc':
+            return _execute_direct_arrow(
+                cur, conn, state, pg_cols, dcols, warnings, fmt
+            )
+    if use_staging:
+        rows, inserted, nb = _execute_staging_arrow(conn, state, pg_cols, dcols, fmt)
+    else:
+        rows, nb = _execute_direct_adbc(conn, state, dcols)
+        inserted = rows
+    summary = _arrow_rows_summary(state, fmt, rows, inserted, nb, warnings)
+    state.log.info(summary.to_log_summary())
+    return summary
+
+
+def _execute_arrow_empty(
+    conn: Any,  # noqa: ANN401
+    state: _ArrowLoadState,
+) -> _Sum:
+    with conn.cursor() as cur:
+        _timeouts(cur, state.lock_timeout, state.statement_timeout)
+        ld = _Load(
+            cur,
+            state.s,
+            state.t,
+            state.tgt,
+            state.strategy,
+            state.table_creation,
+            state.lock_timeout,
+            state.grant,
+        )
+        if state.schema_contract is not None:
+            env = _arrow_contract_env(state, state.schema_contract)
+            warnings = _contract_handle_empty(ld, env, state.inc_schema)
+        else:
+            warnings = ()
+            if isinstance(state.strategy, modes.LoadReaderSafeReplace):
+                _load_empty_snapshot(
+                    ld,
+                    state.inc_schema,
+                    state.strategy,
+                    'arrow',
+                    state.source_schema,
+                )
+            else:
+                _load_empty(ld, state.inc_schema)
+    _commit_conn(conn)
+    fmt = _empty_format_label(state.copy_format)
+    state.log.info('Arrow stream is empty; 0 rows loaded.')
+    return _arrow_empty_summary(state.op, fmt, state.t0, warnings)
+
+
+def _run_arrow_load(
+    pg: PostgresHook,
+    target_table: str,
+    batches: object,
+    reader: ArrowBatchReader | None,
+    strategy: _Strat,
+    table_creation: _TC,
+    *,
+    schema: pa.Schema | None,
+    source_schema: Mapping[str, str] | None,
+    copy_format: ArrowCopyFormat,
+    parallel_copy_workers: int,
+    grant_table_privileges: bool,
+    lock_timeout: int | str | None,
+    statement_timeout: int | str | None,
+    log: cmn.LoggerLike,
+    schema_contract: SchemaContract | None,
+    stream_config: ArrowTransportConfig | None,
+    op: str,
+    t0: float,
+) -> _Sum:
+    pa = _pa()
+    _open_reader(reader)
+    iterator = (
+        reader.iter_batches()
+        if reader is not None
+        else iter(cast('Iterable[pa.RecordBatch]', batches))
+    )
+    base_schema, iterator = _resolve_stream_schema(schema, reader, iterator)
+    iterator, has_rows = _peek_first_data_batch(iterator)
+    if base_schema is None:
+        base_schema = pa.schema([])
+    if source_schema is None and reader is not None:
+        reader_bq_schema = getattr(reader, 'bq_schema', None)
+        if reader_bq_schema:
+            source_schema = reader_bq_schema
+    tc_src = (
+        table_creation.source_schema
+        if isinstance(table_creation, modes.CreateTable)
+        else None
+    )
+    inc_schema = _with_source_columns(base_schema, tc_src) if tc_src else base_schema
+    s, t = cmn.parse_pg_table(target_table)
+    tgt = cmn.quote_pg_table(s, t)
+    cfg = stream_config or _arrow_transport().ArrowTransportConfig()
+    state = _ArrowLoadState(
+        pg=pg,
+        s=s,
+        t=t,
+        tgt=tgt,
+        strategy=strategy,
+        table_creation=table_creation,
+        source_schema=source_schema,
+        schema_contract=schema_contract,
+        inc_schema=inc_schema,
+        base_schema=base_schema,
+        data_iter=iterator,
+        stream_config=cfg,
+        copy_format=copy_format,
+        workers=parallel_copy_workers,
+        grant=grant_table_privileges,
+        lock_timeout=lock_timeout,
+        statement_timeout=statement_timeout,
+        log=log,
+        t0=t0,
+        op=op,
+    )
+    with pg.get_conn() as conn:
+        try:
+            if not has_rows:
+                return _execute_arrow_empty(conn, state)
+            return _execute_arrow_data(conn, state)
+        except BaseException:
+            _rollback_conn(conn)
+            raise
+
+
+def load_arrow_to_postgres(
+    pg_hook: PostgresHook | str,
+    target_table: str,
+    batches: Iterable[pa.RecordBatch] | ArrowBatchReader,
+    strategy: modes.LoadStrategy | None = None,
+    table_creation: modes.TableCreation | None = None,
+    *,
+    schema: pa.Schema | None = None,
+    source_schema: Mapping[str, str] | None = None,
+    copy_format: ArrowCopyFormat = 'csv',
+    parallel_copy_workers: int = 1,
+    grant_table_privileges: bool = False,
+    lock_timeout: int | str | None = None,
+    statement_timeout: int | str | None = None,
+    dry_run: bool = False,
+    log: cmn.LoggerLike | None = None,
+    schema_contract: SchemaContract | None = None,
+    stream_config: ArrowTransportConfig | None = None,
+) -> modes.OperationSummary:
+    t0 = time.monotonic()
+    st: _Strat = modes.LoadAppend() if strategy is None else strategy
+    tc: _TC = modes.RequireExisting() if table_creation is None else table_creation
+    _validate_arrow_load_args(copy_format, parallel_copy_workers, st, tc)
+    if (
+        schema_contract is not None
+        and stream_config is not None
+        and not stream_config.validate_batch_schema
+    ):
+        raise ValueError(
+            'validate_batch_schema=False cannot be combined with a schema contract'
+        )
+    if copy_format == 'adbc':
+        _require_adbc_available()
+    log = _logger if log is None else log
+    if dry_run:
+        return _arrow_dry_run(
+            pg_hook,
+            target_table,
+            st,
+            tc,
+            schema=schema,
+            source_schema=source_schema,
+            copy_format=copy_format,
+            schema_contract=schema_contract,
+            t0=t0,
+        )
+    pg = _resolve_pg_hook(pg_hook)
+    if copy_format == 'adbc' and _extract_pg_uri(pg) is None:
+        raise ValueError("copy_format='adbc' requires a PostgreSQL connection URI")
+    reader = (
+        cast('ArrowBatchReader', batches) if hasattr(batches, 'iter_batches') else None
+    )
+    op = _OP[type(st)]
+    try:
+        return _run_arrow_load(
+            pg,
+            target_table,
+            batches,
+            reader,
+            st,
+            tc,
+            schema=schema,
+            source_schema=source_schema,
+            copy_format=copy_format,
+            parallel_copy_workers=parallel_copy_workers,
+            grant_table_privileges=grant_table_privileges,
+            lock_timeout=lock_timeout,
+            statement_timeout=statement_timeout,
+            log=log,
+            schema_contract=schema_contract,
+            stream_config=stream_config,
+            op=op,
+            t0=t0,
+        )
+    except BaseException:
+        if reader is not None:
+            _quiet_call(getattr(reader, 'cancel', None), 'Arrow reader cancel failed')
+        raise
+    finally:
+        if reader is not None:
+            _quiet_call(getattr(reader, 'close', None), 'Arrow reader close failed')
+
+
+class PostgresArrowCopyWriter:
+    """Stream Arrow record batches into a PostgreSQL table via COPY."""
+
+    def __init__(
+        self,
+        pg_hook: PostgresHook | str,
+        target_table: str,
+        *,
+        cols: Sequence[str] | None = None,
+        schema: pa.Schema | None = None,
+        strategy: modes.LoadStrategy | None = None,
+        table_creation: modes.TableCreation | None = None,
+        copy_format: ArrowCopyFormat = 'csv',
+        source_schema: Mapping[str, str] | None = None,
+        grant_table_privileges: bool = False,
+        lock_timeout: int | str | None = None,
+        statement_timeout: int | str | None = None,
+        schema_contract: SchemaContract | None = None,
+        log: cmn.LoggerLike | None = None,
+    ) -> None:
+        self._pg_hook = pg_hook
+        self._target_table = target_table
+        self._cols_opt = cols
+        self._initial_schema = schema
+        self._strategy = modes.LoadAppend() if strategy is None else strategy
+        self._table_creation = (
+            modes.RequireExisting() if table_creation is None else table_creation
+        )
+        if isinstance(self._strategy, modes.LoadReaderSafeReplace) and isinstance(
+            self._table_creation, modes.CreateTable
+        ):
+            raise ValueError(  # noqa: TRY004
+                'LoadReaderSafeReplace does not allow target DDL (CreateTable)'
+            )
+        if copy_format == 'adbc':
+            raise ValueError(
+                'PostgresArrowCopyWriter supports csv and binary; '
+                'use load_arrow_to_postgres for adbc'
+            )
+        fmt = 'csv' if copy_format == 'auto' else copy_format
+        if fmt not in {'csv', 'binary'}:
+            raise ValueError(
+                f"Unsupported copy_format {copy_format!r}; expected 'csv' or 'binary'"
+            )
+        self._copy_format = fmt
+        self._source_schema = source_schema
+        self._grant = grant_table_privileges
+        self._lock_timeout = lock_timeout
+        self._statement_timeout = statement_timeout
+        self._schema_contract = schema_contract
+        self._log = _logger if log is None else log
+        self._pg: PostgresHook | None = None
+        self._conn: Any = None
+        self._cur: _Cur | None = None
+        self._ld: _Load | None = None
+        self._schema: pa.Schema | None = None
+        self._target_schema: pa.Schema | None = None
+        self._cols: list[str] = []
+        self._pg_cols: _Map = {}
+        self._pg_lower: list[str] = []
+        self._dest: Identifier | None = None
+        self._copy_cm: Any = None
+        self._copy_obj: Any = None
+        self._binary_fast = False
+        self._encoders: list[Callable[[Any], bytes]] = []
+        self._rows = 0
+        self._bytes = 0
+        self._started = False
+        self._finalized = False
+        self._aborted = False
+        self._closed = False
+
+    def _open(self) -> None:
+        pg = _resolve_pg_hook(self._pg_hook)
+        self._pg = pg
+        self._conn = pg.get_conn()
+        self._cur = self._conn.cursor()
+        _timeouts(self._cur, self._lock_timeout, self._statement_timeout)
+        s, t = cmn.parse_pg_table(self._target_table)
+        tgt = cmn.quote_pg_table(s, t)
+        self._ld = _Load(
+            self._cur,
+            s,
+            t,
+            tgt,
+            self._strategy,
+            self._table_creation,
+            self._lock_timeout,
+            self._grant,
+        )
+
+    def _resolve_cols(self, inc_schema: pa.Schema, pg_cols: _Map) -> list[str]:
+        if self._cols_opt is not None:
+            missing = [c for c in self._cols_opt if c not in pg_cols]
+            if missing:
+                ld = self._ld
+                table = f'{ld.s}.{ld.t}' if ld is not None else self._target_table
+                raise ValueError(
+                    f'Target table {table} missing requested columns: {missing}'
+                )
+            return list(self._cols_opt)
+        return [f.name for f in inc_schema if f.name in pg_cols]
+
+    def _start_from_schema(self, arrow_schema: pa.Schema) -> None:
+        self._open()
+        assert self._cur is not None  # noqa: S101
+        assert self._ld is not None  # noqa: S101
+        ld = self._ld
+        cur = self._cur
+        tc_src = (
+            self._table_creation.source_schema
+            if isinstance(self._table_creation, modes.CreateTable)
+            else None
+        )
+        inc_schema = (
+            _with_source_columns(arrow_schema, tc_src) if tc_src else arrow_schema
+        )
+        if self._schema_contract is not None:
+            env = _ContractEnv(
+                op=_OP[type(self._strategy)],
+                fmt='arrow',
+                t0=time.monotonic(),
+                mb=None,
+                s=ld.s,
+                t=ld.t,
+                eff_src=self._source_schema or tc_src,
+                overrides=_merged_type_overrides(
+                    self._table_creation, self._schema_contract
+                ),
+                contract=self._schema_contract,
+                source_schema=self._source_schema,
+            )
+            exists = _table_exists(cur, ld.s, ld.t)
+            pg_cols, dcols, _ = _contract_prepare(
+                cur, ld, env, inc_schema, exists=exists
+            )
+            if self._cols_opt is not None:
+                dcols = self._resolve_cols(inc_schema, pg_cols)
+        else:
+            pg_cols = _ensure_table(ld, inc_schema)
+            _validate_load_schema(inc_schema, pg_cols, self._strategy, ld.s, ld.t)
+            dcols = self._resolve_cols(inc_schema, pg_cols)
+        self._schema = arrow_schema
+        self._target_schema = inc_schema
+        self._pg_cols = pg_cols
+        self._cols = dcols
+        self._pg_lower = [pg_cols[c].lower() for c in dcols]
+        if isinstance(self._strategy, modes.LoadReaderSafeReplace):
+            _acquire_snapshot_writer_lock(cur, ld.s, ld.t, self._strategy)
+            dest = _prepare_snap_dest(ld, dcols)
+        else:
+            dest = _prepare_dest(ld, pg_cols)
+        self._dest = dest
+        self._started = True
+        self._open_copy()
+
+    def _open_copy(self) -> None:
+        assert self._cur is not None  # noqa: S101
+        assert self._dest is not None  # noqa: S101
+        cur = self._cur
+        csql = _copy_from_stdin_sql(self._dest, self._cols, self._copy_format)
+        self._copy_cm = cur.copy(csql)
+        self._copy_obj = self._copy_cm.__enter__()
+        if self._copy_format == 'csv':
+            return
+        if _can_use_fast_binary(self._cols, self._pg_cols):
+            self._binary_fast = True
+            encoders = _binary_encoder_map()
+            self._encoders = [encoders[t] for t in self._pg_lower]
+            self._copy_obj.write(_PGCOPY_HEADER)
+            self._bytes += len(_PGCOPY_HEADER)
+            return
+        pg_types = [_psycopg_type_name(t) for t in self._pg_lower]
+        set_types = getattr(self._copy_obj, 'set_types', None)
+        if callable(set_types):
+            set_types(pg_types)
+
+    def _write_csv_batch(self, batch: pa.RecordBatch) -> None:
+        pa, pacsv = _pa(), _pacsv()
+        arrs = [
+            _normalize_arrow_column(
+                _batch_col(batch, c, self._target_schema), self._pg_cols[c]
+            )
+            for c in self._cols
+        ]
+        buf = io.BytesIO()
+        opts = pacsv.WriteOptions(include_header=False)
+        pacsv.write_csv(
+            pa.record_batch(arrs, names=self._cols), buf, write_options=opts
+        )
+        pl = buf.getvalue()
+        self._copy_obj.write(pl)
+        self._bytes += len(pl)
+
+    def _write_binary_batch(self, batch: pa.RecordBatch) -> None:
+        if self._binary_fast:
+            payload = _encode_fast_batch(
+                batch,
+                self._cols,
+                self._encoders,
+                self._target_schema,
+            )
+            self._copy_obj.write(payload)
+            self._bytes += len(payload)
+            return
+        _, nb = _write_general_rows(
+            self._copy_obj,
+            batch,
+            self._cols,
+            self._pg_lower,
+            self._target_schema,
+        )
+        self._bytes += nb
+
+    def _reconcile(self, batch: pa.RecordBatch) -> pa.RecordBatch:
+        arrow = _arrow_transport()
+        assert self._schema is not None  # noqa: S101
+        active = self._schema
+        pt = _pt()
+        if any(pt.is_null(field.type) for field in active):
+            active, batch = _adopt_null_arrow_schema(active, batch, active.names)
+        drift_error = arrow.ArrowSchemaDriftError
+        try:
+            rb = arrow.reconcile_arrow_batch(batch, active)
+        except drift_error as exc:
+            raise drift_error(str(exc)) from exc
+        self._schema = rb.schema
+        return rb
+
+    def _write_one_batch(self, batch: pa.RecordBatch) -> int:
+        if not self._started:
+            start_schema = (
+                self._initial_schema
+                if self._initial_schema is not None and len(self._initial_schema) > 0
+                else batch.schema
+            )
+            self._start_from_schema(start_schema)
+        rb = self._reconcile(batch)
+        if self._copy_format == 'binary':
+            self._write_binary_batch(rb)
+        else:
+            self._write_csv_batch(rb)
+        self._rows += rb.num_rows
+        return rb.num_rows
+
+    def write_batch(self, batch: pa.RecordBatch) -> int:
+        if self._closed or self._aborted or self._finalized:
+            raise RuntimeError('Cannot write to a closed, aborted, or finalized writer')
+        if batch.num_rows == 0:
+            return 0
+        try:
+            written = self._write_one_batch(batch)
+        except BaseException as exc:
+            self.abort(exc)
+            raise
+        return written
+
+    def _empty_schema(self) -> pa.Schema:
+        pa = _pa()
+        if self._initial_schema is not None:
+            return self._initial_schema
+        if self._source_schema:
+            names = list(self._source_schema)
+        elif self._cols_opt:
+            names = list(self._cols_opt)
+        else:
+            names = []
+        return pa.schema([pa.field(c, pa.string()) for c in names])
+
+    def _finalize_empty(self) -> None:
+        self._open()
+        assert self._ld is not None  # noqa: S101
+        ld = self._ld
+        inc_schema = self._empty_schema()
+        if self._schema_contract is not None:
+            env = _ContractEnv(
+                op=_OP[type(self._strategy)],
+                fmt='arrow',
+                t0=time.monotonic(),
+                mb=None,
+                s=ld.s,
+                t=ld.t,
+                eff_src=self._source_schema,
+                overrides=_merged_type_overrides(
+                    self._table_creation, self._schema_contract
+                ),
+                contract=self._schema_contract,
+                source_schema=self._source_schema,
+            )
+            _contract_handle_empty(ld, env, inc_schema)
+        elif isinstance(self._strategy, modes.LoadReaderSafeReplace):
+            _load_empty_snapshot(
+                ld,
+                inc_schema,
+                self._strategy,
+                'arrow',
+                self._source_schema,
+            )
+        else:
+            _load_empty(ld, inc_schema)
+        _commit_conn(self._conn)
+        self._finalized = True
+
+    def _exit_copy(self, exc: BaseException | None, *, suppress: bool) -> None:
+        cm = self._copy_cm
+        self._copy_cm = None
+        self._copy_obj = None
+        if cm is None:
+            return
+        args: tuple[object, object, object] = (
+            (None, None, None) if exc is None else (type(exc), exc, exc.__traceback__)
+        )
+        if not suppress:
+            cm.__exit__(*args)
+            return
+        try:
+            cm.__exit__(*args)
+        except Exception as close_exc:  # noqa: BLE001
+            self._log.warning('COPY close during abort failed: %s', close_exc)
+
+    def finalize(self) -> None:
+        if self._finalized or self._aborted:
+            return
+        try:
+            if not self._started:
+                self._finalize_empty()
+                return
+            if self._binary_fast and self._copy_obj is not None:
+                self._copy_obj.write(_PGCOPY_TRAILER)
+                self._bytes += len(_PGCOPY_TRAILER)
+            self._exit_copy(None, suppress=False)
+            _guard_empty_destructive(self._rows, self._strategy)
+            assert self._ld is not None  # noqa: S101
+            assert self._dest is not None  # noqa: S101
+            ld = self._ld
+            if isinstance(self._strategy, modes.LoadReaderSafeReplace):
+                _snapshot_replace_swap(ld, self._dest, self._cols, self._rows)
+                _grant_if_requested(ld)
+            else:
+                _finalize(ld, self._dest, self._pg_cols, self._cols)
+            _commit_conn(self._conn)
+            self._finalized = True
+        except BaseException as exc:
+            self.abort(exc)
+            raise
+
+    def abort(self, error: BaseException | None = None) -> None:
+        if self._aborted:
+            return
+        self._aborted = True
+        cancel_err = (
+            error
+            if error is not None
+            else RuntimeError('PostgreSQL COPY aborted before finalization')
+        )
+        self._exit_copy(cancel_err, suppress=True)
+        _rollback_conn(self._conn)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._copy_cm is not None:
+            self._exit_copy(
+                RuntimeError('PostgreSQL COPY closed before finalization'),
+                suppress=True,
+            )
+        if not self._finalized and not self._aborted:
+            _quiet_call(
+                lambda: _rollback_conn(self._conn),
+                'PostgresArrowCopyWriter rollback failed',
+            )
+        if self._cur is not None:
+            _quiet_call(
+                getattr(self._cur, 'close', None),
+                'PostgresArrowCopyWriter cursor close failed',
+            )
+            self._cur = None
+        if self._conn is not None:
+            _quiet_call(
+                getattr(self._conn, 'close', None),
+                'PostgresArrowCopyWriter connection close failed',
+            )
+            self._conn = None
+
+
+__all__ = [
+    'ArrowCopyFormat',
+    'ExportResult',
+    'PostgresArrowCopyWriter',
+    'export_postgres_to_gcs',
+    'is_adbc_postgresql_available',
+    'is_adbc_schema_supported',
+    'load_arrow_to_postgres',
+    'load_gcs_to_postgres',
+]
