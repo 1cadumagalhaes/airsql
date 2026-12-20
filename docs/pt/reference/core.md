@@ -116,3 +116,83 @@ description: "Referência da API para as classes principais: Table, tratamento d
       show_root_heading: false
       show_source: false
       members: false
+
+## SchemaContract
+
+::: airsql.schema.SchemaContract
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## SchemaDiff
+
+::: airsql.schema.SchemaDiff
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## SchemaChange
+
+::: airsql.schema.SchemaChange
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## SchemaSpec
+
+::: airsql.schema.SchemaSpec
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## ColumnSpec
+
+::: airsql.schema.ColumnSpec
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## CanonicalType
+
+::: airsql.schema.CanonicalType
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## ChangeKind
+
+::: airsql.schema.ChangeKind
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## SchemaContractError
+
+::: airsql.schema.SchemaContractError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## evaluate_schema_contract
+
+::: airsql.schema.evaluate_schema_contract
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## is_session_temp
+
+::: airsql.backends.postgres.is_session_temp
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
