@@ -38,29 +38,31 @@ if TYPE_CHECKING:
 
 _READ_ONLY_RELATIONS = frozenset({'external_table', 'foreign_table'})
 
-_SECRET_KEY_PATTERN = (
-    r'(?P<keyq>["\']?)'  # noqa: S105
-    r'(?<![A-Za-z0-9])'
-    r'(?P<key>(?:[A-Za-z0-9]+[_-])*(?:password|passwd|pwd|passphrase|'
-    r'secrets?|secret[_-]?key|access[_-]?key|api[_-]?key|apikey|tokens?|'
-    r'private[_-]?key|credentials?|dsn|conn[_-]?uri|keyfile|'
-    r'service[_-]?accounts?))'
-    r'(?![A-Za-z0-9])'
+_GENERIC_KV_RE = re.compile(
+    r'(?P<keyq>["\']?)'
+    r'(?<![A-Za-z0-9_-])'
+    r'(?P<key>[A-Za-z0-9_-]{1,128})'
     r'(?P=keyq)'
     r'\s*(?P<sep>[:=])\s*'
     r'(?:(?:Bearer|Basic)\s+)?'
-    r'(?P<value>"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s,;]+)'
+    r'(?P<value>"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s,;]+)',
+    re.IGNORECASE,
 )
-_KEY_VALUE_RE = re.compile(_SECRET_KEY_PATTERN, re.IGNORECASE)
+_SECRET_KEY_SUBSTR_RE = re.compile(
+    r'(?:password|passwd|pwd|passphrase|secret|access[_-]?key|'
+    r'api[_-]?key|apikey|token|private[_-]?key|credential|'
+    r'dsn|conn[_-]?uri|keyfile|service[_-]?account)',
+    re.IGNORECASE,
+)
 _AUTH_HEADER_RE = re.compile(
     r'(?P<keyq>["\']?)'
-    r'(?<![A-Za-z0-9])'
-    r'(?P<key>authorization)'
-    r'(?![A-Za-z0-9])'
+    r'(?<![A-Za-z0-9_-])'
+    r'(?P<key>[A-Za-z0-9_-]{0,64}authorization)'
+    r'(?![A-Za-z0-9_-])'
     r'(?P=keyq)'
     r'\s*(?P<sep>[:=])\s*'
     r'(?:(?P<scheme>[A-Za-z][A-Za-z0-9._-]*)\s+)?'
-    r'(?P<value>"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\r\n,;]+)',
+    r'(?P<value>"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\r\n;]+)',
     re.IGNORECASE,
 )
 _PEM_BLOCK_RE = re.compile(
@@ -70,9 +72,11 @@ _PEM_BLOCK_RE = re.compile(
 )
 _PEM_OPEN_RE = re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*', re.DOTALL)
 _BEARER_RE = re.compile(r'(?i)\bBearer\s+\S+')
-_URI_CREDENTIALS_RE = re.compile(r'([A-Za-z][A-Za-z0-9+.\-]*://)[^/\s?#]+@')
+_URI_CREDENTIALS_RE = re.compile(
+    r'(?<![A-Za-z0-9+.\-])([A-Za-z][A-Za-z0-9+.\-]*+://)[^/\s?#]+@'
+)
 _SCHEMELESS_CREDENTIALS_RE = re.compile(
-    r'(?<![A-Za-z0-9:/])[^\s:@/]+:[^\s/?#]+@(?=[A-Za-z0-9.-])'
+    r'(?:^|(?<=[\s,;(\[{"\']))[^\s:@/]+:[^\s/?#]+@(?=[A-Za-z0-9.-])'
 )
 
 
@@ -223,6 +227,19 @@ def _redact_key_value(match: re.Match[str]) -> str:
     return f'{keyquote}{key}{keyquote}{separator}[REDACTED]'
 
 
+def _redact_kv_if_secret(match: re.Match[str]) -> str:
+    if _SECRET_KEY_SUBSTR_RE.search(match.group('key')) is None:
+        return match.group(0)
+    return _redact_key_value(match)
+
+
+def _has_secret_kv(text: str) -> bool:
+    return any(
+        _SECRET_KEY_SUBSTR_RE.search(match.group('key')) is not None
+        for match in _GENERIC_KV_RE.finditer(text)
+    )
+
+
 def _contains_secret(text: str) -> bool:
     return bool(
         _URI_CREDENTIALS_RE.search(text)
@@ -230,16 +247,20 @@ def _contains_secret(text: str) -> bool:
         or _PEM_OPEN_RE.search(text)
         or _BEARER_RE.search(text)
         or _AUTH_HEADER_RE.search(text)
-        or _KEY_VALUE_RE.search(text)
+        or _has_secret_kv(text)
     )
 
 
 def redact_secrets(text: str) -> str:
-    """Redact URI credentials, auth headers, bearer tokens, keys and secrets."""
+    """Redact URI credentials, auth headers, bearer tokens, keys and secrets.
+
+    URI credential redaction intentionally stops before ``?`` and ``#`` so
+    query strings and fragments are not redacted.
+    """
     redacted = _PEM_BLOCK_RE.sub('[REDACTED]', text)
     redacted = _PEM_OPEN_RE.sub('[REDACTED]', redacted)
     redacted = _AUTH_HEADER_RE.sub(_redact_key_value, redacted)
-    redacted = _KEY_VALUE_RE.sub(_redact_key_value, redacted)
+    redacted = _GENERIC_KV_RE.sub(_redact_kv_if_secret, redacted)
     redacted = _BEARER_RE.sub('Bearer [REDACTED]', redacted)
     redacted = _URI_CREDENTIALS_RE.sub(r'\1[REDACTED]@', redacted)
     return _SCHEMELESS_CREDENTIALS_RE.sub('[REDACTED]@', redacted)
