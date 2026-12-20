@@ -18,7 +18,9 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
-type OperationKind = Literal['write', 'ddl', 'dataframe', 'records', 'scalar', 'check']
+type OperationKind = Literal[
+    'write', 'ddl', 'dataframe', 'records', 'scalar', 'check', 'export', 'load'
+]
 type SQLProvider = StaticSQL | SQLFileSource | CallableSQL
 
 _VALID_OPERATIONS: frozenset[str] = frozenset({
@@ -28,6 +30,8 @@ _VALID_OPERATIONS: frozenset[str] = frozenset({
     'records',
     'scalar',
     'check',
+    'export',
+    'load',
 })
 _MODE_TYPES = (
     modes.Append,
@@ -64,6 +68,16 @@ _NON_INPUT_KEYS: frozenset[str] = frozenset({
     'dag',
     'task_group',
     'default_args',
+    'path',
+    'storage_conn_id',
+    'batch_size',
+    'max_rows_per_file',
+    'shard_size_mb',
+    'compression',
+    'if_exists',
+    'create_if_missing',
+    'create_if_empty',
+    'evolve_schema',
 })
 
 
@@ -195,9 +209,13 @@ def _json_safe(value: object) -> Any:  # noqa: ANN401
 
 
 def _is_xcom_like(value: object) -> bool:
-    return not isinstance(value, os.PathLike) and callable(
-        getattr(value, 'resolve', None)
-    )
+    if isinstance(value, os.PathLike):
+        return False
+    # ObjectStoragePath (ProxyUPath) exposes pathlib-style .resolve(strict=False)
+    # and does not implement os.PathLike, so exclude it without importing airflow.
+    if callable(getattr(value, 'as_uri', None)) and hasattr(value, 'protocol'):
+        return False
+    return callable(getattr(value, 'resolve', None))
 
 
 def _append_table_input(
@@ -517,6 +535,14 @@ def _operation_and_output(
     return base_kind, output_table
 
 
+_LOAD_IF_EXISTS_MODES: dict[str, modes.WriteMode] = {
+    'append': modes.Append(),
+    'replace': modes.Replace(truncate=False),
+    'truncate': modes.Replace(truncate=True),
+    'fail': modes.FailIfExists(),
+}
+
+
 def _resolve_write_mode(
     operator_class: object, values: Mapping[str, Any]
 ) -> modes.WriteMode | None:
@@ -543,13 +569,20 @@ def _resolve_write_mode(
     default_mode = getattr(operator_class, '_default_mode', None)
     if isinstance(default_mode, _MODE_TYPES):
         return default_mode
-    if getattr(operator_class, '_operation_kind', None) == 'write':
-        return (
+    kind = getattr(operator_class, '_operation_kind', None)
+    if kind == 'write':
+        mode = (
             modes.Replace(truncate=True)
             if values.get('pre_truncate')
             else modes.Append()
         )
-    return None
+    elif kind == 'load':
+        raw_if_exists = values.get('if_exists')
+        key = raw_if_exists if isinstance(raw_if_exists, str) else 'append'
+        mode = _LOAD_IF_EXISTS_MODES.get(key, modes.Append())
+    else:
+        mode = None
+    return mode
 
 
 def _build_policy(values: Mapping[str, Any]) -> ExecutionPolicy:
@@ -602,7 +635,8 @@ def _definition_from_spec(
         operation=operation,
         provider=_provider_from_values(values, fn),
         source_conn=_opt_str(values.get('source_conn'))
-        or _opt_str(values.get('conn_id')),
+        or _opt_str(values.get('conn_id'))
+        or (output.conn_id if operation == 'load' and output is not None else None),
         inputs=_collect_definition_inputs(values, extra_containers),
         output=output,
         write_mode=_resolve_write_mode(operator_class, values),

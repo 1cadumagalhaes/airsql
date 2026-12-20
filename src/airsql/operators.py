@@ -2,7 +2,6 @@
 
 import inspect
 import logging
-import os
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
@@ -13,11 +12,11 @@ from uuid import uuid4
 from airflow.providers.common.sql.operators.sql import (
     SQLCheckOperator as BaseSQLCheckOperator,
 )
-from airflow.sdk import Asset, BaseOperator
+from airflow.sdk import Asset, BaseOperator, ObjectStoragePath
 from airflow.sdk.bases.hook import BaseHook
 from airflow.sdk.definitions._internal.types import SET_DURING_EXECUTION
 
-from airsql import modes
+from airsql import _file_io, modes
 from airsql._extras import require_module
 from airsql._lineage import build_openlineage_facets
 from airsql._recovery import (
@@ -40,11 +39,13 @@ from airsql.definition import (
     SQLTransformationDefinition,
     StaticSQL,
     StaticSQLInspection,
+    _is_xcom_like,
     collect_table_inputs,
     extract_parameter_names,
     resolve_file_sql,
 )
 from airsql.file import File, render_sql_template
+from airsql.storage import parse_storage_path, to_asset_uri
 from airsql.table import Table
 
 if TYPE_CHECKING:
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
     from airflow.sdk import Context
 
     from airsql.backends.bigquery import BigQueryJobHandle, BigQuerySubmitOptions
+    from airsql.storage import StoragePathLike
 
 try:
     from airflow.sdk.exceptions import (
@@ -962,10 +964,8 @@ def _safe_drop_temp(
 
 
 def _resolve_xcom(val: object, context: 'Context') -> Any:  # noqa: ANN401
-    if not isinstance(val, os.PathLike) and callable(
-        resolve := getattr(val, 'resolve', None)
-    ):
-        return resolve(context)
+    if _is_xcom_like(val):
+        return cast('Any', val).resolve(context)
     if isinstance(val, tuple):
         return tuple(_resolve_xcom(v, context) for v in val)
     if isinstance(val, list):
@@ -1061,10 +1061,8 @@ def _resolve_inputs(
     context: Mapping[str, Any],
     render_fn: Callable[[str], str] | None,
 ) -> Any:  # noqa: ANN401
-    if not isinstance(value, os.PathLike) and callable(
-        resolve := getattr(value, 'resolve', None)
-    ):
-        return resolve(context)
+    if _is_xcom_like(value):
+        return cast('Any', value).resolve(context)
     if isinstance(value, str):
         return render_fn(value) if render_fn is not None else value
     if isinstance(value, dict):
@@ -3111,3 +3109,426 @@ class DataFrameMergeOperator(DataFrameToTableOperator):
     ) -> None:
         super().render_template_fields(cast('Context', context), cast('Any', jinja_env))
         _render_where_and_mode(self, _make_renderer(self, context, jinja_env))
+
+
+def _has_jinja_template(value: object) -> bool:
+    if isinstance(value, ObjectStoragePath):
+        text = value.as_uri()
+    elif isinstance(value, str):
+        text = value
+    elif isinstance(value, Path):
+        text = str(value)
+    else:
+        return False
+    return '{{' in text or '{%' in text
+
+
+def _contains_jinja_template(value: object) -> bool:
+    if isinstance(value, (list, tuple)):
+        return any(_contains_jinja_template(item) for item in value)
+    return _has_jinja_template(value)
+
+
+def _contains_dynamic_load_source(value: object) -> bool:
+    if _is_xcom_like(value) or _has_jinja_template(value):
+        return True
+    if _file_io.is_export_ref(value):
+        return _has_jinja_template(cast('Mapping[str, Any]', value).get('path'))
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, Mapping)):
+        return any(_contains_dynamic_load_source(item) for item in value)
+    return False
+
+
+def _render_storage_path(value: object, render_fn: Callable[[str], str]) -> Any:  # noqa: ANN401
+    if isinstance(value, ObjectStoragePath):
+        raw_uri = value.as_uri()
+        rendered_uri = render_fn(raw_uri)
+        if rendered_uri == raw_uri:
+            return value
+        opts = {
+            k: v for k, v in (value.storage_options or {}).items() if k != 'conn_id'
+        }
+        if value.conn_id:
+            opts['conn_id'] = value.conn_id
+        return ObjectStoragePath(rendered_uri, **opts)
+    if isinstance(value, (str, Path)):
+        return render_fn(str(value))
+    if isinstance(value, list):
+        return [_render_storage_path(v, render_fn) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_render_storage_path(v, render_fn) for v in value)
+    return value
+
+
+def _storage_asset_list(value: object) -> list[Asset]:
+    if _is_xcom_like(value):
+        return []
+    if isinstance(value, (ObjectStoragePath, str, Path)):
+        items: Sequence[object] = (value,)
+    elif isinstance(value, Sequence) and not isinstance(value, (bytes, Mapping)):
+        items = value
+    else:
+        return []
+    seen: set[str] = set()
+    assets: list[Asset] = []
+    for item in items:
+        if _is_xcom_like(item):
+            continue
+        if not (
+            isinstance(item, ObjectStoragePath)
+            or (isinstance(item, str) and '://' in item)
+        ):
+            continue
+        if _has_jinja_template(item):
+            continue
+        parsed, _ = parse_storage_path(item)
+        uri = to_asset_uri(parsed)
+        if uri not in seen:
+            seen.add(uri)
+            assets.append(Asset(uri=uri))
+    return assets
+
+
+class _SQLExportOperator(BaseSQLOperator):
+    """Private operator backing ``@sql.export``."""
+
+    _operation_kind: ClassVar[OperationKind] = 'export'
+    template_fields: Collection[str] = (*BaseSQLOperator.template_fields, 'path')
+
+    def __init__(
+        self,
+        *,
+        path: 'StoragePathLike',
+        sql: 'str | File | Any | None' = None,  # noqa: ANN401
+        source_conn: str | None = None,
+        source_table: Table | Sequence[Table] | None = None,
+        storage_conn_id: str | None = None,
+        batch_size: int = 50_000,
+        max_rows_per_file: int | None = None,
+        shard_size_mb: float | None = None,
+        compression: str | None = 'snappy',
+        dry_run_flag: bool = False,
+        template_vars: dict[str, Any] | None = None,
+        dynamic_params: dict[str, Any] | None = None,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> None:
+        eff_source_conn = source_conn or (
+            source_table.conn_id if isinstance(source_table, Table) else None
+        )
+        stored_path: ObjectStoragePath | str = (
+            str(path) if isinstance(path, Path) else path
+        )
+        if isinstance(stored_path, str) and not stored_path.strip():
+            raise ValueError('path must not be empty')
+        if not _has_jinja_template(stored_path):
+            parse_storage_path(stored_path)
+        _file_io.validate_export_options(
+            _file_io.ExportOptions(
+                storage_conn_id=storage_conn_id,
+                batch_size=batch_size,
+                max_rows_per_file=max_rows_per_file,
+                shard_size_mb=shard_size_mb,
+                compression=compression,
+                dry_run=dry_run_flag,
+            )
+        )
+        if 'outlets' not in kwargs:
+            outlets = _storage_asset_list(stored_path)
+            if outlets:
+                kwargs['outlets'] = outlets
+        super().__init__(
+            sql=sql,
+            source_conn=eff_source_conn,
+            source_table=source_table,
+            template_vars=template_vars,
+            dynamic_params=dynamic_params,
+            **kwargs,
+        )
+        self.path: ObjectStoragePath | str = stored_path
+        self.storage_conn_id = storage_conn_id
+        self.batch_size = batch_size
+        self.max_rows_per_file = max_rows_per_file
+        self.shard_size_mb = shard_size_mb
+        self.compression = compression
+        self.is_dry_run = dry_run_flag or self.is_dry_run
+        self.last_summary: modes.OperationSummary | None = None
+        self.definition = self._build_definition(operation='export')
+
+    def render_template_fields(
+        self, context: Mapping[str, Any], jinja_env: object = None
+    ) -> None:
+        """Render SQL template fields and the destination storage path."""
+        super().render_template_fields(context, jinja_env)
+        rctx = dict(context)
+        if 'params' in rctx:
+            rctx['params'] = _sanitize_template_values(rctx['params'])
+        rctx.update(self.template_vars)
+        render_fn = _make_renderer(self, rctx, jinja_env)
+        self.path = _render_storage_path(self.path, render_fn)
+
+    def execute(self, context: 'Context') -> dict[str, Any]:
+        """Run the SQL query and stream results to Parquet destination(s)."""
+        _resolve_exec_sql(self, context)
+        if not self.source_conn:
+            raise ValueError(
+                'source_conn is required for @sql.export (or pass a Table as source_table).'
+            )
+        bk = self._resolve_conn_backend(self.source_conn)
+        opts = _file_io.ExportOptions(
+            storage_conn_id=self.storage_conn_id,
+            batch_size=self.batch_size,
+            max_rows_per_file=self.max_rows_per_file,
+            shard_size_mb=self.shard_size_mb,
+            compression=self.compression,
+            dry_run=self.is_dry_run,
+        )
+        result = _file_io.export_sql_to_parquet(
+            bk,
+            self.sql,
+            self.path,
+            options=opts,
+            params=self.query_params,
+            log=self.log,
+        )
+        self.last_summary = result.summary
+        self.log.info(result.summary.to_log_summary())
+        return result.ref
+
+
+class _SQLLoadOperator(BaseOperator):
+    """Private operator backing ``@sql.load``."""
+
+    _operation_kind: ClassVar[OperationKind] = 'load'
+    template_fields: Collection[str] = ('path', 'template_vars', 'op_args', 'op_kwargs')
+
+    def __init__(
+        self,
+        *,
+        output_table: Table,
+        path: Any = None,  # noqa: ANN401
+        if_exists: str = 'append',
+        storage_conn_id: str | None = None,
+        batch_size: int = 50_000,
+        create_if_missing: bool = True,
+        create_if_empty: bool = True,
+        evolve_schema: bool = False,
+        timestamp_column: str | None = None,
+        dry_run_flag: bool = False,
+        location: str | None = None,
+        lock_timeout: int | str | None = None,
+        statement_timeout: int | str | None = None,
+        job_timeout_ms: int | None = None,
+        priority: Literal['INTERACTIVE', 'BATCH'] | str | None = None,
+        maximum_bytes_billed: int | None = None,
+        template_vars: dict[str, Any] | None = None,
+        dynamic_params: dict[str, Any] | None = None,
+        op_args: Sequence[Any] | None = None,
+        op_kwargs: Mapping[str, Any] | None = None,
+        _sql_provider: SQLProvider | None = None,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> None:
+        if not isinstance(output_table, Table):
+            raise TypeError(
+                f'output_table must be a Table instance, got {type(output_table).__name__}'
+            )
+        _file_io.validate_load_options(
+            _file_io.LoadOptions(
+                if_exists=if_exists,
+                storage_conn_id=storage_conn_id,
+                batch_size=batch_size,
+                create_if_missing=create_if_missing,
+                create_if_empty=create_if_empty,
+                evolve_schema=evolve_schema,
+                timestamp_column=timestamp_column,
+                dry_run=dry_run_flag,
+            )
+        )
+        mode = _IF_EXISTS_MODES[if_exists]
+        stored_path: Any = path
+        if isinstance(path, Path):
+            stored_path = str(path)
+        elif (
+            isinstance(path, Sequence)
+            and not isinstance(path, (str, bytes, Mapping))
+            and not _is_xcom_like(path)
+        ):
+            stored_path = [
+                str(item) if isinstance(item, Path) else item for item in path
+            ]
+        if stored_path is not None and not _contains_dynamic_load_source(stored_path):
+            _file_io.resolve_load_source(
+                stored_path,
+                storage_conn_id=storage_conn_id,
+                dry_run=True,
+            )
+        dry_leg = bool(kwargs.pop('dry_run', False))
+        op_kw, extra = split_operator_kwargs(kwargs)
+        op_kw.setdefault('outlets', [output_table.as_asset()])
+        if 'inlets' not in op_kw and stored_path is not None:
+            inlet_source = (
+                cast('Mapping[str, Any]', stored_path).get('path')
+                if _file_io.is_export_ref(stored_path)
+                else stored_path
+            )
+            inlets = _storage_asset_list(inlet_source)
+            if inlets:
+                op_kw['inlets'] = inlets
+        super().__init__(**op_kw)
+        self.output_table = output_table
+        self.path = stored_path
+        self.if_exists = if_exists
+        self.mode = mode
+        self.storage_conn_id = storage_conn_id
+        self.batch_size = batch_size
+        self.create_if_missing = create_if_missing
+        self.create_if_empty = create_if_empty
+        self.evolve_schema = evolve_schema
+        self.timestamp_column = timestamp_column
+        self.is_dry_run = dry_run_flag or dry_leg
+        self.location = location
+        self.lock_timeout = lock_timeout
+        self.statement_timeout = statement_timeout
+        self.job_timeout_ms = job_timeout_ms
+        self.priority = priority
+        self.maximum_bytes_billed = maximum_bytes_billed
+        self.template_vars: dict[str, Any] = dict(template_vars or {})
+        self.dynamic_params = _attach_dyn(self, extra, dynamic_params)
+        self.op_args: tuple[Any, ...] = (
+            tuple(op_args)
+            if op_args is not None
+            else tuple(getattr(self, 'op_args', ()))
+        )
+        self.op_kwargs: dict[str, Any] = (
+            dict(op_kwargs)
+            if op_kwargs is not None
+            else dict(getattr(self, 'op_kwargs', {}))
+        )
+        self.last_summary: modes.OperationSummary | None = None
+        self.definition = SQLTransformationDefinition(
+            operation='load',
+            provider=_sql_provider or CallableSQL(callable_name='sql_load'),
+            source_conn=output_table.conn_id,
+            inputs=(),
+            output=output_table,
+            write_mode=self.mode,
+            policy=ExecutionPolicy(
+                dry_run=self.is_dry_run,
+                location=location or output_table.location,
+                lock_timeout=lock_timeout,
+                statement_timeout=statement_timeout,
+                job_timeout_ms=job_timeout_ms,
+                priority=priority,
+                maximum_bytes_billed=maximum_bytes_billed,
+            ),
+            timestamp_column=timestamp_column,
+        )
+
+    def inspect_static(self) -> StaticSQLInspection:
+        """Return static inspection metadata for this load operator."""
+        return self.definition.inspect_static()
+
+    def get_openlineage_facets_on_start(self) -> object:
+        """Return OpenLineage facets from operator inlets and outlets."""
+        return build_openlineage_facets(self.inlets or [], self.outlets or [])
+
+    def get_openlineage_facets_on_complete(
+        self, task_instance: object = None
+    ) -> object:
+        """Return OpenLineage facets on task completion."""
+        _ = task_instance
+        return build_openlineage_facets(self.inlets or [], self.outlets or [])
+
+    def _resolve_target_backend(self) -> Backend:
+        eff_loc = self.location or self.output_table.location
+        if (
+            eff_loc is None
+            and self.lock_timeout is None
+            and self.statement_timeout is None
+            and self.job_timeout_ms is None
+            and self.priority is None
+            and self.maximum_bytes_billed is None
+        ):
+            return resolve_backend(self.output_table.conn_id)
+        prio = (
+            cast("Literal['INTERACTIVE', 'BATCH']", self.priority)
+            if self.priority is not None
+            else None
+        )
+        return resolve_backend(
+            self.output_table.conn_id,
+            location=eff_loc,
+            lock_timeout=self.lock_timeout,
+            statement_timeout=self.statement_timeout,
+            job_timeout_ms=self.job_timeout_ms,
+            priority=prio,
+            maximum_bytes_billed=self.maximum_bytes_billed,
+        )
+
+    def _render_load_fields(
+        self,
+        context: Mapping[str, Any],
+        jinja_env: object = None,
+        *,
+        extra_vars: Mapping[str, Any] | None = None,
+    ) -> None:
+        base_render_fn = _make_renderer(self, context, jinja_env)
+        rv = _rv(getattr(self, 'template_vars', {}) or {}, base_render_fn)
+        svars = cast('dict[str, Any]', _sanitize_template_values(rv))
+        self.template_vars = svars
+        rctx = dict(context)
+        if 'params' in rctx:
+            rctx['params'] = _sanitize_template_values(rctx['params'])
+        rctx.update(svars)
+        if extra_vars:
+            rctx.update(extra_vars)
+        render_fn = _make_renderer(self, rctx, jinja_env)
+        if self.path is not None:
+            resolved = _resolve_xcom(self.path, cast('Context', context))
+            if _file_io.is_export_ref(resolved):
+                self.path = resolved
+            else:
+                self.path = _render_storage_path(resolved, render_fn)
+
+    def render_template_fields(
+        self, context: Mapping[str, Any], jinja_env: object = None
+    ) -> None:
+        """Resolve inputs and render template fields including ``path``."""
+        input_render_fn = _make_renderer(self, context, jinja_env) if context else None
+        self.op_args = tuple(_resolve_inputs(self.op_args, context, input_render_fn))
+        self.op_kwargs = dict(_resolve_inputs(self.op_kwargs, context, input_render_fn))
+        self._render_load_fields(context, jinja_env)
+
+    def _execute_resolved_load(self, resolved_source: object) -> str:
+        if resolved_source is None:
+            raise ValueError(
+                'Provide path=... on @sql.load or return a path reference from '
+                'the decorated function.'
+            )
+        bk = self._resolve_target_backend()
+        opts = _file_io.LoadOptions(
+            if_exists=self.if_exists,
+            storage_conn_id=self.storage_conn_id,
+            batch_size=self.batch_size,
+            create_if_missing=self.create_if_missing,
+            create_if_empty=self.create_if_empty,
+            evolve_schema=self.evolve_schema,
+            timestamp_column=self.timestamp_column,
+            dry_run=self.is_dry_run,
+        )
+        result = _file_io.load_parquet_to_table(
+            bk,
+            self.output_table,
+            resolved_source,
+            options=opts,
+            log=self.log,
+        )
+        self.last_summary = result.summary
+        self.log.info(result.summary.to_log_summary())
+        return str(self.output_table)
+
+    def execute(self, context: 'Context') -> str:
+        """Resolve ``path`` and load Parquet data into ``output_table``."""
+        resolved_source = (
+            _resolve_xcom(self.path, context) if self.path is not None else None
+        )
+        return self._execute_resolved_load(resolved_source)
