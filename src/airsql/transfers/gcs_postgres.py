@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
     from airflow.sdk import Context
 
+    from airsql.schema import SchemaContract
     from airsql.storage import StoragePathLike
 
 _TF = [
@@ -226,6 +227,7 @@ class GCSToPostgresOperator(BaseOperator):
         replace_mode: modes.ReplaceMode | None = None,
         replace_writer_lock: modes.WriterLockMode | None = None,
         allow_empty_snapshot: bool | None = None,
+        schema_contract: SchemaContract | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -262,7 +264,10 @@ class GCSToPostgresOperator(BaseOperator):
         self.conflict_columns = list(conflict_columns) if conflict_columns else None
         self.replace, self.delete_where = replace, delete_where
         self.replace_mode, self.replace_writer_lock = replace_mode, replace_writer_lock
-        self.allow_empty_snapshot = allow_empty_snapshot
+        self.allow_empty_snapshot, self.schema_contract = (
+            allow_empty_snapshot,
+            schema_contract,
+        )
         self.grant_table_privileges = grant_table_privileges
         self.create_if_empty = create_if_empty
         self.create_if_missing = create_if_missing
@@ -400,6 +405,8 @@ class GCSToPostgresOperator(BaseOperator):
             if isinstance(st, modes.LoadReaderSafeReplace) and s.source_schema
             else {}
         )
+        if s.schema_contract is not None:
+            extra_kw['schema_contract'] = s.schema_contract
         if s.source_path is not None:
             s.last_summary = s._execute_source_path(s.source_path, st, extra_kw)
             return tbl

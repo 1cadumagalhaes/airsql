@@ -34,6 +34,7 @@ from airsql.operators import (
     SQLToTableOperator,
     SQLTruncateOperator,
 )
+from airsql.planner.routing import ExecutionStrategyKind
 from airsql.table import Table
 from tests.conftest import (
     FakeBigQueryHook,
@@ -166,6 +167,8 @@ class TestSQLToTableExecution:
         assert dry_op.execute({}) == 'ds.dst'
         assert pg_conn.executed == []
         assert bq_hook.client.loads == []
+        assert bq_hook.client.file_loads == []
+        assert bq_hook.client.copies == []
 
         real_op = SQLAppendOperator(
             task_id='cross_real',
@@ -174,10 +177,20 @@ class TestSQLToTableExecution:
             source_conn='postgres_conn',
         )
         assert real_op.execute({}) == 'ds.dst'
-        assert len(bq_hook.client.loads) == 1
-        loaded_df, tid, _, _ = bq_hook.client.loads[0]
-        assert tid == 'test-project.ds.dst'
-        assert loaded_df['id'].tolist() == [1, 2]
+        assert bq_hook.client.loads == []
+        assert real_op.last_routing_decision is not None
+        assert (
+            real_op.last_routing_decision.selected_strategy
+            is ExecutionStrategyKind.BOUNDED_GENERIC
+        )
+        assert len(bq_hook.client.file_loads) == 1
+        loaded_tbl, stage_tid, _, _ = bq_hook.client.file_loads[0]
+        assert loaded_tbl.to_pydict()['id'] == [1, 2]
+        assert len(bq_hook.client.copies) == 1
+        copy_src, copy_dst, _, _ = bq_hook.client.copies[0]
+        assert copy_src == stage_tid
+        assert copy_dst == 'test-project.ds.dst'
+        assert stage_tid in bq_hook.client.deleted_tables
 
     def test_temporary_table_dropped_in_finally(
         self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
@@ -489,9 +502,8 @@ class TestCompatibilityAndDataFrameOperators:
         pg_bk = PostgresBackend('postgres_conn')
         bq_bk = BigQueryBackend('bigquery_conn')
         monkeypatch.setattr(
-            pg_bk,
-            'read_dataframe',
-            lambda sql, params=None: (_ for _ in ()).throw(RuntimeError('read failed')),
+            'airsql._cross_conn.iter_postgres_arrow_batches',
+            lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('read failed')),
         )
         bq_hook = FakeBigQueryHook()
         monkeypatch.setattr(bq_bk, '_get_hook', lambda: bq_hook)

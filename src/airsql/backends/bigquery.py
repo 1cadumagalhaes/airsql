@@ -1198,6 +1198,10 @@ class BigQueryBackend:
         *,
         options: BigQuerySubmitOptions | None = None,
     ) -> tuple[BigQueryJobHandle, Any]:
+        if isinstance(mode, modes.Replace) and mode.reader_safe:
+            raise ValueError(
+                'reader_safe replace is not supported for BigQuery targets'
+            )
         opts = options or BigQuerySubmitOptions()
         if isinstance(mode, modes.ExecuteDDL):
             ddl_opts = BigQuerySubmitOptions(
@@ -1375,6 +1379,10 @@ class BigQueryBackend:
         stage_table_id: str | None = None,
         options: BigQuerySubmitOptions | None = None,
     ) -> tuple[BigQueryJobHandle, Any]:
+        if isinstance(mode, modes.Replace) and mode.reader_safe:
+            raise ValueError(
+                'reader_safe replace is not supported for BigQuery targets'
+            )
         if stage_table_id is None and isinstance(mode, modes.ExecuteDDL):
             raise TypeError('ExecuteDDL mode is not supported for write_dataframe')
         _ = _bq()
@@ -2155,6 +2163,10 @@ class BigQueryBackend:
         durable: bool = True,
         schema_contract: SchemaContract | None = None,
     ) -> modes.OperationSummary:
+        if isinstance(mode, modes.Replace) and mode.reader_safe:
+            raise ValueError(
+                'reader_safe replace is not supported for BigQuery targets'
+            )
         _ = timestamp_column
         if isinstance(mode, modes.ExecuteDDL):
             return self.execute_ddl(
@@ -2445,6 +2457,10 @@ class BigQueryBackend:
         durable: bool = True,
         schema_contract: SchemaContract | None = None,
     ) -> modes.OperationSummary:
+        if isinstance(mode, modes.Replace) and mode.reader_safe:
+            raise ValueError(
+                'reader_safe replace is not supported for BigQuery targets'
+            )
         if isinstance(mode, modes.ExecuteDDL):
             raise TypeError('ExecuteDDL mode is not supported for write_dataframe')
         contract = (

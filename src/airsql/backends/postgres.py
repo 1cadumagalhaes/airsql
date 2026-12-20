@@ -41,6 +41,8 @@ if TYPE_CHECKING:
 
 _DOLLAR_TAG_RE = re.compile(r'\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$')
 _logger = logging.getLogger(__name__)
+_SNAPSHOT_LOCK_NS = 0x4153514C
+_SNAPSHOT_RELKINDS = frozenset({'r', 'p'})
 
 
 def _skip_quoted(sql: str, i: int, quote: str, *, escape_backslash: bool) -> int:
@@ -277,6 +279,90 @@ def _part(t: Table) -> Composable:
         else _jc('{c}', [p.strip() for p in raw_by.split(',') if p.strip()])
     )
     return pg_sql.SQL('PARTITION BY {} ({})').format(pg_sql.SQL(_lit(pt)), expr)
+
+
+def _snapshot_target_oid(cur: Cursor[Any], target: Table) -> int:
+    schema_name, table_name = target.effective_postgres_name()
+    if schema_name is None:
+        cur.execute(
+            'SELECT c.oid, c.relkind FROM pg_class c '
+            'JOIN pg_namespace n ON n.oid = c.relnamespace '
+            'WHERE n.oid = pg_my_temp_schema() AND c.relname = %s',
+            (table_name,),
+        )
+    else:
+        cur.execute(
+            'SELECT c.oid, c.relkind FROM pg_class c '
+            'JOIN pg_namespace n ON n.oid = c.relnamespace '
+            'WHERE n.nspname = %s AND c.relname = %s',
+            (schema_name, table_name),
+        )
+    row = cur.fetchone()
+    if not row:
+        raise ValueError(f'Table {target} does not exist')
+    if str(row[1]) not in _SNAPSHOT_RELKINDS:
+        raise ValueError(
+            f'Target {target} must be a regular or partitioned table '
+            f'(got relkind={row[1]!r})'
+        )
+    return int(row[0])
+
+
+def _acquire_snapshot_lock(
+    cur: Cursor[Any], target: Table, mode: modes.Replace
+) -> None:
+    oid = _snapshot_target_oid(cur, target)
+    lock_key = (_SNAPSHOT_LOCK_NS << 32) | (oid & 0xFFFFFFFF)
+    if mode.writer_lock == 'serialize':
+        cur.execute('SELECT pg_advisory_xact_lock(%s)', (lock_key,))
+        return
+    cur.execute('SELECT pg_try_advisory_xact_lock(%s)', (lock_key,))
+    row = cur.fetchone()
+    if not (row and row[0]):
+        raise modes.ConcurrentSnapshotReplaceError(
+            f'Concurrent snapshot replace already running on {target}'
+        )
+
+
+def _snapshot_table(
+    cur: Cursor[Any], existing: Identifier, cols: Sequence[str]
+) -> Identifier:
+    pg_sql = _pg_sql()
+    snap = pg_sql.Identifier(f'_airsql_snap_{uuid4().hex[:12]}')
+    cs = pg_sql.SQL(', ').join(pg_sql.Identifier(c) for c in cols)
+    cur.execute(
+        pg_sql.SQL(
+            'CREATE TEMP TABLE {} ON COMMIT DROP AS SELECT {} FROM {} WITH NO DATA'
+        ).format(snap, cs, existing)
+    )
+    return snap
+
+
+def _snapshot_swap(
+    cur: Cursor[Any],
+    existing: Identifier,
+    snap: Identifier,
+    cols: Sequence[str],
+    staged: int,
+    *,
+    allow_empty: bool,
+) -> int:
+    if staged == 0 and not allow_empty:
+        raise ValueError('Empty snapshot rejected because allow_empty_snapshot=False')
+    pg_sql = _pg_sql()
+    cur.execute(pg_sql.SQL('DELETE FROM {}').format(existing))
+    cur.execute(
+        pg_sql.SQL('INSERT INTO {} ({}) SELECT {} FROM {}').format(
+            existing, _jc('{c}', cols), _jc('{c}', cols), snap
+        )
+    )
+    inserted = max(cur.rowcount or 0, 0)
+    if staged > 0 and inserted == 0:
+        raise ValueError(
+            'Preflight detected data rows, but 0 rows were inserted into target; '
+            'aborting reader-safe replace'
+        )
+    return inserted
 
 
 def _copy_df(
@@ -614,17 +700,35 @@ class PostgresBackend:
         )
         if dry_run:
             normalized = _validate_single_statement(sql)
+            reader_safe = isinstance(mode, modes.Replace) and mode.reader_safe
             if contract is None:
                 pg_sql = _pg_sql()
+                if reader_safe and is_session_temp(target) and self.in_session:
+                    with self._rolled_back_savepoint() as cur:
+                        _snapshot_target_oid(cur, target)
+                        cur.execute(
+                            pg_sql.SQL('EXPLAIN {}').format(
+                                pg_sql.SQL(_lit(normalized))
+                            ),
+                            qp,
+                        )
+                        return _sum(op, t0, 'sql', dry=True)
                 with self._rollback_cur() as cur:
                     cur.execute('SET LOCAL TRANSACTION READ ONLY')
+                    if reader_safe:
+                        _snapshot_target_oid(cur, target)
                     cur.execute(
                         pg_sql.SQL('EXPLAIN {}').format(pg_sql.SQL(_lit(normalized))),
                         qp,
                     )
                     return _sum(op, t0, 'sql', dry=True)
             errors, warnings = self._dry_run_sql_contract(
-                target, contract, normalized, qp
+                target,
+                contract,
+                normalized,
+                qp,
+                allow_target_ddl=not reader_safe,
+                require_existing=reader_safe,
             )
             return _sum(op, t0, 'sql', dry=True, errors=errors, warnings=warnings)
         if is_session_temp(target) and not self.in_session:
@@ -637,7 +741,12 @@ class PostgresBackend:
         created_in_tx = False
         warnings: tuple[str, ...] = ()
         with self._cur(commit=True) as cur:
-            if contract is None:
+            if isinstance(mode, modes.Replace) and mode.reader_safe:
+                normalized = _validate_single_statement(sql)
+                rows = self._run_sql_reader_safe(
+                    cur, normalized, target, mode, qp, contract
+                )
+            elif contract is None:
                 rows, created_in_tx = self._run_sql(cur, sql, target, mode, qp)
             else:
                 normalized = _validate_single_statement(sql)
@@ -665,11 +774,20 @@ class PostgresBackend:
             schema_contract if schema_contract is not None else target.schema_contract
         )
         t0, op = time.monotonic(), type(mode).__name__.lower()
+        reader_safe = isinstance(mode, modes.Replace) and mode.reader_safe
         if dry_run:
             if contract is None:
+                if reader_safe:
+                    with self._cur(commit=False) as cur:
+                        _snapshot_target_oid(cur, target)
                 return _sum(op, t0, 'csv', len(df), dry=True)
             errors, warnings = self._dry_run_df_contract(
-                df, target, contract, timestamp_column=timestamp_column
+                df,
+                target,
+                contract,
+                timestamp_column=timestamp_column,
+                allow_target_ddl=not reader_safe,
+                require_existing=reader_safe,
             )
             return _sum(
                 op,
@@ -728,17 +846,25 @@ class PostgresBackend:
         raw: SQL,
         qp: dict[str, Any] | None,
         contract: SchemaContract,
+        *,
+        allow_target_ddl: bool = True,
+        require_existing: bool = False,
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         pg_sql = _pg_sql()
         cur.execute(pg_sql.SQL('EXPLAIN {}').format(raw), qp)
         src_spec = self._probe_sql_schema(cur, raw, qp)
-        if not self._exists(cur, target):
+        if require_existing:
+            _snapshot_target_oid(cur, target)
+        elif not self._exists(cur, target):
             return (), ()
         tgt_spec = self._schema_spec(cur, target)
         if not tgt_spec.columns:
             return (), ()
         diff = evaluate_schema_contract(
-            src_spec, tgt_spec, contract, allow_target_ddl=True
+            src_spec,
+            tgt_spec,
+            contract,
+            allow_target_ddl=allow_target_ddl,
         )
         return diff.errors, diff.warnings
 
@@ -748,14 +874,33 @@ class PostgresBackend:
         contract: SchemaContract,
         normalized: str,
         qp: dict[str, Any] | None,
+        *,
+        allow_target_ddl: bool = True,
+        require_existing: bool = False,
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         raw = _pg_sql().SQL(_lit(normalized))
         if is_session_temp(target) and self.in_session:
             with self._rolled_back_savepoint() as cur:
-                return self._dry_sql_diff(cur, target, raw, qp, contract)
+                return self._dry_sql_diff(
+                    cur,
+                    target,
+                    raw,
+                    qp,
+                    contract,
+                    allow_target_ddl=allow_target_ddl,
+                    require_existing=require_existing,
+                )
         with self._rollback_cur() as cur:
             cur.execute('SET LOCAL TRANSACTION READ ONLY')
-            return self._dry_sql_diff(cur, target, raw, qp, contract)
+            return self._dry_sql_diff(
+                cur,
+                target,
+                raw,
+                qp,
+                contract,
+                allow_target_ddl=allow_target_ddl,
+                require_existing=require_existing,
+            )
 
     def _dry_run_df_contract(
         self,
@@ -764,9 +909,13 @@ class PostgresBackend:
         contract: SchemaContract,
         *,
         timestamp_column: str | None = None,
+        allow_target_ddl: bool = True,
+        require_existing: bool = False,
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         with self._cur(commit=False) as cur:
-            if not self._exists(cur, target):
+            if require_existing:
+                _snapshot_target_oid(cur, target)
+            elif not self._exists(cur, target):
                 return (), ()
             tgt_spec = self._schema_spec(cur, target)
             if not tgt_spec.columns:
@@ -779,7 +928,10 @@ class PostgresBackend:
                 prep, dialect='postgres', type_overrides=contract.type_overrides or None
             )
             diff = evaluate_schema_contract(
-                src_spec, tgt_spec, contract, allow_target_ddl=True
+                src_spec,
+                tgt_spec,
+                contract,
+                allow_target_ddl=allow_target_ddl,
             )
             return diff.errors, diff.warnings
 
@@ -793,7 +945,7 @@ class PostgresBackend:
     ) -> None:
         if not diff.columns_to_add:
             return
-        if isinstance(mode, modes.Replace) and not mode.truncate:
+        if isinstance(mode, modes.Replace) and (mode.reader_safe or not mode.truncate):
             return
         pg_sql = _pg_sql()
         for col in diff.columns_to_add:
@@ -937,6 +1089,11 @@ class PostgresBackend:
         timestamp_column: str | None,
         contract: SchemaContract,
     ) -> tuple[int, int, bool, tuple[str, ...]]:
+        if isinstance(mode, modes.Replace) and mode.reader_safe:
+            loaded, rows_in, warnings = self._run_df_reader_safe(
+                cur, df, target, mode, timestamp_column, contract
+            )
+            return loaded, rows_in, False, warnings
         existing = self._resolve_existing_ident(cur, target)
         if isinstance(mode, modes.FailIfExists) and existing is not None:
             raise ValueError(f'Table {target} already exists')
@@ -1104,6 +1261,8 @@ class PostgresBackend:
                 raise ValueError(f'Table {target} already exists')
             return None
         if isinstance(mode, modes.Replace):
+            if mode.reader_safe:
+                raise ValueError('reader_safe replace does not prepare target DDL')
             return self._prep_replace(cur, target, truncate=mode.truncate)
         if isinstance(mode, modes.DeleteInsert):
             existing = self._resolve_existing_ident(cur, target)
@@ -1119,6 +1278,114 @@ class PostgresBackend:
         if isinstance(mode, (modes.Merge, modes.ExecuteDDL)):
             raise TypeError(f'{type(mode).__name__} cannot be prepared')
         assert_never(mode)
+
+    def _run_sql_reader_safe(
+        self,
+        cur: Cursor[Any],
+        normalized: str,
+        target: Table,
+        mode: modes.Replace,
+        qp: dict[str, Any] | None,
+        contract: SchemaContract | None,
+    ) -> int:
+        existing = self._resolve_existing_ident(cur, target)
+        if existing is None:
+            raise ValueError(f'Table {target} does not exist')
+        _acquire_snapshot_lock(cur, target, mode)
+        raw = _pg_sql().SQL(_lit(normalized))
+        if contract is not None:
+            tgt_spec = self._schema_spec(cur, target)
+            src_spec = self._probe_sql_schema(cur, raw, qp)
+            diff = evaluate_schema_contract(
+                src_spec, tgt_spec, contract, allow_target_ddl=False
+            )
+            if not diff.is_compatible or diff.columns_to_add:
+                raise SchemaContractError(diff, str(target))
+            cols, _ = _projection_exprs(diff)
+            if not cols:
+                raise ValueError(f'No source columns match target table {target}')
+            snap = _snapshot_table(cur, existing, cols)
+            staged = self._insert_projected(cur, snap, diff, raw, qp)
+        else:
+            schema = self._schema(cur, target)
+            cur.execute(
+                _pg_sql().SQL('SELECT * FROM ({}) AS _src WHERE false').format(raw),
+                qp,
+            )
+            src_cols = [str(d.name) for d in (cur.description or ())]
+            cols = (
+                _bk.validate_matched_columns(
+                    src_cols, list(schema), target_label=target
+                )
+                if src_cols
+                else []
+            )
+            if not cols:
+                raise ValueError(f'No source columns match target table {target}')
+            snap = _snapshot_table(cur, existing, cols)
+            pg_sql = _pg_sql()
+            cur.execute(
+                pg_sql.SQL('INSERT INTO {} ({}) SELECT {} FROM ({}) AS _src').format(
+                    snap, _jc('{c}', cols), _jc('{c}', cols), raw
+                ),
+                qp,
+            )
+            staged = max(cur.rowcount or 0, 0)
+        return _snapshot_swap(
+            cur, existing, snap, cols, staged, allow_empty=mode.allow_empty_snapshot
+        )
+
+    def _run_df_reader_safe(
+        self,
+        cur: Cursor[Any],
+        df: pd.DataFrame,
+        target: Table,
+        mode: modes.Replace,
+        timestamp_column: str | None,
+        contract: SchemaContract | None,
+    ) -> tuple[int, int, tuple[str, ...]]:
+        existing = self._resolve_existing_ident(cur, target)
+        if existing is None:
+            raise ValueError(f'Table {target} does not exist')
+        _acquire_snapshot_lock(cur, target, mode)
+        warnings: tuple[str, ...] = ()
+        if contract is not None:
+            tgt_spec = self._schema_spec(cur, target)
+            tgt_schema = {col.name: col.raw_type for col in tgt_spec.columns}
+            timed = _bk.apply_automatic_timestamps(
+                self, df, target, timestamp_column, schema=tgt_schema
+            )
+            src_spec = schema_from_dataframe(
+                timed,
+                dialect='postgres',
+                type_overrides=contract.type_overrides or None,
+            )
+            diff = evaluate_schema_contract(
+                src_spec, tgt_spec, contract, allow_target_ddl=False
+            )
+            if not diff.is_compatible or diff.columns_to_add:
+                raise SchemaContractError(diff, str(target))
+            cols = list(diff.matched_columns)
+            warnings = diff.warnings
+            prep = _serialize(timed)
+        else:
+            schema = self._schema(cur, target)
+            timed = _bk.apply_automatic_timestamps(
+                self, df, target, timestamp_column, schema=schema
+            )
+            prep = _serialize(timed)
+            scols = [str(c) for c in prep.columns]
+            cols = _bk.validate_matched_columns(
+                scols, list(schema), is_empty=prep.empty, target_label=target
+            )
+        if not cols:
+            raise ValueError(f'No source columns match target table {target}')
+        snap = _snapshot_table(cur, existing, cols)
+        staged = _copy_df(cur, prep, snap, cols)
+        inserted = _snapshot_swap(
+            cur, existing, snap, cols, staged, allow_empty=mode.allow_empty_snapshot
+        )
+        return inserted, len(prep), warnings
 
     def _run_sql(
         self,
@@ -1214,6 +1481,11 @@ class PostgresBackend:
         orig_cols: list[str],
         timestamp_column: str | None = None,
     ) -> tuple[int, int, bool]:
+        if isinstance(mode, modes.Replace) and mode.reader_safe:
+            loaded, rows_in, _ = self._run_df_reader_safe(
+                cur, df, target, mode, timestamp_column, None
+            )
+            return loaded, rows_in, False
         if isinstance(mode, modes.Merge):
             loaded, rows_in = self._exec_df_merge(
                 cur, df, target, mode, orig_cols, timestamp_column

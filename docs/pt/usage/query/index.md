@@ -29,7 +29,7 @@ Atualizando de uma versão anterior? Veja as [Notas de Migração](../../core-co
 | [`@sql.scalar`](scalar.md) | Executar SQL e retornar um único valor escalar | Valor escalar |
 | [`@sql.query`](query.md) | Executar SQL e gravar resultados em uma tabela | Referência de tabela |
 | [`@sql.append`](append.md) | Executar SQL e adicionar a uma tabela existente | Referência de tabela |
-| [`@sql.replace`](replace.md) | Executar SQL e substituir todo o conteúdo da tabela (aceita `method='replace' \| 'truncate'`) | Referência de tabela |
+| [`@sql.replace`](replace.md) | Executar SQL e substituir todo o conteúdo da tabela (aceita `method='replace' \| 'truncate' \| 'reader_safe'`) | Referência de tabela |
 | [`@sql.truncate`](truncate.md) | Truncar a tabela e inserir novos dados | Referência de tabela |
 | [`@sql.merge`](merge.md) | Executar SQL e fazer merge/upsert na tabela | Referência de tabela |
 | `@sql.delete_insert` | Excluir linhas por `delete_where` e inserir novos dados | Referência de tabela |
@@ -278,6 +278,42 @@ decision = evaluate_execution_plan(
 )
 print(decision.explain())
 ```
+
+### Roteamento Automático de Estratégia Cross-Connection
+
+O `SQLToTableOperator` e os decorators `@sql.*` de escrita em tabela (`query`, `append`, `replace`, `truncate`, `merge`, `delete_insert`, `extract_and_load`, `extract_and_merge`) planejam escritas entre conexões pelo planner de capacidades antes da execução:
+
+- `op.plan_execution()` chama `plan_transfer_execution()` e retorna um `TransferRoutingDecision` sem efeitos colaterais.
+- Durante a execução da task, a decisão selecionada é armazenada em `op.last_routing_decision` e registrada em log como uma linha de estratégia com segredos mascarados.
+- `select_transfer_strategy()` retorna uma decisão elegível ou levanta `TransferRoutingError` (um `ExecutionPolicyError`).
+
+Quando `planner_policy` não é fornecida, os operadores usam `default_operator_routing_policy()`: `MovementMode.ALLOW`, streaming direto e staging habilitados, e fallback local limitado habilitado com `bounded_local=BoundedLocalPolicy(enabled=True, max_rows=DEFAULT_BOUNDED_LOCAL_MAX_ROWS, require_known_estimate=False)`, onde `DEFAULT_BOUNDED_LOCAL_MAX_ROWS = 10_000_000`. As estratégias são avaliadas deterministicamente na ordem de precedência de `ExecutionStrategyKind`:
+
+#### Precedência Determinística (`ExecutionStrategyKind`)
+
+| Ordem | Estratégia (`ExecutionStrategyKind`) | Rota (`TransferRouteKind`) | Selecionada quando |
+| ---: | --- | --- | --- |
+| 1 | `same_connection_sql` | `same_engine_sql` | Origem e destino usam o mesmo `conn_id` e o engine suporta o modo de escrita. |
+| 2 | `bq_to_pg_direct_arrow` | `direct_arrow_stream` | Origem BigQuery para destino PostgreSQL/AlloyDB, `DirectArrowReadiness` elegível e restrições de modo de escrita e recursos atendidas. |
+| 3 | `bq_to_pg_gcs_staging` | `staged_object_storage` | Origem BigQuery para destino PostgreSQL/AlloyDB com modo de escrita suportado, rota de staging `gs` com suporte a `parquet` (e `conn_id` coincidente quando declarado), e Arrow direto inelegível ou fora do limite de tamanho recomendado. |
+| 4 | `pg_to_bq_gcs_staging` | `staged_object_storage` | Origem PostgreSQL/AlloyDB para destino BigQuery com modo de escrita suportado e rota de staging `gs` com suporte a `csv` (e `conn_id` coincidente quando declarado). |
+| 5 | `object_storage_staged` | `staged_object_storage` | Conexões distintas com modo de escrita suportado, `pyarrow` disponível e rota de staging configurada com suporte a `parquet` (qualquer esquema). |
+| 6 | `bounded_generic` | `bounded_local_fallback` | Conexões distintas, `pyarrow` disponível, modo de escrita não DDL, não `deferrable` e dentro dos limites da política local limitada. |
+
+A prontidão do Arrow direto é descrita por `RouteCostProfile` e `DirectArrowReadiness` via `describe_direct_arrow_readiness()`, incluindo os módulos necessários (`google.cloud.bigquery_storage`, `pyarrow`, `psycopg` e o opcional `adbc_driver_postgresql`), permissões e o limite de tamanho recomendado de 2 GiB.
+
+#### Política Padrão e Configuração
+
+- **`staging_path` com Jinja**: incluído em `template_fields` de `SQLToTableOperator`, é renderizado antes do planejamento e deriva automaticamente um `StagingRoute` `parquet` (falhando se ainda contiver template não renderizado).
+- **Filtragem de `staging_routes`**: valida o formato exigido (`parquet` para BQ→PG e `object_storage_staged`; `csv` para PG→BQ) e, quando `route.conn_id` está definido, exige que coincida com o `conn_id` do BigQuery.
+- **Overrides `source_capabilities` / `target_capabilities`**: falham fechado em divergência de `conn_id` ou de engine/dialeto; permitem explicitamente `alloydb` quando o dialeto da conexão é `postgres`.
+
+#### Garantias de Execução
+
+- Nunca rebaixa silenciosamente modos de escrita (por exemplo, `reader_safe` no BigQuery falha fechado em vez de executar um `replace` destrutivo).
+- Nunca inventa storage não configurado quando não há `staging_routes` ou `staging_path` elegível.
+- Com `dry_run=True`, `will_move_data` permanece `False` e zero dados são movidos; a elegibilidade ainda é validada contra a requisição sem `dry_run` para falhar fechado em staging ausente ou modo não suportado.
+- Logs de estratégia (`decision.format_log_message()`), `decision.explain()` e `TransferRoutingError` mascaram segredos com `redact_secrets()`.
 
 Consulte a [Referência da API de Operadores](../../reference/operators.md#capacidades-e-politicas-do-planner) para as assinaturas de classes e funções.
 

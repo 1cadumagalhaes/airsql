@@ -38,6 +38,20 @@ transfer = PostgresToBigQueryOperator(
 )
 ```
 
+## Capability-Based Routing from SQL Operators
+
+`@sql.*` table-write decorators and `SQLToTableOperator` with distinct source and target connections route automatically through the capability planner instead of always falling back to bounded streaming. The selected route depends on declared capabilities, write mode, feature constraints, size estimates, and configured staging routes; see [Automatic Cross-Connection Strategy Routing](../query/index.md#automatic-cross-connection-strategy-routing) for the full precedence matrix and guarantees.
+
+| Selected strategy | Concrete execution path |
+| --- | --- |
+| `bq_to_pg_direct_arrow` | Delegates to `BigQueryToPostgresOperator(transfer_mode='direct_arrow')` |
+| `bq_to_pg_gcs_staging` | Delegates to `BigQueryToPostgresOperator(transfer_mode='gcs_staging')` using the selected staging bucket with attempt-scoped temp paths and `cleanup_temp_files=True` |
+| `pg_to_bq_gcs_staging` | Delegates to `PostgresToBigQueryOperator` with the selected staging bucket, attempt-scoped temp paths, and `cleanup_temp_files=True` |
+| `object_storage_staged` | Streams through the `ObjectStoragePath` Parquet staging path (`@sql.export`/`@sql.load` machinery) using the selected staging route |
+| `bounded_generic` | Runs the bounded cross-connection streaming writer (`#41`) with incremental row estimates |
+
+Delegated child operators preserve parity with explicit transfer operators: write modes map to the transfer operator's native arguments (for example `replace`/`truncate`/`reader_safe`/`merge`/`delete_insert` for BigQuery-to-PostgreSQL and `write_disposition` for PostgreSQL-to-BigQuery), schema contracts and batch sizes are forwarded where supported, child asset emission is disabled while the outer SQL operator emits its own outlet, and automatic temporary table tracking is preserved. Configure behavior with the shared keyword-only options `batch_size`, `staging_path`, `staging_routes`, `planner_policy`, `source_capabilities`, `target_capabilities`, `schema_contract`, `estimated_rows`, and `estimated_bytes`.
+
 ## Common Features
 
 ### Dry Run Mode

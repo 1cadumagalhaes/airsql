@@ -678,7 +678,7 @@ class BigQueryToPostgresOperator(BaseOperator):
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
     def _load_kwargs(self, bq_schema: dict[str, str]) -> dict[str, Any]:
-        return {
+        kwargs: dict[str, Any] = {
             'task_id': f'{self.task_id}_load',
             'postgres_conn_id': self.postgres_conn_id,
             'gcp_conn_id': self.gcp_conn_id,
@@ -701,6 +701,9 @@ class BigQueryToPostgresOperator(BaseOperator):
             'batch_size': self.batch_size,
             'source_schema': bq_schema,
         }
+        if self.schema_contract is not None:
+            kwargs['schema_contract'] = self.schema_contract
+        return kwargs
 
     def _get_source_query(self) -> str:
         if self.sql:

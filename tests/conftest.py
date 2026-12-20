@@ -56,6 +56,8 @@ class FakeCursor:
         self.conn = conn
         self.description: list[Any] | None = None
         self.rowcount: int = 0
+        self.itersize: int = 1
+        self.arraysize: int = 1
         self._rows: list[tuple[Any, ...]] = []
         self._idx = 0
 
@@ -89,6 +91,12 @@ class FakeCursor:
     def fetchall(self) -> list[tuple[Any, ...]]:
         rows = self._rows[self._idx :]
         self._idx = len(self._rows)
+        return rows
+
+    def fetchmany(self, size: int = 0) -> list[tuple[Any, ...]]:
+        n = size or self.arraysize
+        rows = self._rows[self._idx : self._idx + n]
+        self._idx += len(rows)
         return rows
 
     def fetchone(self) -> tuple[Any, ...] | None:
@@ -205,6 +213,24 @@ class FakeBQJob:
         return self._result
 
 
+def _arrow_type_to_bq_type(pa: Any, arrow_type: Any) -> str:
+    types = pa.types
+    for check, bq_type in (
+        (types.is_boolean, 'BOOL'),
+        (types.is_integer, 'INT64'),
+        (types.is_floating, 'FLOAT64'),
+        (types.is_decimal, 'NUMERIC'),
+        (types.is_date, 'DATE'),
+        (types.is_time, 'TIME'),
+        (types.is_binary, 'BYTES'),
+    ):
+        if check(arrow_type):
+            return bq_type
+    if types.is_timestamp(arrow_type):
+        return 'TIMESTAMP' if arrow_type.tz else 'DATETIME'
+    return 'STRING'
+
+
 class FakeBQClient:
     """In-memory BigQuery client recording queries, loads, datasets, and deletes."""
 
@@ -212,10 +238,13 @@ class FakeBQClient:
         self.project = project
         self.queries: list[tuple[str, Any, str | None]] = []
         self.loads: list[tuple[pd.DataFrame, str, Any, str | None]] = []
+        self.file_loads: list[Any] = []
+        self.copies: list[Any] = []
         self.created_datasets: list[bq.Dataset] = []
         self.created_tables: list[bq.Table] = []
         self.deleted_tables: list[str] = []
         self.tables: dict[str, bq.Table] = {}
+        self._table_rows: dict[str, list[tuple[Any, ...]]] = {}
         self.query_handler: Any = None
         self.default_rows: list[tuple[Any, ...]] = []
         self.default_df: pd.DataFrame = pd.DataFrame()
@@ -251,6 +280,85 @@ class FakeBQClient:
         self.loads.append((df.copy(), table_id, job_config, location))
         return FakeBQJob()
 
+    def _store_parquet_load(self, key: str, raw: bytes, disp: str) -> Any:
+        import pyarrow as pa  # noqa: PLC0415
+        import pyarrow.parquet as pq  # noqa: PLC0415
+
+        arrow_tbl = pq.read_table(io.BytesIO(raw))
+        fields = [
+            bq.SchemaField(f.name, _arrow_type_to_bq_type(pa, f.type))
+            for f in arrow_tbl.schema
+        ]
+        cols = arrow_tbl.schema.names
+        new_rows = [tuple(row[c] for c in cols) for row in arrow_tbl.to_pylist()]
+        rows = (
+            [*self._table_rows[key], *new_rows]
+            if disp == 'WRITE_APPEND' and key in self._table_rows
+            else new_rows
+        )
+        self._table_rows[key] = rows
+        tbl = bq.Table(key, schema=fields)
+        tbl._properties['numRows'] = str(len(rows))
+        self._creation_seq += 1
+        tbl._properties.setdefault(
+            'creationTime', str(1700000000000 + self._creation_seq)
+        )
+        self.tables[key] = tbl
+        return arrow_tbl
+
+    def load_table_from_file(
+        self,
+        file_obj: Any,
+        destination: str,
+        job_config: Any = None,
+        location: str | None = None,
+    ) -> FakeBQJob:
+        key = str(destination)
+        raw = file_obj.read()
+        disp = str(getattr(job_config, 'write_disposition', '') or '').upper()
+        if disp == 'WRITE_EMPTY' and key in self.tables:
+            raise Conflict(f'Table {key} already exists')
+        src_fmt = str(getattr(job_config, 'source_format', '') or '').upper()
+        payload = (
+            self._store_parquet_load(key, raw, disp) if src_fmt == 'PARQUET' else raw
+        )
+        self.file_loads.append((payload, destination, job_config, location))
+        return FakeBQJob(total_bytes_processed=len(raw))
+
+    def copy_table(
+        self,
+        sources: Any,
+        destination: Any,
+        job_config: Any = None,
+        location: str | None = None,
+    ) -> FakeBQJob:
+        src_key = str(sources)
+        dst_key = str(destination)
+        self.copies.append((src_key, dst_key, job_config, location))
+        disp = str(getattr(job_config, 'write_disposition', '') or '').upper()
+        if disp == 'WRITE_EMPTY' and dst_key in self.tables:
+            raise Conflict(f'Table {dst_key} already exists')
+        src_tbl = self.tables.get(src_key)
+        dst_tbl = bq.Table(dst_key, schema=list(src_tbl.schema) if src_tbl else None)
+        if src_tbl is not None:
+            dst_tbl._properties['numRows'] = src_tbl._properties.get('numRows', '0')
+        else:
+            dst_tbl._properties['numRows'] = '0'
+        self._creation_seq += 1
+        dst_tbl._properties.setdefault(
+            'creationTime', str(1700000000000 + self._creation_seq)
+        )
+        self.tables[dst_key] = dst_tbl
+        if src_key in self._table_rows:
+            if disp == 'WRITE_APPEND' and dst_key in self._table_rows:
+                self._table_rows[dst_key] = [
+                    *self._table_rows[dst_key],
+                    *self._table_rows[src_key],
+                ]
+            else:
+                self._table_rows[dst_key] = list(self._table_rows[src_key])
+        return FakeBQJob(total_bytes_processed=0)
+
     def get_table(self, table_ref: Any) -> bq.Table:
         key = str(table_ref)
         if key in self.tables:
@@ -285,6 +393,7 @@ class FakeBQClient:
         if table_id not in self.tables and not not_found_ok:
             raise NotFound(f'Table {table_id} not found')
         self.tables.pop(table_id, None)
+        self._table_rows.pop(table_id, None)
 
 
 class FakeBigQueryHook:

@@ -97,6 +97,20 @@ Todos os operadores de transferência emitem Airflow `Asset`s por padrão (`emit
 - `MultiTransferOperator`: executa um lote heterogêneo de transferências (`transfers`) em uma única task, com checkpointing, concorrência limitada opcional, `on_item_failure='fail_fast' | 'continue'` e `**shared_defaults`; veja [`MultiTransferOperator`](#multitransferoperator).
 - `lookback_where`: helper em `airsql` / `airsql.transfers` que gera predicados `WHERE` seguros para janelas incrementais em PostgreSQL e BigQuery.
 
+## Roteamento Baseado em Capacidades a partir de Operadores SQL
+
+Decorators `@sql.*` de escrita em tabela e `SQLToTableOperator` com conexões de origem e destino distintas são roteados automaticamente pelo planner de capacidades em vez de sempre recorrerem ao streaming limitado. A rota selecionada depende das capacidades declaradas, do modo de escrita, das restrições de recursos, das estimativas de tamanho e das rotas de staging configuradas; veja a matriz completa de precedência e as garantias em [Roteamento Automático de Estratégia Cross-Connection](../query/index.md#roteamento-automatico-de-estrategia-cross-connection).
+
+| Estratégia selecionada | Caminho concreto de execução |
+| --- | --- |
+| `bq_to_pg_direct_arrow` | Delega para `BigQueryToPostgresOperator(transfer_mode='direct_arrow')` |
+| `bq_to_pg_gcs_staging` | Delega para `BigQueryToPostgresOperator(transfer_mode='gcs_staging')` usando o bucket de staging selecionado, caminhos temporários escopados por tentativa e `cleanup_temp_files=True` |
+| `pg_to_bq_gcs_staging` | Delega para `PostgresToBigQueryOperator` usando o bucket de staging selecionado, caminhos temporários escopados por tentativa e `cleanup_temp_files=True` |
+| `object_storage_staged` | Transmite pelo caminho de staging Parquet em `ObjectStoragePath` (mecânica de `@sql.export`/`@sql.load`) usando a rota de staging selecionada |
+| `bounded_generic` | Executa o writer de streaming limitado entre conexões (`#41`) com estimativas incrementais de linhas |
+
+Os operadores filhos delegados preservam paridade com os operadores de transferência explícitos: os modos de escrita são mapeados para os argumentos nativos do operador de transferência (por exemplo `replace`/`truncate`/`reader_safe`/`merge`/`delete_insert` para BigQuery→PostgreSQL e `write_disposition` para PostgreSQL→BigQuery), contratos de esquema e tamanhos de lote são repassados onde houver suporte, a emissão de assets do filho é desabilitada enquanto o operador SQL externo emite seu próprio outlet, e o rastreamento automático de tabelas temporárias é preservado. Configure o comportamento com as opções *keyword-only* compartilhadas `batch_size`, `staging_path`, `staging_routes`, `planner_policy`, `source_capabilities`, `target_capabilities`, `schema_contract`, `estimated_rows` e `estimated_bytes`.
+
 ## MultiTransferOperator
 
 O `MultiTransferOperator` executa um lote heterogêneo de transferências (`bigquery_to_postgres`, `postgres_to_bigquery`, `gcs_to_postgres`, `postgres_to_gcs`) em uma única task do Airflow. Os padrões compartilhados são passados como argumentos nomeados e aplicados a todo item cuja direção os aceite; valores por item sobrescrevem os padrões compartilhados.

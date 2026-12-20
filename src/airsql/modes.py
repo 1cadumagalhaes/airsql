@@ -19,9 +19,27 @@ class Append:
     pass
 
 
+type ReplaceMode = Literal['truncate', 'reader_safe']
+type WriterLockMode = Literal['serialize', 'fail_fast']
+
+
 @dataclass(frozen=True, slots=True)
 class Replace:
     truncate: bool = False
+    reader_safe: bool = False
+    writer_lock: WriterLockMode = 'serialize'
+    allow_empty_snapshot: bool = True
+
+    def __post_init__(self) -> None:
+        if self.truncate and self.reader_safe:
+            raise ValueError(
+                'Replace cannot set both truncate=True and reader_safe=True'
+            )
+        if self.writer_lock not in {'serialize', 'fail_fast'}:
+            raise ValueError(
+                f'Invalid writer_lock {self.writer_lock!r}; '
+                "expected 'serialize' or 'fail_fast'"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,10 +90,6 @@ class LoadAppend:
 @dataclass(frozen=True, slots=True)
 class LoadReplace:
     pass
-
-
-type ReplaceMode = Literal['truncate', 'reader_safe']
-type WriterLockMode = Literal['serialize', 'fail_fast']
 
 
 class ConcurrentSnapshotReplaceError(RuntimeError):

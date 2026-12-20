@@ -4,7 +4,7 @@ description: "@sql.extract_and_load copia o resultado de uma consulta de uma con
 
 # Extrair e Carregar
 
-O decorator `@sql.extract_and_load` combina a extração via SQL e o carregamento de DataFrame em uma única task compatível com a TaskFlow API.
+O decorator `@sql.extract_and_load` combina a extração via SQL e a carga em tabela em uma única task compatível com a TaskFlow API. Entre conexões diferentes, o AirSQL usa roteamento automático baseado em capacidades e, no fallback genérico (`#41`), streaming Arrow limitado em lotes — sem carregar todo o resultado em um DataFrame pandas.
 
 ## Uso
 
@@ -42,7 +42,18 @@ load_task = extract_daily_summary()
 | `timestamp_column` | `str` | Não | Coluna a preencher com o timestamp atual |
 | `sql_file` | `str` | Não | Caminho para o arquivo SQL |
 | `dry_run` | `bool` | Não | Se True, simula sem gravar |
+| `batch_size` | `int` | Não | Linhas por lote no streaming entre conexões (padrão: `50_000`; *keyword-only* em `SQLToTableOperator`) |
+| `staging_path` | `StoragePathLike \| None` | Não | Caminho/URI base para staging Parquet em object storage; aceita templates Jinja (*keyword-only* em `SQLToTableOperator`) |
+| `staging_routes` | `Sequence[StagingRoute]` | Não | Rotas de staging permitidas para roteamento automático entre conexões (padrão: `()`) |
+| `planner_policy` | `PlannerPolicy \| None` | Não | Política do planner de roteamento; usa `default_operator_routing_policy()` quando omitida |
+| `source_capabilities` | `ConnectorCapabilities \| None` | Não | Overrides declarados de capacidade da conexão de origem |
+| `target_capabilities` | `ConnectorCapabilities \| None` | Não | Overrides declarados de capacidade da conexão de destino |
+| `schema_contract` | `SchemaContract \| None` | Não | Contrato de esquema aplicado na validação e evolução de colunas |
+| `estimated_rows` | `int \| None` | Não | Estimativa opcional de linhas para decisões do planner |
+| `estimated_bytes` | `int \| None` | Não | Estimativa opcional de bytes para decisões do planner |
 | `**template_vars` | `Any` | Não | Variáveis passadas para o template Jinja |
+
+Os parâmetros `batch_size`, `staging_path`, `staging_routes`, `planner_policy`, `source_capabilities`, `target_capabilities`, `schema_contract`, `estimated_rows` e `estimated_bytes` são *keyword-only* em `SQLToTableOperator` e encaminhados automaticamente pelos decorators `@sql.*` de escrita em tabela.
 
 ## Exemplos
 
@@ -143,10 +154,26 @@ def preview_data():
 
 ## Como Funciona
 
-1. Extrai os dados do banco de dados de origem usando a consulta SQL
-2. Carrega os resultados em um DataFrame pandas
-3. Grava o DataFrame na tabela de destino
+1. Planeja a estratégia de execução via `plan_transfer_execution()` (veja [Roteamento Automático de Estratégia Cross-Connection](index.md#roteamento-automatico-de-estrategia-cross-connection))
+2. No caminho genérico limitado (`bounded_generic`, `#41`), lê a origem em lotes limitados por `batch_size` (padrão `50_000`) sem materializar DataFrames pandas:
+   - **PostgreSQL**: cursor nomeado no servidor (`_airsql_xconn_<hex>`) com `fetchmany` e `SET LOCAL TRANSACTION READ ONLY` em conexão dedicada
+   - **BigQuery**: leitura Arrow paginada (`to_arrow_iterable` com `max_queue_size=2` e `max_stream_count=1` quando suportado, ou fallback por páginas/linhas), sem `.to_dataframe()`
+3. Grava os lotes em staging e realiza uma única publicação lógica no destino, com rollback atômico e limpeza em falhas no meio do stream:
+   - **PostgreSQL**: tabela temporária `ON COMMIT DROP` na mesma transação da publicação
+   - **BigQuery**: tabela de staging (`<destino>_airsql_stg_<hex>`) com expiração de 24h e remoção em bloco `finally` (emitindo warning de melhor esforço se a exclusão falhar)
 4. Retorna uma string de resumo com a contagem de linhas
+
+### Benchmark de Pico de RSS em Subprocesso Limpo (PostgreSQL 16)
+
+Medições de uma única execução representativa em subprocessos Python limpos contra PostgreSQL 16, com `batch_size=5_000` e `payload_bytes_per_row=495.4` (~99 MB de payload bruto em 200.000 linhas). Os valores absolutos variam entre execuções. O `/proc/self/status` `VmHWM` é reportado como métrica primária de pico de RSS porque, no Linux, `fork+exec` herda o `ru_maxrss` do processo pai do `pytest`:
+
+| Linhas | Pico `VmHWM` (MiB) | Tempo (s) |
+| ---: | ---: | ---: |
+| 10.000 | 290.87 | 0.867 |
+| 50.000 | 305.09 | 4.461 |
+| 200.000 | 296.95 | 6.469 |
+
+Entre 10.000 e 200.000 linhas (fator 20x), o pico `VmHWM` variou `+6.08 MiB` (`1.021x`), permanecendo aproximadamente estável ao longo do aumento de 20x (limitado por `batch_size`).
 
 ## Integração com a TaskFlow API
 
@@ -188,7 +215,7 @@ Use `@sql.export` e `@sql.load` para mover grandes resultados de consultas SQL e
 | Padrão | Melhor Para | Perfil de Memória e XCom |
 |--------|-------------|--------------------------|
 | `@sql.export` + `@sql.load` | Pipelines grandes entre bancos ou múltiplas tasks em `file://`, `gs://`, `s3://`, `abfs://` ou `memory://` | Memória limitada a O(`batch_size`) em streaming; **zero linhas no XCom** (compatível com o backend XCom padrão do Airflow) |
-| `@sql.extract_and_load` | Cópia simples SQL→tabela em uma única task quando você não precisa separar retries de extração e carga | Uma única task executando extração e carga via DataFrame pandas |
+| `@sql.extract_and_load` | Cópia simples SQL→tabela em uma única task quando você não precisa separar retries de extração e carga | Uma única task com roteamento automático entre conexões e streaming Arrow limitado a O(`batch_size`) no fallback genérico |
 | `@sql.dataframe` | Conjuntos pequenos ou médios que exigem transformação em Python/pandas antes da carga | Materializa o DataFrame completo em memória e trafega pelo XCom |
 
 ### Exemplo Rápido
