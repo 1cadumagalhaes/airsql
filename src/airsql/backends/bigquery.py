@@ -1132,7 +1132,7 @@ class BigQueryBackend:
             )
         cfg = self._qcfg(qp, destination=tid, jkw=_jkw(target, self._disp(mode)))
         try:
-            return self._with_ds_submit(
+            job = self._with_ds_submit(
                 cl,
                 tid,
                 loc,
@@ -1147,6 +1147,9 @@ class BigQueryBackend:
             if not isinstance(exc, conflict):
                 self._cleanup_claimed_shell(cl, tid, claimed_tbl)
             raise
+        if claimed_tbl is not None and on_table_created is not None:
+            on_table_created()
+        return job
 
     def submit_load_dataframe(
         self,
@@ -1264,11 +1267,14 @@ class BigQueryBackend:
         captured['rows_input'] = len(prep)
         disp = self._disp(mode)
         try:
-            return self._load_df_submit(cl, prep, target, tid, disp, loc, job_id=job_id)
+            job = self._load_df_submit(cl, prep, target, tid, disp, loc, job_id=job_id)
         except Exception as exc:
             if not isinstance(exc, conflict):
                 self._cleanup_claimed_shell(cl, tid, claimed_tbl)
             raise
+        if claimed_tbl is not None and on_table_created is not None:
+            on_table_created()
+        return job
 
     def submit_staged_dataframe_dml(
         self,

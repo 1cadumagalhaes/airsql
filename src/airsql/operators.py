@@ -1495,6 +1495,11 @@ class SQLToTableOperator(BaseSQLOperator):
             handle, job = cast('Any', src).submit_sql_to_table(
                 self.sql, exec_dst, m, options=opts
             )
+            created_by_us = created_by_us or (
+                is_temp
+                and not existed_before
+                and handle.claimed_table_created is not None
+            )
             if handle.state == 'active':
                 extra_state = {
                     'return_value': str(dst),
@@ -2151,6 +2156,9 @@ class DataFrameToTableOperator(BaseOperator):
             self.mode,
             timestamp_column=self.timestamp_column,
             options=opts,
+        )
+        created_flag[0] = created_flag[0] or (
+            is_temp and not existed_before and handle.claimed_table_created is not None
         )
         if handle.state == 'active':
             extra_state = {
