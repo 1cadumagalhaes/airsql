@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, LiteralString, cast
@@ -41,9 +42,10 @@ class _EmptyResultError(Exception):
     """Raised when fail_on_empty is set and the query returns no rows."""
 
 
-def _redact_secret(message: str, secret: str | None) -> str:
-    if secret:
-        return message.replace(secret, '***')
+def _redact_secrets(message: str, secrets: Sequence[str]) -> str:
+    for secret in sorted(secrets, key=len, reverse=True):
+        if secret:
+            message = message.replace(secret, '***')
     return message
 
 
@@ -121,7 +123,7 @@ class PostgresSqlSensorTrigger(BaseTrigger):
             },
         )
 
-    async def _build_conn_args(self) -> tuple[dict[str, Any], str | None]:
+    async def _build_conn_args(self) -> tuple[dict[str, Any], tuple[str, ...]]:
         conn = await BaseHook.aget_connection(self.conn_id)
         raw_extra = conn.extra_dejson
         extra: Mapping[str, Any] = raw_extra if isinstance(raw_extra, Mapping) else {}
@@ -153,8 +155,18 @@ class PostgresSqlSensorTrigger(BaseTrigger):
             for key, value in extra.items()
             if key not in _IGNORED_EXTRA_OPTIONS
         })
-        secret = password if isinstance(password, str) and password else None
-        return conn_args, secret
+        secrets = tuple(
+            dict.fromkeys(
+                secret
+                for secret in (
+                    password,
+                    conn_args.get('password'),
+                    conn_args.get('sslpassword'),
+                )
+                if isinstance(secret, str) and secret
+            )
+        )
+        return conn_args, secrets
 
     async def _run_query(self, conn: Any) -> Any:  # noqa: ANN401
         async with conn.cursor() as cur:
@@ -168,9 +180,10 @@ class PostgresSqlSensorTrigger(BaseTrigger):
         return row
 
     async def _check_once(self, secret_box: list[str]) -> bool:
-        conn_args, secret = await self._build_conn_args()
-        if secret:
-            secret_box.append(secret)
+        conn_args, secrets = await self._build_conn_args()
+        for secret in secrets:
+            if secret not in secret_box:
+                secret_box.append(secret)
         psycopg = require_module(
             'psycopg',
             extra='postgres',
@@ -235,9 +248,18 @@ class PostgresSqlSensorTrigger(BaseTrigger):
             if remaining is None:
                 passed = await self._check_once(secret_box)
             else:
-                passed = await asyncio.wait_for(
-                    self._check_once(secret_box), timeout=remaining
-                )
+                t0 = time.monotonic()
+                try:
+                    passed = await asyncio.wait_for(
+                        self._check_once(secret_box), timeout=remaining
+                    )
+                except TimeoutError:
+                    after_remaining = self._deadline_remaining(deadline)
+                    if (after_remaining is not None and after_remaining <= 0) or (
+                        time.monotonic() - t0 >= remaining - 0.05
+                    ):
+                        return self._timeout_event(attempts_box[0])
+                    raise
             if passed:
                 return TriggerEvent({'status': 'success', 'attempts': attempts_box[0]})
             if self.max_checks is not None and attempts_box[0] >= self.max_checks:
@@ -266,11 +288,8 @@ class PostgresSqlSensorTrigger(BaseTrigger):
                 'attempts': attempts_box[0],
                 'message': str(exc),
             })
-        except TimeoutError:
-            yield self._timeout_event(attempts_box[0])
         except Exception as exc:  # noqa: BLE001
-            secret = last_secret[-1] if last_secret else None
-            safe_msg = _redact_secret(str(exc), secret)
+            safe_msg = _redact_secrets(str(exc), last_secret)
             self.log.error(  # noqa: TRY400 - no traceback: it may contain secrets
                 'PostgreSQL sensor check failed on attempt %s: %s',
                 attempts_box[0],
