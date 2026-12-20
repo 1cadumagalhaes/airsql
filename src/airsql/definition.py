@@ -78,6 +78,20 @@ _NON_INPUT_KEYS: frozenset[str] = frozenset({
     'create_if_missing',
     'create_if_empty',
     'evolve_schema',
+    'sources',
+    'execution_engine',
+    'authored_dialect',
+    'execution_dialect',
+    'source_schemas',
+    'source_stats',
+    'endpoint_capabilities',
+    'federation_mappings',
+    'planner_policy',
+    'staging_routes',
+    'staging_path',
+    'source_capabilities',
+    'target_capabilities',
+    'schema_contract',
 })
 
 
@@ -196,6 +210,36 @@ def _table_payload(table: Table) -> dict[str, Any]:
         'temp_schema': table.temp_schema,
         'temporary_mode': table.temporary_mode,
     }
+
+
+_PAIR_LEN: int = 2
+
+
+def _named_sources_from_value(
+    raw: object,
+) -> tuple[tuple[str, Table], ...]:
+    """Normalize a named-source declaration into insertion-ordered pairs."""
+    if isinstance(raw, Mapping):
+        return tuple(
+            (str(key), value) for key, value in raw.items() if isinstance(value, Table)
+        )
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        return tuple(
+            (str(item[0]), item[1])
+            for item in raw
+            if isinstance(item, tuple)
+            and len(item) == _PAIR_LEN
+            and isinstance(item[1], Table)
+        )
+    return ()
+
+
+def _engine_name(raw: object) -> str | None:
+    """Return the connection/engine name for a string, capability, or table."""
+    if isinstance(raw, str):
+        return raw.strip() or None
+    conn_id = getattr(raw, 'conn_id', None)
+    return conn_id if isinstance(conn_id, str) and conn_id else None
 
 
 def _json_safe(value: object) -> Any:  # noqa: ANN401
@@ -356,6 +400,10 @@ class SQLTransformationDefinition:
     timestamp_column: str | None = None
     as_dict: bool = True
     parameter_names: tuple[str, ...] = ()
+    named_sources: tuple[tuple[str, Table], ...] = ()
+    execution_engine: str | None = None
+    authored_dialect: str | None = None
+    execution_dialect: str | None = None
 
     @property
     def input_tables(self) -> tuple[Table, ...]:
@@ -430,7 +478,7 @@ class SQLTransformationDefinition:
                 **asdict(self.write_mode),
             })
         )
-        return {
+        payload: dict[str, Any] = {
             'operation': self.operation,
             'provider': _provider_payload(self.provider),
             'source_conn': self.source_conn,
@@ -445,6 +493,19 @@ class SQLTransformationDefinition:
             'as_dict': self.as_dict,
             'parameter_names': list(self.parameter_names),
         }
+        # Emitted only when declared so existing definitions stay byte-identical.
+        if self.named_sources:
+            payload['named_sources'] = [
+                {'name': name, 'table': _table_payload(table)}
+                for name, table in self.named_sources
+            ]
+        if self.execution_engine is not None:
+            payload['execution_engine'] = self.execution_engine
+        if self.authored_dialect is not None:
+            payload['authored_dialect'] = self.authored_dialect
+        if self.execution_dialect is not None:
+            payload['execution_dialect'] = self.execution_dialect
+        return payload
 
 
 def _is_provider(value: object) -> bool:
@@ -612,6 +673,7 @@ def _collect_definition_inputs(
     loose = {key: value for key, value in values.items() if key not in _NON_INPUT_KEYS}
     return collect_table_inputs(
         _as_source_tables(values.get('source_table')),
+        values.get('sources'),
         values.get('template_vars'),
         values.get('dynamic_params'),
         values.get('op_kwargs'),
@@ -646,6 +708,10 @@ def _definition_from_spec(
         parameter_names=extract_parameter_names(
             mapping_params, values.get('parameters')
         ),
+        named_sources=_named_sources_from_value(values.get('sources')),
+        execution_engine=_engine_name(values.get('execution_engine')),
+        authored_dialect=_opt_str(values.get('authored_dialect')),
+        execution_dialect=_opt_str(values.get('execution_dialect')),
     )
 
 

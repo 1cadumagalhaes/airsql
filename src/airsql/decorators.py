@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from airflow.sdk.bases.decorator import TaskDecorator
 
     from airsql.definition import SQLProvider, SQLTransformationDefinition
+    from airsql.planner.capabilities import ConnectorCapabilities
     from airsql.storage import StoragePathLike
     from airsql.table import Table
 
@@ -108,6 +109,15 @@ _TABLE_WRITE_POP_KEYS = (
 )
 
 
+_PLANNING_METADATA_POP_KEYS = (
+    'planner_policy',
+    'source_schemas',
+    'source_stats',
+    'endpoint_capabilities',
+    'federation_mappings',
+)
+
+
 _TABLE_WRITE_COPY_KEYS = (
     'batch_size',
     'estimated_rows',
@@ -158,16 +168,34 @@ def _pop_exec_opts(
     return opts
 
 
+def _planning_kwargs(
+    sources: 'Mapping[str, Table] | None',
+    execution_engine: 'str | ConnectorCapabilities | Table | None',
+    authored_dialect: str | None,
+    execution_dialect: str | None,
+) -> dict[str, Any]:
+    """Validate and collect static planning metadata supplied at decoration time."""
+    _ops.validate_named_sources(sources)
+    declared: dict[str, Any] = {
+        'sources': sources,
+        'execution_engine': execution_engine,
+        'authored_dialect': authored_dialect,
+        'execution_dialect': execution_dialect,
+    }
+    return {key: value for key, value in declared.items() if value is not None}
+
+
 def _prep_op(
     tv: dict[str, Any],
     out: 'Table | None',
     dry: bool,
     source_table: 'Table | Sequence[Table] | None' = None,
+    sources: 'Mapping[str, Table] | None' = None,
 ) -> tuple[dict[str, Any], dict[str, Any], bool]:
     op_kw, clean = _ops.split_operator_kwargs(tv)
     if out is not None:
         op_kw.setdefault('outlets', [out.as_asset()])
-    inlets = _ops.collect_inlet_assets(source_table, clean)
+    inlets = _ops.collect_inlet_assets(source_table, clean, sources)
     if inlets:
         op_kw.setdefault('inlets', inlets)
     return op_kw, clean, bool(clean.pop('dry_run', dry))
@@ -618,6 +646,29 @@ class _SQLLoadDecoratedOperator(DecoratedOperator, _ops._SQLLoadOperator):
         return self._execute_resolved_load(resolved_source)
 
 
+def _apply_operator_kwarg_splits(
+    cls: type[Any],
+    clean: dict[str, Any],
+    init_kwargs: dict[str, Any],
+    *,
+    effective_dry_run: bool,
+) -> None:
+    """Move planning metadata and table-write options out of template vars."""
+    if issubclass(cls, (_ops.BaseSQLOperator, _ops.SQLCheckOperator)):
+        for key in _PLANNING_METADATA_POP_KEYS:
+            if key in clean:
+                init_kwargs[key] = clean.pop(key)
+    if issubclass(cls, _ops.SQLToTableOperator):
+        for key in _TABLE_WRITE_POP_KEYS:
+            if key in clean:
+                init_kwargs[key] = clean.pop(key)
+        for key in _TABLE_WRITE_COPY_KEYS:
+            if key in clean:
+                init_kwargs[key] = clean[key]
+    if issubclass(cls, (_ops.SQLToTableOperator, _ops._SQLExportOperator)):
+        init_kwargs['dry_run_flag'] = effective_dry_run
+
+
 def _init_kwargs(
     cls: type[Any],
     template_vars: dict[str, Any],
@@ -629,9 +680,15 @@ def _init_kwargs(
     dry_run: bool,
     fixed: dict[str, Any] | None,
     no_out: bool,
+    planning: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
+    plan = dict(planning or {})
     op_kw, clean, eff_dry = _prep_op(
-        template_vars, outlet or output_table, dry_run, source_table
+        template_vars,
+        outlet or output_table,
+        dry_run,
+        source_table,
+        plan.get('sources'),
     )
     multiple_outputs = bool(op_kw.pop('multiple_outputs', False))
     init_kwargs = dict(fixed or {})
@@ -639,16 +696,9 @@ def _init_kwargs(
         init_kwargs['output_table'] = output_table
     init_kwargs['source_conn'] = source_conn
     init_kwargs.update(_pop_exec_opts(clean, source_table))
-    if issubclass(cls, _ops.SQLToTableOperator):
-        for key in _TABLE_WRITE_POP_KEYS:
-            if key in clean:
-                init_kwargs[key] = clean.pop(key)
-        for key in _TABLE_WRITE_COPY_KEYS:
-            if key in clean:
-                init_kwargs[key] = clean[key]
-    if issubclass(cls, (_ops.SQLToTableOperator, _ops._SQLExportOperator)):
-        init_kwargs['dry_run_flag'] = eff_dry
+    _apply_operator_kwarg_splits(cls, clean, init_kwargs, effective_dry_run=eff_dry)
     init_kwargs.update(op_kw)
+    init_kwargs.update(plan)
     init_kwargs['template_vars'] = dict(clean)
     init_kwargs['dynamic_params'] = dict(clean)
     return init_kwargs, multiple_outputs
@@ -673,6 +723,7 @@ class SQLDecorators:
         outlet: 'Table | None' = None,
         source_table: 'Table | Sequence[Table] | None' = None,
         no_out: bool = False,
+        planning: Mapping[str, Any] | None = None,
     ) -> 'TaskDecorator':
         init_kwargs, multiple_outputs = _init_kwargs(
             cls,
@@ -684,6 +735,7 @@ class SQLDecorators:
             dry_run=dry_run,
             fixed=fixed,
             no_out=no_out,
+            planning=planning,
         )
         if sql_file is not None:
             caller = _caller_dir()
@@ -743,6 +795,10 @@ class SQLDecorators:
         durable: bool = True,
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
+        sources: 'Mapping[str, Table] | None' = None,
+        execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
+        authored_dialect: str | None = None,
+        execution_dialect: str | None = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         if output_table is None:
@@ -762,6 +818,9 @@ class SQLDecorators:
                 cancel_on_kill=cancel_on_kill,
             ),
             source_table=source_table,
+            planning=_planning_kwargs(
+                sources, execution_engine, authored_dialect, execution_dialect
+            ),
         )
 
     def append(
@@ -776,6 +835,10 @@ class SQLDecorators:
         durable: bool = True,
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
+        sources: 'Mapping[str, Table] | None' = None,
+        execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
+        authored_dialect: str | None = None,
+        execution_dialect: str | None = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         return self._sql_task(
@@ -792,6 +855,9 @@ class SQLDecorators:
                 cancel_on_kill=cancel_on_kill,
             ),
             source_table=source_table,
+            planning=_planning_kwargs(
+                sources, execution_engine, authored_dialect, execution_dialect
+            ),
         )
 
     def replace(
@@ -809,6 +875,10 @@ class SQLDecorators:
         durable: bool = True,
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
+        sources: 'Mapping[str, Table] | None' = None,
+        execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
+        authored_dialect: str | None = None,
+        execution_dialect: str | None = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         if method not in {'replace', 'truncate', 'reader_safe'}:
@@ -850,6 +920,9 @@ class SQLDecorators:
                 cancel_on_kill=cancel_on_kill,
             ),
             source_table=source_table,
+            planning=_planning_kwargs(
+                sources, execution_engine, authored_dialect, execution_dialect
+            ),
         )
 
     def truncate(
@@ -864,6 +937,10 @@ class SQLDecorators:
         durable: bool = True,
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
+        sources: 'Mapping[str, Table] | None' = None,
+        execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
+        authored_dialect: str | None = None,
+        execution_dialect: str | None = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         return self._sql_task(
@@ -880,6 +957,9 @@ class SQLDecorators:
                 cancel_on_kill=cancel_on_kill,
             ),
             source_table=source_table,
+            planning=_planning_kwargs(
+                sources, execution_engine, authored_dialect, execution_dialect
+            ),
         )
 
     def merge(
@@ -898,6 +978,10 @@ class SQLDecorators:
         durable: bool = True,
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
+        sources: 'Mapping[str, Table] | None' = None,
+        execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
+        authored_dialect: str | None = None,
+        execution_dialect: str | None = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         fixed = _with_exec_opts(
@@ -921,6 +1005,9 @@ class SQLDecorators:
             dry_run=dry_run,
             fixed=fixed,
             source_table=source_table,
+            planning=_planning_kwargs(
+                sources, execution_engine, authored_dialect, execution_dialect
+            ),
         )
 
     def delete_insert(
@@ -936,6 +1023,10 @@ class SQLDecorators:
         durable: bool = True,
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
+        sources: 'Mapping[str, Table] | None' = None,
+        execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
+        authored_dialect: str | None = None,
+        execution_dialect: str | None = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         return self._sql_task(
@@ -953,6 +1044,9 @@ class SQLDecorators:
                 cancel_on_kill=cancel_on_kill,
             ),
             source_table=source_table,
+            planning=_planning_kwargs(
+                sources, execution_engine, authored_dialect, execution_dialect
+            ),
         )
 
     def ddl(
@@ -967,6 +1061,10 @@ class SQLDecorators:
         durable: bool = True,
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
+        sources: 'Mapping[str, Table] | None' = None,
+        execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
+        authored_dialect: str | None = None,
+        execution_dialect: str | None = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         fixed = _with_exec_opts(
@@ -996,6 +1094,9 @@ class SQLDecorators:
             fixed=fixed,
             source_table=source_table,
             no_out=True,
+            planning=_planning_kwargs(
+                sources, execution_engine, authored_dialect, execution_dialect
+            ),
         )
 
     @staticmethod
@@ -1081,6 +1182,10 @@ class SQLDecorators:
         durable: bool = True,
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
+        sources: 'Mapping[str, Table] | None' = None,
+        execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
+        authored_dialect: str | None = None,
+        execution_dialect: str | None = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         return self._sql_task(
@@ -1097,6 +1202,9 @@ class SQLDecorators:
             ),
             source_table=source_table,
             no_out=True,
+            planning=_planning_kwargs(
+                sources, execution_engine, authored_dialect, execution_dialect
+            ),
         )
 
     def records(
@@ -1110,6 +1218,10 @@ class SQLDecorators:
         durable: bool = True,
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
+        sources: 'Mapping[str, Table] | None' = None,
+        execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
+        authored_dialect: str | None = None,
+        execution_dialect: str | None = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         return self._sql_task(
@@ -1127,6 +1239,9 @@ class SQLDecorators:
             ),
             source_table=source_table,
             no_out=True,
+            planning=_planning_kwargs(
+                sources, execution_engine, authored_dialect, execution_dialect
+            ),
         )
 
     def scalar(
@@ -1139,6 +1254,10 @@ class SQLDecorators:
         durable: bool = True,
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
+        sources: 'Mapping[str, Table] | None' = None,
+        execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
+        authored_dialect: str | None = None,
+        execution_dialect: str | None = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         return self._sql_task(
@@ -1155,6 +1274,9 @@ class SQLDecorators:
             ),
             source_table=source_table,
             no_out=True,
+            planning=_planning_kwargs(
+                sources, execution_engine, authored_dialect, execution_dialect
+            ),
         )
 
     def check(
@@ -1168,6 +1290,10 @@ class SQLDecorators:
         durable: bool = True,
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
+        sources: 'Mapping[str, Table] | None' = None,
+        execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
+        authored_dialect: str | None = None,
+        execution_dialect: str | None = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         return self._sql_task(
@@ -1184,6 +1310,9 @@ class SQLDecorators:
             ),
             source_table=source_table,
             no_out=True,
+            planning=_planning_kwargs(
+                sources, execution_engine, authored_dialect, execution_dialect
+            ),
         )
 
     def extract_and_merge(
@@ -1202,6 +1331,10 @@ class SQLDecorators:
         durable: bool = True,
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
+        sources: 'Mapping[str, Table] | None' = None,
+        execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
+        authored_dialect: str | None = None,
+        execution_dialect: str | None = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         mode = modes.Merge(
@@ -1224,6 +1357,9 @@ class SQLDecorators:
                 cancel_on_kill=cancel_on_kill,
             ),
             source_table=source_table,
+            planning=_planning_kwargs(
+                sources, execution_engine, authored_dialect, execution_dialect
+            ),
         )
 
     def extract_and_load(
@@ -1240,6 +1376,10 @@ class SQLDecorators:
         durable: bool = True,
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
+        sources: 'Mapping[str, Table] | None' = None,
+        execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
+        authored_dialect: str | None = None,
+        execution_dialect: str | None = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         if (mode := _ops._IF_EXISTS_MODES.get(if_exists)) is None:
@@ -1261,6 +1401,9 @@ class SQLDecorators:
                 cancel_on_kill=cancel_on_kill,
             ),
             source_table=source_table,
+            planning=_planning_kwargs(
+                sources, execution_engine, authored_dialect, execution_dialect
+            ),
         )
 
     def export(

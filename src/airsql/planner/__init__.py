@@ -1,6 +1,15 @@
-"""AirSQL planning primitives for capability-aware route selection."""
+"""AirSQL planning primitives for capability-aware route selection.
+
+Submodules that depend on optional third-party packages (``dialect`` and
+``pushdown`` reach ``pydantic`` through ``airsql.schema``) are re-exported
+lazily through PEP 562 module ``__getattr__`` so importing ``airsql.planner``
+stays free of eager optional imports.
+"""
 
 from __future__ import annotations
+
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
 
 from airsql.planner.capabilities import (
     DEFAULT_ENGINE_CAPABILITIES,
@@ -87,6 +96,85 @@ from airsql.planner.routing import (
     select_transfer_strategy,
 )
 
+if TYPE_CHECKING:
+    from airsql.planner.cross_engine import (
+        AmbiguousSourceBindingError,
+        CrossEnginePlanError,
+        CrossEnginePlanRequest,
+        DestinationWritePlan,
+        PlacementKind,
+        PlanDependencies,
+        RemoteCostEstimate,
+        RemoteCostEstimator,
+        SourceBindingPlan,
+        SourceCostEstimate,
+        SQLExecutionPlan,
+        StaticCostSummary,
+        UnboundSourceError,
+        default_cross_engine_policy,
+        estimate_plan_cost,
+        explain,
+        plan_cross_engine_sql,
+        plan_execution,
+    )
+    from airsql.planner.dialect import (
+        DialectCategory,
+        DialectDivergence,
+        DialectGuardResult,
+        DialectTranslationPolicy,
+        TranslationStatus,
+        UnprovenDialectTranslationError,
+        guard_dialect_translation,
+        guard_predicate_translation,
+    )
+    from airsql.planner.pushdown import (
+        OptimizationMetrics,
+        PredicateDecision,
+        PushdownOptions,
+        PushdownRejectionCode,
+        QueryOptimizationPlan,
+        SourceOptimizationPlan,
+        TableStatistics,
+        optimize_query_pushdown,
+    )
+
+_LAZY_EXPORTS: dict[str, str] = {
+    'AmbiguousSourceBindingError': 'airsql.planner.cross_engine',
+    'CrossEnginePlanError': 'airsql.planner.cross_engine',
+    'CrossEnginePlanRequest': 'airsql.planner.cross_engine',
+    'DestinationWritePlan': 'airsql.planner.cross_engine',
+    'DialectCategory': 'airsql.planner.dialect',
+    'DialectDivergence': 'airsql.planner.dialect',
+    'DialectGuardResult': 'airsql.planner.dialect',
+    'DialectTranslationPolicy': 'airsql.planner.dialect',
+    'OptimizationMetrics': 'airsql.planner.pushdown',
+    'PlacementKind': 'airsql.planner.cross_engine',
+    'PlanDependencies': 'airsql.planner.cross_engine',
+    'PredicateDecision': 'airsql.planner.pushdown',
+    'PushdownOptions': 'airsql.planner.pushdown',
+    'PushdownRejectionCode': 'airsql.planner.pushdown',
+    'QueryOptimizationPlan': 'airsql.planner.pushdown',
+    'RemoteCostEstimate': 'airsql.planner.cross_engine',
+    'RemoteCostEstimator': 'airsql.planner.cross_engine',
+    'SQLExecutionPlan': 'airsql.planner.cross_engine',
+    'SourceBindingPlan': 'airsql.planner.cross_engine',
+    'SourceCostEstimate': 'airsql.planner.cross_engine',
+    'SourceOptimizationPlan': 'airsql.planner.pushdown',
+    'StaticCostSummary': 'airsql.planner.cross_engine',
+    'TableStatistics': 'airsql.planner.pushdown',
+    'TranslationStatus': 'airsql.planner.dialect',
+    'UnboundSourceError': 'airsql.planner.cross_engine',
+    'UnprovenDialectTranslationError': 'airsql.planner.dialect',
+    'default_cross_engine_policy': 'airsql.planner.cross_engine',
+    'estimate_plan_cost': 'airsql.planner.cross_engine',
+    'explain': 'airsql.planner.cross_engine',
+    'guard_dialect_translation': 'airsql.planner.dialect',
+    'guard_predicate_translation': 'airsql.planner.dialect',
+    'optimize_query_pushdown': 'airsql.planner.pushdown',
+    'plan_cross_engine_sql': 'airsql.planner.cross_engine',
+    'plan_execution': 'airsql.planner.cross_engine',
+}
+
 __all__ = [
     'DEFAULT_BOUNDED_LOCAL_MAX_ROWS',
     'DEFAULT_ENGINE_CAPABILITIES',
@@ -97,6 +185,7 @@ __all__ = [
     'TRANSFER_ROUTE_PROFILES',
     'VALID_FEATURES',
     'AirflowConnectionFactResolver',
+    'AmbiguousSourceBindingError',
     'ApprovalStatus',
     'ApprovalToken',
     'ApprovalVerification',
@@ -106,7 +195,14 @@ __all__ = [
     'CapabilityState',
     'ComponentDiff',
     'ConnectorCapabilities',
+    'CrossEnginePlanError',
+    'CrossEnginePlanRequest',
     'DefinitionIdentity',
+    'DestinationWritePlan',
+    'DialectCategory',
+    'DialectDivergence',
+    'DialectGuardResult',
+    'DialectTranslationPolicy',
     'DirectArrowReadiness',
     'EffectiveCapabilities',
     'EngineCapabilities',
@@ -122,23 +218,41 @@ __all__ = [
     'FederationMapping',
     'FederationMechanism',
     'MovementMode',
+    'OptimizationMetrics',
+    'PlacementKind',
     'PlanComparison',
     'PlanComponent',
+    'PlanDependencies',
     'PlannerPolicy',
+    'PredicateDecision',
+    'PushdownOptions',
+    'PushdownRejectionCode',
+    'QueryOptimizationPlan',
     'RejectionCode',
     'RejectionReason',
     'RelationKind',
+    'RemoteCostEstimate',
+    'RemoteCostEstimator',
     'RemoteFactResolver',
     'RouteCostProfile',
     'RunFreshnessIdentity',
+    'SQLExecutionPlan',
     'SensitiveParameterPolicy',
+    'SourceBindingPlan',
+    'SourceCostEstimate',
+    'SourceOptimizationPlan',
     'StagingRoute',
     'StaleApprovalError',
+    'StaticCostSummary',
     'StrategyCandidateEvaluation',
+    'TableStatistics',
     'TransferRouteKind',
     'TransferRoutingDecision',
     'TransferRoutingError',
     'TransferRoutingRequest',
+    'TranslationStatus',
+    'UnboundSourceError',
+    'UnprovenDialectTranslationError',
     'WriteModeKind',
     'canonical_json',
     'canonicalize_plan_value',
@@ -146,17 +260,25 @@ __all__ = [
     'compare_plan_fingerprints',
     'compute_definition_identity',
     'create_approval_token',
+    'default_cross_engine_policy',
     'default_operator_routing_policy',
     'describe_connection',
     'describe_direct_arrow_readiness',
     'describe_table_capabilities',
+    'estimate_plan_cost',
     'evaluate_execution_plan',
+    'explain',
     'fingerprint_execution_plan',
     'fingerprint_from_definition',
     'get_engine_capabilities',
     'get_transfer_route_profiles',
+    'guard_dialect_translation',
+    'guard_predicate_translation',
     'normalize_region',
     'normalize_semantic_sql',
+    'optimize_query_pushdown',
+    'plan_cross_engine_sql',
+    'plan_execution',
     'plan_transfer_execution',
     'redact_secrets',
     'resolve_remote_facts',
@@ -165,3 +287,16 @@ __all__ = [
     'verify_approval_token',
     'write_mode_kind',
 ]
+
+
+def __getattr__(name: str) -> Any:  # noqa: ANN401
+    module_path = _LAZY_EXPORTS.get(name)
+    if module_path is None:
+        raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+    value = getattr(import_module(module_path), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
