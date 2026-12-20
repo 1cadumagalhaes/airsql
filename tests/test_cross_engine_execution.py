@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import math
 import socket
+import sqlite3
 import subprocess
 import sys
 from collections import defaultdict
@@ -1748,21 +1749,152 @@ def _reference_join(
     return sorted(out, key=lambda item: tuple((x is None, str(x)) for x in item))
 
 
-def _materialized_join_via_staging(
-    left: list[dict[str, Any]],
-    right: list[dict[str, Any]],
-    *,
-    projected_left: tuple[str, ...],
-    how: str,
-) -> list[tuple[Any, ...]]:
-    staged = [{col: row[col] for col in projected_left} for row in left]
-    return _reference_join(
-        staged, right, left_key='id', right_key='customer_id', how=how
+def _quote_sqlite_table(table_name: str) -> str:
+    return '.'.join(
+        f'"{part.replace(chr(34), chr(34) * 2)}"' for part in table_name.split('.')
     )
 
 
+class _SQLiteBackend:
+    """In-memory SQLite backend that executes real SQL for offline parity tests."""
+
+    dialect = 'postgres'
+
+    def __init__(
+        self,
+        conn_id: str,
+        conn: sqlite3.Connection,
+        schemas: dict[str, dict[str, str]],
+    ) -> None:
+        self.conn_id = conn_id
+        self.conn = conn
+        self.schemas = schemas
+
+    def get_table_schema(self, table: Table) -> dict[str, str]:
+        return dict(self.schemas[table.table_name])
+
+    def execute_sql_to_table(
+        self,
+        query: str,
+        destination: Table,
+        mode: modes.WriteMode,
+        **kwargs: Any,
+    ) -> modes.OperationSummary:
+        _ = (mode, kwargs)
+        quoted_dst = _quote_sqlite_table(destination.table_name)
+        self.conn.execute(f'DROP TABLE IF EXISTS {quoted_dst}')
+        self.conn.execute(f'CREATE TABLE {quoted_dst} AS {query}')
+        row_count = self.conn.execute(
+            f'SELECT COUNT(*) FROM {quoted_dst}'  # noqa: S608
+        ).fetchone()[0]
+        return modes.OperationSummary(
+            'execute_sql_to_table',
+            0,
+            int(row_count),
+            0,
+            0.0,
+            None,
+            self.dialect,
+            dry_run=False,
+        )
+
+    def drop_table(self, table: Table) -> None:
+        self.conn.execute(
+            f'DROP TABLE IF EXISTS {_quote_sqlite_table(table.table_name)}'
+        )
+
+
+def _make_sqlite_cross_conn_write(
+    extract_calls: list[dict[str, Any]],
+) -> Any:
+    def _sqlite_cross_conn_write(
+        src_backend: Any,
+        dst_backend: Any,
+        extract_sql: str,
+        staging_table: Table,
+        mode: modes.WriteMode,
+        *,
+        options: Any = None,
+        params: Any = None,
+        log: Any = None,
+    ) -> Any:
+        _ = (mode, options, params, log)
+        cursor = src_backend.conn.execute(extract_sql)
+        col_names = [desc[0] for desc in (cursor.description or ())]
+        rows = cursor.fetchall()
+        quoted_stage = _quote_sqlite_table(staging_table.table_name)
+        cols_ddl = ', '.join(
+            f'"{col.replace(chr(34), chr(34) * 2)}"' for col in col_names
+        )
+        dst_backend.conn.execute(f'DROP TABLE IF EXISTS {quoted_stage}')
+        dst_backend.conn.execute(f'CREATE TABLE {quoted_stage} ({cols_ddl})')
+        if rows:
+            placeholders = ', '.join('?' for _ in col_names)
+            dst_backend.conn.executemany(
+                f'INSERT INTO {quoted_stage} VALUES ({placeholders})',  # noqa: S608
+                rows,
+            )
+        extract_calls.append({
+            'src_conn': src_backend.conn_id,
+            'dst_conn': dst_backend.conn_id,
+            'sql': extract_sql,
+            'table': staging_table.table_name,
+            'rows_loaded': len(rows),
+        })
+        return SimpleNamespace(
+            operation_type='cross_conn_write',
+            rows_extracted=len(rows),
+            rows_loaded=len(rows),
+            rows_skipped=0,
+            duration_seconds=0.0,
+            file_size_mb=None,
+            format_used=dst_backend.dialect,
+            dry_run=False,
+            bytes_processed=0,
+        )
+
+    return _sqlite_cross_conn_write
+
+
+def _seed_sqlite_parity_dbs(
+    left_rows: list[dict[str, Any]],
+    right_rows: list[dict[str, Any]],
+) -> tuple[sqlite3.Connection, sqlite3.Connection]:
+    src_db = sqlite3.connect(':memory:')
+    dst_db = sqlite3.connect(':memory:')
+    src_db.execute("ATTACH DATABASE ':memory:' AS public")
+    dst_db.execute("ATTACH DATABASE ':memory:' AS public")
+    src_db.execute(
+        'CREATE TABLE public.customers (id INTEGER, name TEXT, secret_note TEXT)'
+    )
+    dst_db.execute('CREATE TABLE public.orders (customer_id INTEGER, amount INTEGER)')
+    if left_rows:
+        src_db.executemany(
+            'INSERT INTO public.customers (id, name, secret_note) VALUES (?, ?, ?)',
+            [(r['id'], r['name'], r['secret_note']) for r in left_rows],
+        )
+    if right_rows:
+        dst_db.executemany(
+            'INSERT INTO public.orders (customer_id, amount) VALUES (?, ?)',
+            [(r['customer_id'], r['amount']) for r in right_rows],
+        )
+    return src_db, dst_db
+
+
+_PARITY_JOIN_SQL = {
+    'inner': (
+        'SELECT c.id, c.name, o.amount '
+        'FROM customers c INNER JOIN orders o ON c.id = o.customer_id'
+    ),
+    'left': (
+        'SELECT c.id, c.name, o.amount '
+        'FROM customers c LEFT JOIN orders o ON c.id = o.customer_id'
+    ),
+}
+
+
 @pytest.mark.parametrize(
-    ('how', 'left_rows', 'right_rows'),
+    ('how', 'left_rows', 'right_rows', 'expected_rows'),
     [
         (
             'inner',
@@ -1778,6 +1910,13 @@ def _materialized_join_via_staging(
                 {'customer_id': None, 'amount': 99},
                 {'customer_id': 2, 'amount': None},
             ],
+            [
+                (1, 'alice', 10),
+                (1, 'alice', 20),
+                (1, 'alice_dup', 10),
+                (1, 'alice_dup', 20),
+                (2, None, None),
+            ],
         ),
         (
             'left',
@@ -1790,24 +1929,113 @@ def _materialized_join_via_staging(
                 {'customer_id': 1, 'amount': 50},
                 {'customer_id': None, 'amount': 99},
             ],
+            [
+                (1, 'alice', 50),
+                (3, 'unmatched', None),
+                (None, 'null_key', None),
+            ],
         ),
-        ('inner', [], [{'customer_id': 1, 'amount': 10}]),
-        ('left', [{'id': 1, 'name': 'alice', 'secret_note': 'x'}], []),
-        ('left', [], []),
+        ('inner', [], [{'customer_id': 1, 'amount': 10}], []),
+        (
+            'left',
+            [{'id': 1, 'name': 'alice', 'secret_note': 'x'}],
+            [],
+            [(1, 'alice', None)],
+        ),
+        ('left', [], [], []),
     ],
 )
 def test_reference_join_row_for_row_equivalence(
+    monkeypatch: pytest.MonkeyPatch,
     how: str,
     left_rows: list[dict[str, Any]],
     right_rows: list[dict[str, Any]],
+    expected_rows: list[tuple[Any, ...]],
 ) -> None:
-    expected = _reference_join(
-        left_rows, right_rows, left_key='id', right_key='customer_id', how=how
-    )
-    actual = _materialized_join_via_staging(
-        left_rows, right_rows, projected_left=('id', 'name'), how=how
-    )
-    assert actual == expected
+    src_db, dst_db = _seed_sqlite_parity_dbs(left_rows, right_rows)
+    try:
+        extract_calls: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            'airsql._cross_conn.execute_cross_connection_write',
+            _make_sqlite_cross_conn_write(extract_calls),
+        )
+        src_backend = _SQLiteBackend(
+            'pg_src',
+            src_db,
+            {
+                'public.customers': {
+                    'id': 'bigint',
+                    'name': 'text',
+                    'secret_note': 'text',
+                }
+            },
+        )
+        dst_backend = _SQLiteBackend(
+            'pg_dst',
+            dst_db,
+            {
+                'public.orders': {
+                    'customer_id': 'bigint',
+                    'amount': 'bigint',
+                }
+            },
+        )
+        backends = {'pg_src': src_backend, 'pg_dst': dst_backend}
+        result = execute_cross_engine_materialization(
+            sql=_PARITY_JOIN_SQL[how],
+            sources={
+                'customers': Table(
+                    conn_id='pg_src', table_name='public.customers', db_type='postgres'
+                ),
+                'orders': Table(
+                    conn_id='pg_dst', table_name='public.orders', db_type='postgres'
+                ),
+            },
+            destination=Table(
+                conn_id='pg_dst',
+                table_name='public.customer_orders_out',
+                db_type='postgres',
+            ),
+            execution_engine=PG_DST_CAPS,
+            mode=modes.Replace(),
+            context=_task_ctx(task_id=f'xjoin_ref_{how}'),
+            authored_dialect='postgres',
+            execution_dialect='postgres',
+            planner_policy=BOUNDED_ALLOW_POLICY,
+            source_schemas={
+                'customers': {'id': 'bigint', 'name': 'text', 'secret_note': 'text'},
+                'orders': {'customer_id': 'bigint', 'amount': 'bigint'},
+            },
+            endpoint_capabilities={'pg_src': PG_SRC_CAPS, 'pg_dst': PG_DST_CAPS},
+            backend_resolver=backends.__getitem__,
+            durable=False,
+            task_id=f'xjoin_ref_{how}',
+        )
+
+        assert len(extract_calls) == 1
+        assert 'secret_note' not in extract_calls[0]['sql'].lower()
+        assert [s.binding_name for s in result.staged_sources] == ['customers']
+
+        staged_name = result.staged_sources[0].staging_table.table_name.split('.')[-1]
+        remaining_stage = dst_db.execute(
+            "SELECT name FROM public.sqlite_master WHERE type = 'table' AND name = ?",
+            (staged_name,),
+        ).fetchall()
+        assert remaining_stage == []
+
+        actual = sorted(
+            dst_db.execute(
+                'SELECT id, name, amount FROM public.customer_orders_out'
+            ).fetchall(),
+            key=lambda item: tuple((x is None, str(x)) for x in item),
+        )
+        assert actual == expected_rows
+        assert actual == _reference_join(
+            left_rows, right_rows, left_key='id', right_key='customer_id', how=how
+        )
+    finally:
+        src_db.close()
+        dst_db.close()
 
 
 # ---------------------------------------------------------------------------
