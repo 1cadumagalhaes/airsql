@@ -5,9 +5,10 @@ from typing import Any, Literal
 
 from airflow.sdk import Asset
 from airflow.sdk.bases.hook import BaseHook
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from airsql.enums import PartitionType, PostgresPartitionType
+from airsql.schema import SchemaContract
 
 try:
     from airflow.sdk.exceptions import AirflowException
@@ -103,11 +104,32 @@ class Table(BaseModel):
         None,
         description='Optional explicit dialect override',
     )
+    schema_contract: SchemaContract | None = Field(
+        default=None,
+        description='Optional schema contract enforced before materialization',
+    )
+
+    @field_validator('temp_schema')
+    @classmethod
+    def _validate_temp_schema(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        if not value.strip():
+            raise ValueError('temp_schema must not be empty or whitespace-only')
+        if value != value.strip():
+            raise ValueError('temp_schema must not have leading or trailing whitespace')
+        if '.' in value:
+            raise ValueError('temp_schema must not contain dots')
+        return value
 
     def __str__(self) -> str:
         """Return pure SQL-formatted table reference without I/O."""
         if self.project:
             return f'`{self.bigquery_table_id()}`'
+        if self.temporary and self.temporary_mode == 'session':
+            return self.table_name.split('.', 1)[-1]
+        if self.temporary and self.temp_schema and self.temporary_mode == 'schema':
+            return f'{self.temp_schema}.{self.table_name.split(".", 1)[-1]}'
         return self.table_name
 
     def __repr__(self) -> str:
