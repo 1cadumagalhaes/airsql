@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Protocol, cast
 from uuid import uuid4
 
 from airflow.providers.common.sql.operators.sql import (
@@ -20,6 +20,16 @@ from airflow.sdk.definitions._internal.types import SET_DURING_EXECUTION
 from airsql import modes
 from airsql._extras import require_module
 from airsql._lineage import build_openlineage_facets
+from airsql._recovery import (
+    TaskStateCheckpointStore,
+    build_bigquery_job_trigger,
+    build_deterministic_job_id,
+    compute_operation_fingerprint,
+    extract_task_identity,
+    remaining_timeout,
+    resolve_deadline_utc,
+    resolve_timeout_seconds,
+)
 from airsql.backends import Backend, resolve_backend
 from airsql.definition import (
     CallableSQL,
@@ -38,15 +48,36 @@ from airsql.file import File, render_sql_template
 from airsql.table import Table
 
 if TYPE_CHECKING:
+    from datetime import datetime, timedelta
+
     import pandas as pd
     from airflow.sdk import Context
 
+    from airsql.backends.bigquery import BigQueryJobHandle, BigQuerySubmitOptions
+
 try:
-    from airflow.sdk.exceptions import AirflowException
+    from airflow.sdk.exceptions import (
+        AirflowException as _AirflowException,
+    )
+    from airflow.sdk.exceptions import (
+        AirflowTaskTimeout as _AirflowTaskTimeout,
+    )
+    from airflow.sdk.exceptions import (
+        TaskDeferred as _TaskDeferred,
+    )
 except ImportError:
+    _ERR_CLS: type[Exception] = RuntimeError
+    _TIMEOUT_CLS: type[Exception] = TimeoutError
+
+    class _FallbackTaskDeferredError(BaseException):
+        """Placeholder when Airflow TaskDeferred is unavailable."""
+
+    _DEFERRED_CLS: type[BaseException] = _FallbackTaskDeferredError
     _CONN_ERRORS: tuple[type[Exception], ...] = (RuntimeError, OSError, LookupError)
 else:
-    _ERR_CLS = AirflowException
+    _ERR_CLS = _AirflowException
+    _TIMEOUT_CLS = _AirflowTaskTimeout
+    _DEFERRED_CLS = _TaskDeferred
     _CONN_ERRORS = (_ERR_CLS, RuntimeError, OSError, LookupError)
 
 _BQ_CONN_TYPES = frozenset({'google_cloud_platform', 'gcpbigquery', 'bigquery'})
@@ -217,6 +248,674 @@ def _render_sql(
     _render_where_and_mode(op, render_fn)
     if isinstance(op, SQLCheckOperator):
         _render_check_fields(op, render_fn)
+
+
+def _is_bigquery_backend(backend: object) -> bool:
+    return getattr(backend, 'dialect', None) == 'bigquery'
+
+
+def _bq_types() -> tuple[type[Any], type[Any]]:
+    from airsql.backends.bigquery import (  # noqa: PLC0415
+        BigQueryJobHandle,
+        BigQuerySubmitOptions,
+    )
+
+    return BigQueryJobHandle, BigQuerySubmitOptions
+
+
+def _compute_deadline_iso(
+    op: object,
+    context: Mapping[str, Any],
+    *,
+    conn_id: str,
+    job_timeout_ms: int | None,
+    durable: bool,
+    phase_key: str = 'main',
+    prior_cp: object | None = None,
+) -> tuple['datetime | None', str | None]:
+    timeout_s = resolve_timeout_seconds(
+        execution_timeout=getattr(op, 'execution_timeout', None),
+        job_timeout_ms=job_timeout_ms,
+    )
+    cp: Any = prior_cp
+    if cp is None:
+        loaded = TaskStateCheckpointStore(context, durable=durable).load(phase_key)
+        if loaded is not None and (loaded.conn_id is None or loaded.conn_id == conn_id):
+            cp = loaded
+    deadline_dt = resolve_deadline_utc(timeout_seconds=timeout_s, checkpoint=cp)
+    return deadline_dt, deadline_dt.isoformat() if deadline_dt is not None else None
+
+
+def _check_deadline_or_cancel(
+    backend: Any,  # noqa: ANN401
+    handle: 'BigQueryJobHandle',
+    deadline_dt: 'datetime | None',
+    *,
+    context: Mapping[str, Any],
+    durable: bool,
+    cancel_on_kill: bool,
+    label: str,
+) -> 'timedelta | None':
+    remaining = remaining_timeout(deadline_dt)
+    if remaining is not None and remaining.total_seconds() <= 0:
+        if cancel_on_kill:
+            try:
+                backend.cancel_job(
+                    handle.job_id,
+                    project_id=handle.project_id,
+                    location=handle.location,
+                )
+            except Exception as exc:  # noqa: BLE001
+                _logger.warning(
+                    'Failed to cancel timed-out BigQuery job %s: %s',
+                    handle.job_id,
+                    exc,
+                )
+        backend.mark_checkpoint_phase(
+            handle, context=context, durable=durable, phase='failed'
+        )
+        raise _TIMEOUT_CLS(f'BigQuery {label} job {handle.job_id} timed out.')
+    return remaining
+
+
+def _defer_bq_job(
+    op: BaseOperator,
+    backend: Any,  # noqa: ANN401
+    handle: 'BigQueryJobHandle',
+    *,
+    context: Mapping[str, Any],
+    durable: bool,
+    poll_interval: float,
+    cancel_on_kill: bool,
+    extra_state: Mapping[str, Any] | None = None,
+) -> NoReturn:
+    deadline_dt = resolve_deadline_utc(deadline_iso=handle.deadline_iso)
+    remaining = _check_deadline_or_cancel(
+        backend,
+        handle,
+        deadline_dt,
+        context=context,
+        durable=durable,
+        cancel_on_kill=cancel_on_kill,
+        label=handle.operation,
+    )
+    deferred_state = {**handle.to_deferred_dict(), **dict(extra_state or {})}
+    backend.mark_checkpoint_phase(
+        handle, context=context, durable=durable, phase='deferred'
+    )
+    op.defer(
+        trigger=build_bigquery_job_trigger(
+            conn_id=handle.conn_id,
+            job_id=handle.job_id,
+            project_id=handle.project_id,
+            location=handle.location,
+            poll_interval=poll_interval,
+            cancel_on_kill=cancel_on_kill,
+        ),
+        method_name='execute_complete',
+        kwargs={'deferred_state': deferred_state},
+        timeout=remaining,
+    )
+
+
+def _handle_from_checkpoint(
+    cp: Any,  # noqa: ANN401
+    fallback_conn_id: str | None,
+) -> 'BigQueryJobHandle':
+    handle_cls, _ = _bq_types()
+    meta = dict(cp.metadata or {})
+    return handle_cls(
+        job_id=cp.job_id,
+        project_id=cp.project_id or '',
+        location=cp.location or '',
+        conn_id=cp.conn_id or fallback_conn_id or '',
+        operation=cp.operation,
+        state='active',
+        destination_table_id=meta.get('destination_table_id'),
+        claimed_table_created=meta.get('claimed_table_created'),
+        has_dml_metrics=bool(meta.get('has_dml_metrics', True)),
+        rows_input=int(meta.get('rows_input', 0) or 0),
+        format_used=str(meta.get('format_used') or 'sql'),
+        reattached=True,
+        checkpoint_phase_key=cp.phase_key,
+        checkpoint_generation=cp.generation,
+        checkpoint_fingerprint=cp.fingerprint,
+        deadline_iso=cp.deadline_iso,
+    )
+
+
+def _mark_handle_failed_safe(
+    handle: 'BigQueryJobHandle | None',
+    state: Mapping[str, Any],
+    context: Mapping[str, Any],
+    *,
+    conn_id: str | None,
+    durable: bool,
+) -> None:
+    if handle is None:
+        return
+    fail_conn = state.get('conn_id') or handle.conn_id or conn_id
+    if not isinstance(fail_conn, str) or not fail_conn:
+        return
+    try:
+        bk = resolve_backend(fail_conn, location=handle.location or None)
+        if _is_bigquery_backend(bk):
+            cast('Any', bk).mark_checkpoint_phase(
+                handle, context=context, durable=durable, phase='failed'
+            )
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning(
+            'Failed to mark BigQuery checkpoint failed for %s: %s',
+            handle.job_id,
+            exc,
+        )
+
+
+def _recover_bq_handle(
+    context: Mapping[str, Any],
+    event: Mapping[str, Any] | None,
+    *,
+    deferred_state: Mapping[str, Any] | None,
+    conn_id: str | None,
+    durable: bool,
+    phase_key: str = 'main',
+) -> tuple['BigQueryJobHandle', dict[str, Any]]:
+    handle_cls, _ = _bq_types()
+    state: dict[str, Any] = dict(deferred_state) if deferred_state is not None else {}
+    handle: BigQueryJobHandle | None = None
+    if state:
+        handle = handle_cls.from_deferred_dict(state)
+    elif (
+        cp := TaskStateCheckpointStore(context, durable=durable).load(phase_key)
+    ) is not None:
+        handle = _handle_from_checkpoint(cp, conn_id)
+        state = dict(handle.to_deferred_dict())
+    if not event:
+        _mark_handle_failed_safe(
+            handle, state, context, conn_id=conn_id, durable=durable
+        )
+        raise _ERR_CLS('BigQuery trigger returned no event.')
+    if event.get('status') == 'error':
+        _mark_handle_failed_safe(
+            handle, state, context, conn_id=conn_id, durable=durable
+        )
+        raise _ERR_CLS(str(event.get('message', 'BigQuery trigger failed')))
+    if handle is None:
+        raise _ERR_CLS('BigQuery trigger event is missing deferred handle state.')
+    ev_job_id = event.get('job_id')
+    job_id = (
+        str(ev_job_id) if isinstance(ev_job_id, str) and ev_job_id else handle.job_id
+    )
+    if not job_id:
+        _mark_handle_failed_safe(
+            handle, state, context, conn_id=conn_id, durable=durable
+        )
+        raise _ERR_CLS('BigQuery trigger event is missing job_id.')
+    ev_proj = event.get('project_id')
+    ev_loc = event.get('location')
+    proj = handle.project_id or (ev_proj if isinstance(ev_proj, str) else '')
+    loc = handle.location or (ev_loc if isinstance(ev_loc, str) else '')
+    if job_id != handle.job_id or proj != handle.project_id or loc != handle.location:
+        handle = replace(handle, job_id=job_id, project_id=proj, location=loc)
+    return handle, state
+
+
+def _make_job_tracker(op: Any) -> Callable[[str, str, str], None]:  # noqa: ANN401
+    def _track(job_id: str, project_id: str, location: str) -> None:
+        op._active_bq_job = (job_id, project_id, location)
+
+    return _track
+
+
+def _cancel_active_bq_job(
+    op: object,
+    conn_id: str | None,
+    *,
+    cancel_on_kill: bool,
+    location: str | None = None,
+) -> None:
+    active = getattr(op, '_active_bq_job', None)
+    if not cancel_on_kill or active is None or not conn_id:
+        return
+    job_id, project_id, job_loc = active
+    try:
+        bk = resolve_backend(conn_id, location=job_loc or location)
+        if _is_bigquery_backend(bk):
+            cast('Any', bk).cancel_job(
+                job_id,
+                project_id=project_id,
+                location=job_loc,
+            )
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning('Failed to cancel BigQuery job %s on kill: %s', job_id, exc)
+
+
+def _make_submit_opts(
+    op: Any,  # noqa: ANN401
+    *,
+    context: Mapping[str, Any],
+    durable: bool,
+    deferrable: bool,
+    deadline_iso: str | None,
+    params: Mapping[str, Any] | None = None,
+    phase_key: str = 'main',
+    on_table_created: Callable[[], None] | None = None,
+    location: str | None = None,
+    project: str | None = None,
+) -> 'BigQuerySubmitOptions':
+    _, opts_cls = _bq_types()
+    return opts_cls(
+        params=params,
+        context=context,
+        durable=durable,
+        deadline_iso=deadline_iso,
+        target_phase='deferred' if deferrable else 'submitted',
+        phase_key=phase_key,
+        on_table_created=on_table_created,
+        location=location,
+        project=project,
+        on_job_submitted=_make_job_tracker(op),
+    )
+
+
+def _temp_extra_state(
+    exec_dst: Table,
+    *,
+    is_temp: bool,
+    existed_before: bool,
+    created_by_us: bool,
+) -> dict[str, Any]:
+    return {
+        'exec_table_name': exec_dst.table_name,
+        'exec_project': exec_dst.project,
+        'exec_location': exec_dst.location,
+        'is_temp': is_temp,
+        'existed_before': existed_before,
+        'created_by_us': created_by_us,
+        'temporary_mode': exec_dst.temporary_mode,
+    }
+
+
+def _resolve_backend_for_cleanup(
+    backend: Any,  # noqa: ANN401
+    fallback_conn_id: str | None,
+    state: Mapping[str, Any],
+    location: str | None,
+) -> tuple[Any, str | None]:
+    raw_conn = state.get('conn_id') or fallback_conn_id
+    conn_id = raw_conn if isinstance(raw_conn, str) and raw_conn else None
+    if backend is not None:
+        return backend, conn_id
+    if not conn_id:
+        return None, None
+    try:
+        resolved = resolve_backend(conn_id, location=location)
+    except Exception:  # noqa: BLE001
+        return None, conn_id
+    return resolved if _is_bigquery_backend(resolved) else None, conn_id
+
+
+def _coerce_temporary_mode(raw: object) -> Literal['schema', 'session']:
+    return 'session' if raw == 'session' else 'schema'
+
+
+def _cleanup_deferred_temp(
+    log: _WarnLogger,
+    backend: Any,  # noqa: ANN401
+    fallback_conn_id: str | None,
+    handle: 'BigQueryJobHandle | None',
+    state: Mapping[str, Any],
+) -> None:
+    if not (
+        state.get('is_temp')
+        and state.get('created_by_us')
+        and not state.get('existed_before')
+        and state.get('exec_table_name')
+    ):
+        return
+    loc_val = state.get('exec_location') or (
+        handle.location if handle is not None else state.get('location')
+    )
+    loc = loc_val if isinstance(loc_val, str) and loc_val else None
+    bk, conn_id = _resolve_backend_for_cleanup(backend, fallback_conn_id, state, loc)
+    if bk is None or not conn_id:
+        return
+    proj_val = state.get('exec_project')
+    temp_mode = _coerce_temporary_mode(state.get('temporary_mode'))
+    temp_tbl = Table(
+        conn_id=conn_id,
+        table_name=str(state['exec_table_name']),
+        project=proj_val if isinstance(proj_val, str) else None,
+        location=loc,
+        temporary=True,
+        temporary_mode=temp_mode,
+        db_type='bigquery',
+    )
+    _safe_drop_temp(
+        log,
+        bk,
+        temp_tbl,
+        dry_run=False,
+        created_by_us=True,
+        existed_before=False,
+    )
+
+
+def _cleanup_claimed_shell_best_effort(
+    backend: Any,  # noqa: ANN401
+    fallback_conn_id: str | None,
+    handle: 'BigQueryJobHandle | None',
+    state: Mapping[str, Any],
+) -> None:
+    dest_tid = (
+        handle.destination_table_id
+        if handle is not None and handle.destination_table_id
+        else state.get('destination_table_id')
+    )
+    created_iso = (
+        handle.claimed_table_created
+        if handle is not None and handle.claimed_table_created
+        else state.get('claimed_table_created')
+    )
+    if not isinstance(dest_tid, str) or not isinstance(created_iso, str):
+        return
+    loc_val = handle.location if handle is not None else state.get('location')
+    proj_val = handle.project_id if handle is not None else state.get('project_id')
+    loc = loc_val if isinstance(loc_val, str) and loc_val else None
+    proj = proj_val if isinstance(proj_val, str) and proj_val else None
+    bk, _ = _resolve_backend_for_cleanup(backend, fallback_conn_id, state, loc)
+    if bk is None:
+        return
+    try:
+        bk.cleanup_claimed_shell_by_created(
+            dest_tid, created_iso, location=loc, project=proj
+        )
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning(
+            'Failed to clean up claimed BigQuery shell %s: %s', dest_tid, exc
+        )
+
+
+def _safe_drop_stage_table(
+    log: _WarnLogger,
+    backend: Any,  # noqa: ANN401
+    stage_table_id: str | None,
+    *,
+    location: str | None = None,
+    project: str | None = None,
+) -> None:
+    if not stage_table_id or backend is None:
+        return
+    try:
+        cl, _ = backend._read_ctx(location=location, project=project)
+        cl.delete_table(stage_table_id, not_found_ok=True)
+    except Exception as exc:
+        log.warning(
+            'Failed to drop BigQuery staging table %s: %s',
+            stage_table_id,
+            exc,
+            exc_info=True,
+        )
+
+
+def _extract_stage_columns(
+    backend: Any,  # noqa: ANN401
+    handle: 'BigQueryJobHandle',
+    state: Mapping[str, Any],
+    job: object = None,
+) -> list[str]:
+    resolved = job
+    if resolved is None:
+        try:
+            resolved = backend.get_job(
+                handle.job_id,
+                project_id=handle.project_id,
+                location=handle.location,
+            )
+        except Exception:  # noqa: BLE001
+            resolved = None
+    schema = getattr(resolved, 'schema', None) if resolved is not None else None
+    if schema:
+        names = [str(f.name) for f in schema if getattr(f, 'name', None)]
+        if names:
+            return names
+    raw_cols = state.get('stage_columns')
+    if isinstance(raw_cols, list):
+        return [str(c) for c in raw_cols]
+    return []
+
+
+def _use_staged_df_mode(
+    backend: Any,  # noqa: ANN401
+    mode: modes.WriteMode,
+    target: Table,
+    *,
+    context: Mapping[str, Any],
+    durable: bool,
+) -> bool:
+    if isinstance(mode, modes.Merge):
+        return True
+    if isinstance(mode, modes.DeleteInsert):
+        store = TaskStateCheckpointStore(context, durable=durable)
+        has_main = store.load('main') is not None
+        has_stage = (
+            store.load('stage_load') is not None or store.load('stage_dml') is not None
+        )
+        if has_stage:
+            return True
+        if not has_main and backend.table_exists(target):
+            return True
+    return False
+
+
+def _build_stage_table_id(
+    backend: Any,  # noqa: ANN401
+    target: Table,
+    *,
+    context: Mapping[str, Any],
+    durable: bool,
+    df: 'pd.DataFrame',
+) -> str:
+    _, tid, _ = backend._ctx(target)
+    store = TaskStateCheckpointStore(context, durable=durable)
+    identity = extract_task_identity(context) if store.is_active else None
+    if identity is not None:
+        fp = compute_operation_fingerprint(
+            'stage',
+            tid,
+            [(str(c), str(dt)) for c, dt in zip(df.columns, df.dtypes, strict=False)],
+            len(df),
+            df.to_json(
+                orient='split',
+                date_format='iso',
+                double_precision=15,
+                default_handler=str,
+            ),
+        )
+        raw_id = build_deterministic_job_id(
+            identity, operation='stage', fingerprint=fp, phase_key='stage_load'
+        )
+        return f'{tid}_tmp_{raw_id.rsplit("_", 1)[0][-12:]}'
+    return f'{tid}_tmp_{uuid4().hex[:12]}'
+
+
+def _raise_if_handle_failed_state(handle: 'BigQueryJobHandle') -> None:
+    if handle.state == 'failed':
+        raise _ERR_CLS(f'BigQuery {handle.operation} job {handle.job_id} failed')
+
+
+def _require_conn_id(conn_id: str | None, op: object) -> str:
+    if not conn_id:
+        raise ValueError(f'source_conn is required for {type(op).__name__}.')
+    return conn_id
+
+
+def _finalize_sql_outcome(
+    backend: Any,  # noqa: ANN401
+    handle: 'BigQueryJobHandle',
+    *,
+    context: Mapping[str, Any],
+    durable: bool,
+    job: object = None,
+    timeout: float | None = None,
+) -> modes.OperationSummary:
+    try:
+        summary = backend.finalize_sql_job(handle, job=job, timeout=timeout)
+        _raise_if_handle_failed_state(handle)
+    except Exception:
+        backend.mark_checkpoint_phase(
+            handle, context=context, durable=durable, phase='failed'
+        )
+        raise
+    backend.mark_checkpoint_phase(
+        handle, context=context, durable=durable, phase='completed'
+    )
+    return summary
+
+
+def _finalize_load_outcome(
+    backend: Any,  # noqa: ANN401
+    handle: 'BigQueryJobHandle',
+    *,
+    context: Mapping[str, Any],
+    durable: bool,
+    job: object = None,
+    timeout: float | None = None,
+) -> modes.OperationSummary:
+    try:
+        summary = backend.finalize_load_dataframe(handle, job=job, timeout=timeout)
+        _raise_if_handle_failed_state(handle)
+    except Exception:
+        backend.mark_checkpoint_phase(
+            handle, context=context, durable=durable, phase='failed'
+        )
+        raise
+    backend.mark_checkpoint_phase(
+        handle, context=context, durable=durable, phase='completed'
+    )
+    return summary
+
+
+def _raise_if_failed_read(
+    backend: Any,  # noqa: ANN401
+    handle: 'BigQueryJobHandle',
+    job: object = None,
+) -> None:
+    if handle.state != 'failed':
+        return
+    resolved = job
+    if resolved is None:
+        resolved = backend.get_job(
+            handle.job_id,
+            project_id=handle.project_id,
+            location=handle.location,
+        )
+    err = getattr(resolved, 'error_result', None)
+    raise _ERR_CLS(
+        f'BigQuery {handle.operation} job {handle.job_id} failed: {err}'
+        if err
+        else f'BigQuery {handle.operation} job {handle.job_id} failed'
+    )
+
+
+def _submit_or_defer_bq_read(
+    op: 'BaseSQLOperator',
+    bk: Any,  # noqa: ANN401
+    *,
+    operation: Literal['dataframe', 'records', 'scalar'],
+    context: Mapping[str, Any],
+    finalize_fn: Callable[[Any, 'BigQueryJobHandle', Any], Any],
+) -> Any:  # noqa: ANN401
+    if not op.source_conn:
+        raise ValueError(f'source_conn is required for {type(op).__name__}.')
+    _, deadline_iso = _compute_deadline_iso(
+        op,
+        context,
+        conn_id=op.source_conn,
+        job_timeout_ms=op.job_timeout_ms,
+        durable=op.durable,
+    )
+    opts = _make_submit_opts(
+        op,
+        context=context,
+        durable=op.durable,
+        deferrable=True,
+        deadline_iso=deadline_iso,
+        params=op.query_params,
+        location=op._effective_location(),
+    )
+    handle, job = bk.submit_read_query(op.sql, operation=operation, options=opts)
+    if handle.state == 'active':
+        _defer_bq_job(
+            op,
+            bk,
+            handle,
+            context=context,
+            durable=op.durable,
+            poll_interval=op.poll_interval,
+            cancel_on_kill=op.cancel_on_kill,
+            extra_state={'conn_id': op.source_conn},
+        )
+    try:
+        _raise_if_failed_read(bk, handle, job=job)
+        result = finalize_fn(bk, handle, job)
+    except Exception:
+        bk.mark_checkpoint_phase(
+            handle, context=context, durable=op.durable, phase='failed'
+        )
+        raise
+    bk.mark_checkpoint_phase(
+        handle, context=context, durable=op.durable, phase='completed'
+    )
+    return result
+
+
+def _resolve_read_complete(
+    op: 'BaseSQLOperator',
+    context: Mapping[str, Any],
+    event: Mapping[str, Any] | None,
+    *,
+    deferred_state: Mapping[str, Any] | None,
+    finalize_fn: Callable[[Any, 'BigQueryJobHandle', float | None], Any],
+) -> Any:  # noqa: ANN401
+    handle, state = _recover_bq_handle(
+        context,
+        event,
+        deferred_state=deferred_state,
+        conn_id=op.source_conn,
+        durable=op.durable,
+    )
+    conn_id = state.get('conn_id') or handle.conn_id or op.source_conn
+    if not conn_id:
+        raise ValueError(f'source_conn is required for {type(op).__name__}.')
+    bk = resolve_backend(
+        conn_id,
+        location=handle.location,
+        job_timeout_ms=op.job_timeout_ms,
+    )
+    deadline_dt = resolve_deadline_utc(deadline_iso=handle.deadline_iso)
+    remaining = _check_deadline_or_cancel(
+        bk,
+        handle,
+        deadline_dt,
+        context=context,
+        durable=op.durable,
+        cancel_on_kill=op.cancel_on_kill,
+        label=handle.operation,
+    )
+    timeout_s = remaining.total_seconds() if remaining is not None else None
+    try:
+        _raise_if_failed_read(bk, handle)
+        result = finalize_fn(bk, handle, timeout_s)
+    except Exception:
+        cast('Any', bk).mark_checkpoint_phase(
+            handle, context=context, durable=op.durable, phase='failed'
+        )
+        raise
+    cast('Any', bk).mark_checkpoint_phase(
+        handle, context=context, durable=op.durable, phase='completed'
+    )
+    return result
 
 
 def _resolve_exec_temp(
@@ -511,6 +1210,10 @@ class BaseSQLOperator(BaseOperator):
         sql_caller_dir: str | Path | None = None,
         _sql_provider: SQLProvider | None = None,
         _extra_input_containers: tuple[object, ...] = (),
+        deferrable: bool = False,
+        durable: bool = True,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         resolved_sql, provider, tv_copy = _init_sql_source(
@@ -546,6 +1249,11 @@ class BaseSQLOperator(BaseOperator):
         self.job_timeout_ms = job_timeout_ms
         self.priority = priority
         self.maximum_bytes_billed = maximum_bytes_billed
+        self.deferrable = deferrable
+        self.durable = durable
+        self.poll_interval = poll_interval
+        self.cancel_on_kill = cancel_on_kill
+        self._active_bq_job: tuple[str, str | None, str | None] | None = None
         self.dynamic_params = _attach_dyn(self, extra, dynamic_params)
         self._sql_provider: SQLProvider = provider
         self._extra_input_containers: tuple[object, ...] = extra_containers
@@ -627,6 +1335,17 @@ class BaseSQLOperator(BaseOperator):
         """Return OpenLineage facets from operator inlets and outlets."""
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
+    def on_kill(self) -> None:
+        """Cancel any active BigQuery job when the task is killed."""
+        out = getattr(self, 'output_table', None)
+        conn_id = self.source_conn or (out.conn_id if isinstance(out, Table) else None)
+        _cancel_active_bq_job(
+            self,
+            conn_id,
+            cancel_on_kill=self.cancel_on_kill,
+            location=self._effective_location(),
+        )
+
     def get_openlineage_facets_on_complete(
         self, task_instance: object = None
     ) -> object:
@@ -693,30 +1412,159 @@ class SQLToTableOperator(BaseSQLOperator):
             timestamp_column=timestamp_column,
         )
 
-    def execute(self, context: 'Context') -> str:
-        _resolve_exec_sql(self, context)
+    def _execute_deferrable_ddl(
+        self,
+        src: Backend,
+        context: 'Context',
+    ) -> str:
         if not self.source_conn:
             raise ValueError(f'source_conn is required for {self.__class__.__name__}.')
-        src, m, dry = (
-            self._resolve_conn_backend(self.source_conn),
-            self.mode,
-            self.is_dry_run,
+        _, deadline_iso = _compute_deadline_iso(
+            self,
+            context,
+            conn_id=self.source_conn,
+            job_timeout_ms=self.job_timeout_ms,
+            durable=self.durable,
         )
-        if isinstance(m, modes.ExecuteDDL) and self.output_table is None:
-            self.log.info(
-                src.execute_ddl(
-                    self.sql, dry_run=dry, params=self.query_params
-                ).to_log_summary()
+        opts = _make_submit_opts(
+            self,
+            context=context,
+            durable=self.durable,
+            deferrable=True,
+            deadline_iso=deadline_iso,
+            params=self.query_params,
+            location=self._effective_location(),
+        )
+        handle, job = cast('Any', src).submit_ddl(self.sql, options=opts)
+        if handle.state == 'active':
+            _defer_bq_job(
+                self,
+                src,
+                handle,
+                context=context,
+                durable=self.durable,
+                poll_interval=self.poll_interval,
+                cancel_on_kill=self.cancel_on_kill,
+                extra_state={'return_value': 'ddl', 'conn_id': self.source_conn},
             )
-            return 'ddl'
-        if self.output_table is None:
-            raise ValueError(f'output_table is required for {self.__class__.__name__}.')
-        dst, ts = self.output_table, self.timestamp_column
-        dst_bk = (
-            src
-            if self.source_conn == dst.conn_id
-            else self._resolve_conn_backend(dst.conn_id)
+        summary = _finalize_sql_outcome(
+            src, handle, context=context, durable=self.durable, job=job
         )
+        self.log.info(summary.to_log_summary())
+        return 'ddl'
+
+    def _execute_deferrable_write(
+        self,
+        src: Backend,
+        dst_bk: Backend,
+        dst: Table,
+        m: modes.WriteMode,
+        context: 'Context',
+    ) -> str:
+        if not self.source_conn:
+            raise ValueError(f'source_conn is required for {self.__class__.__name__}.')
+        exec_dst, is_temp, existed_before = _resolve_exec_temp(
+            dst_bk, dst, dry_run=False
+        )
+        created_by_us = False
+        deferred = False
+
+        def _mark_created() -> None:
+            nonlocal created_by_us
+            created_by_us = True
+
+        on_created = _mark_created if is_temp else None
+        try:
+            _, deadline_iso = _compute_deadline_iso(
+                self,
+                context,
+                conn_id=self.source_conn,
+                job_timeout_ms=self.job_timeout_ms,
+                durable=self.durable,
+            )
+            opts = _make_submit_opts(
+                self,
+                context=context,
+                durable=self.durable,
+                deferrable=True,
+                deadline_iso=deadline_iso,
+                params=self.query_params,
+                on_table_created=on_created,
+                location=self._effective_location(),
+            )
+            handle, job = cast('Any', src).submit_sql_to_table(
+                self.sql, exec_dst, m, options=opts
+            )
+            created_by_us = created_by_us or (
+                is_temp
+                and not existed_before
+                and handle.claimed_table_created is not None
+            )
+            if handle.state == 'active':
+                extra_state = {
+                    'return_value': str(dst),
+                    'conn_id': self.source_conn,
+                    **_temp_extra_state(
+                        exec_dst,
+                        is_temp=is_temp,
+                        existed_before=existed_before,
+                        created_by_us=created_by_us,
+                    ),
+                }
+                _defer_bq_job(
+                    self,
+                    src,
+                    handle,
+                    context=context,
+                    durable=self.durable,
+                    poll_interval=self.poll_interval,
+                    cancel_on_kill=self.cancel_on_kill,
+                    extra_state=extra_state,
+                )
+            summary = _finalize_sql_outcome(
+                src, handle, context=context, durable=self.durable, job=job
+            )
+            self.log.info(summary.to_log_summary())
+            return str(dst)
+        except _DEFERRED_CLS:
+            deferred = True
+            raise
+        finally:
+            if not deferred:
+                _safe_drop_temp(
+                    self.log,
+                    dst_bk,
+                    exec_dst,
+                    dry_run=False,
+                    created_by_us=created_by_us,
+                    existed_before=existed_before,
+                )
+
+    def _run_sync_ddl(self, src: Backend, context: 'Context', *, dry: bool) -> str:
+        if not dry and _is_bigquery_backend(src):
+            summary = cast('Any', src).execute_ddl(
+                self.sql,
+                dry_run=False,
+                params=self.query_params,
+                context=context,
+                durable=self.durable,
+            )
+        else:
+            summary = src.execute_ddl(self.sql, dry_run=dry, params=self.query_params)
+        self.log.info(summary.to_log_summary())
+        return 'ddl'
+
+    def _run_sync_write(
+        self,
+        src: Backend,
+        dst_bk: Backend,
+        dst: Table,
+        m: modes.WriteMode,
+        context: 'Context',
+        *,
+        dry: bool,
+    ) -> str:
+        ts = self.timestamp_column
         exec_dst, is_temp, existed_before = _resolve_exec_temp(dst_bk, dst, dry_run=dry)
         created_by_us = False
 
@@ -727,28 +1575,53 @@ class SQLToTableOperator(BaseSQLOperator):
         on_created = _mark_created if is_temp else None
         try:
             if isinstance(m, modes.ExecuteDDL) or self.source_conn == dst.conn_id:
-                s = src.execute_sql_to_table(
-                    self.sql,
-                    exec_dst,
-                    m,
-                    dry_run=dry,
-                    timestamp_column=ts,
-                    params=self.query_params,
-                    on_table_created=on_created,
-                )
+                if not dry and _is_bigquery_backend(src):
+                    s = cast('Any', src).execute_sql_to_table(
+                        self.sql,
+                        exec_dst,
+                        m,
+                        dry_run=False,
+                        timestamp_column=ts,
+                        params=self.query_params,
+                        on_table_created=on_created,
+                        context=context,
+                        durable=self.durable,
+                    )
+                else:
+                    s = src.execute_sql_to_table(
+                        self.sql,
+                        exec_dst,
+                        m,
+                        dry_run=dry,
+                        timestamp_column=ts,
+                        params=self.query_params,
+                        on_table_created=on_created,
+                    )
             elif dry:
                 self.log.info('[DRY RUN] Skipping cross-DB write to %s', dst)
                 return str(dst)
             else:
                 df = src.read_dataframe(self.sql, params=self.query_params)
-                s = dst_bk.write_dataframe(
-                    df,
-                    exec_dst,
-                    m,
-                    dry_run=False,
-                    timestamp_column=ts,
-                    on_table_created=on_created,
-                )
+                if _is_bigquery_backend(dst_bk):
+                    s = cast('Any', dst_bk).write_dataframe(
+                        df,
+                        exec_dst,
+                        m,
+                        dry_run=False,
+                        timestamp_column=ts,
+                        on_table_created=on_created,
+                        context=context,
+                        durable=self.durable,
+                    )
+                else:
+                    s = dst_bk.write_dataframe(
+                        df,
+                        exec_dst,
+                        m,
+                        dry_run=False,
+                        timestamp_column=ts,
+                        on_table_created=on_created,
+                    )
             self.log.info(s.to_log_summary())
             return str(dst)
         finally:
@@ -761,6 +1634,97 @@ class SQLToTableOperator(BaseSQLOperator):
                 existed_before=existed_before,
             )
 
+    def execute(self, context: 'Context') -> str:
+        _resolve_exec_sql(self, context)
+        if not self.source_conn:
+            raise ValueError(f'source_conn is required for {self.__class__.__name__}.')
+        src, m, dry = (
+            self._resolve_conn_backend(self.source_conn),
+            self.mode,
+            self.is_dry_run,
+        )
+        if isinstance(m, modes.ExecuteDDL) and self.output_table is None:
+            if self.deferrable and not dry:
+                if not _is_bigquery_backend(src):
+                    raise ValueError(
+                        'deferrable=True is only supported for BigQuery connections '
+                        f'(got {src.dialect}).'
+                    )
+                return self._execute_deferrable_ddl(src, context)
+            return self._run_sync_ddl(src, context, dry=dry)
+        if self.output_table is None:
+            raise ValueError(f'output_table is required for {self.__class__.__name__}.')
+        dst = self.output_table
+        dst_bk = (
+            src
+            if self.source_conn == dst.conn_id
+            else self._resolve_conn_backend(dst.conn_id)
+        )
+        if self.deferrable and not dry:
+            if not _is_bigquery_backend(src) or self.source_conn != dst.conn_id:
+                raise ValueError(
+                    'deferrable=True is only supported for same-connection '
+                    'BigQuery operations.'
+                )
+            return self._execute_deferrable_write(src, dst_bk, dst, m, context)
+        return self._run_sync_write(src, dst_bk, dst, m, context, dry=dry)
+
+    def execute_complete(
+        self,
+        context: 'Context',
+        event: dict[str, Any] | None = None,
+        *,
+        deferred_state: dict[str, Any] | None = None,
+    ) -> str:
+        """Finalize a deferred BigQuery SQL or DDL job on a fresh worker."""
+        state: dict[str, Any] = (
+            dict(deferred_state) if deferred_state is not None else {}
+        )
+        handle: BigQueryJobHandle | None = None
+        bk: Any = None
+        try:
+            handle, state = _recover_bq_handle(
+                context,
+                event,
+                deferred_state=deferred_state,
+                conn_id=self.source_conn,
+                durable=self.durable,
+            )
+            conn_id = _require_conn_id(
+                state.get('conn_id') or handle.conn_id or self.source_conn, self
+            )
+            bk = resolve_backend(
+                conn_id,
+                location=handle.location,
+                job_timeout_ms=self.job_timeout_ms,
+            )
+            deadline_dt = resolve_deadline_utc(deadline_iso=handle.deadline_iso)
+            remaining = _check_deadline_or_cancel(
+                bk,
+                handle,
+                deadline_dt,
+                context=context,
+                durable=self.durable,
+                cancel_on_kill=self.cancel_on_kill,
+                label=handle.operation,
+            )
+            timeout_s = remaining.total_seconds() if remaining is not None else None
+            summary = _finalize_sql_outcome(
+                bk,
+                handle,
+                context=context,
+                durable=self.durable,
+                timeout=timeout_s,
+            )
+            self.log.info(summary.to_log_summary())
+            default_ret = 'ddl' if self.output_table is None else str(self.output_table)
+            return str(state.get('return_value') or default_ret)
+        except Exception:
+            _cleanup_claimed_shell_best_effort(bk, self.source_conn, handle, state)
+            raise
+        finally:
+            _cleanup_deferred_temp(self.log, bk, self.source_conn, handle, state)
+
 
 class SQLDataFrameOperator(BaseSQLOperator):
     """Operator executing SQL and returning a pandas DataFrame."""
@@ -771,9 +1735,52 @@ class SQLDataFrameOperator(BaseSQLOperator):
         _resolve_exec_sql(self, context)
         if not self.source_conn:
             raise ValueError(f'source_conn is required for {self.__class__.__name__}.')
+        bk = self._resolve_conn_backend(self.source_conn)
         t0 = time.monotonic()
-        df = self._resolve_conn_backend(self.source_conn).read_dataframe(
-            self.sql, params=self.query_params
+        if self.deferrable:
+            if not _is_bigquery_backend(bk):
+                raise ValueError(
+                    'deferrable=True is only supported for BigQuery connections '
+                    f'(got {bk.dialect}).'
+                )
+            df = _submit_or_defer_bq_read(
+                self,
+                bk,
+                operation='dataframe',
+                context=context,
+                finalize_fn=lambda b, h, j: b.finalize_read_dataframe(h, job=j),
+            )
+        elif _is_bigquery_backend(bk):
+            df = cast('Any', bk).read_dataframe(
+                self.sql,
+                params=self.query_params,
+                context=context,
+                durable=self.durable,
+            )
+        else:
+            df = bk.read_dataframe(self.sql, params=self.query_params)
+        dur = time.monotonic() - t0
+        s = modes.OperationSummary(
+            'dataframe', len(df), duration_seconds=dur, format_used='dataframe'
+        )
+        self.log.info(s.to_log_summary())
+        return df
+
+    def execute_complete(
+        self,
+        context: 'Context',
+        event: dict[str, Any] | None = None,
+        *,
+        deferred_state: dict[str, Any] | None = None,
+    ) -> 'pd.DataFrame':
+        """Finalize a deferred BigQuery DataFrame read on a fresh worker."""
+        t0 = time.monotonic()
+        df = _resolve_read_complete(
+            self,
+            context,
+            event,
+            deferred_state=deferred_state,
+            finalize_fn=lambda b, h, t: b.finalize_read_dataframe(h, timeout=t),
         )
         dur = time.monotonic() - t0
         s = modes.OperationSummary(
@@ -816,9 +1823,59 @@ class SQLRecordsOperator(BaseSQLOperator):
         _resolve_exec_sql(self, context)
         if not self.source_conn:
             raise ValueError(f'source_conn is required for {self.__class__.__name__}.')
+        bk = self._resolve_conn_backend(self.source_conn)
         t0 = time.monotonic()
-        recs = self._resolve_conn_backend(self.source_conn).read_records(
-            self.sql, params=self.query_params, as_dict=self.as_dict
+        if self.deferrable:
+            if not _is_bigquery_backend(bk):
+                raise ValueError(
+                    'deferrable=True is only supported for BigQuery connections '
+                    f'(got {bk.dialect}).'
+                )
+            recs = _submit_or_defer_bq_read(
+                self,
+                bk,
+                operation='records',
+                context=context,
+                finalize_fn=lambda b, h, j: b.finalize_read_records(
+                    h, as_dict=self.as_dict, job=j
+                ),
+            )
+        elif _is_bigquery_backend(bk):
+            recs = cast('Any', bk).read_records(
+                self.sql,
+                params=self.query_params,
+                as_dict=self.as_dict,
+                context=context,
+                durable=self.durable,
+            )
+        else:
+            recs = bk.read_records(
+                self.sql, params=self.query_params, as_dict=self.as_dict
+            )
+        dur = time.monotonic() - t0
+        s = modes.OperationSummary(
+            'records', len(recs), duration_seconds=dur, format_used='records'
+        )
+        self.log.info(s.to_log_summary())
+        return recs
+
+    def execute_complete(
+        self,
+        context: 'Context',
+        event: dict[str, Any] | None = None,
+        *,
+        deferred_state: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]] | list[tuple[Any, ...]]:
+        """Finalize a deferred BigQuery records read on a fresh worker."""
+        t0 = time.monotonic()
+        recs = _resolve_read_complete(
+            self,
+            context,
+            event,
+            deferred_state=deferred_state,
+            finalize_fn=lambda b, h, t: b.finalize_read_records(
+                h, as_dict=self.as_dict, timeout=t
+            ),
         )
         dur = time.monotonic() - t0
         s = modes.OperationSummary(
@@ -837,9 +1894,55 @@ class SQLScalarOperator(BaseSQLOperator):
         _resolve_exec_sql(self, context)
         if not self.source_conn:
             raise ValueError(f'source_conn is required for {self.__class__.__name__}.')
+        bk = self._resolve_conn_backend(self.source_conn)
         t0 = time.monotonic()
-        val = self._resolve_conn_backend(self.source_conn).read_scalar(
-            self.sql, params=self.query_params
+        if self.deferrable:
+            if not _is_bigquery_backend(bk):
+                raise ValueError(
+                    'deferrable=True is only supported for BigQuery connections '
+                    f'(got {bk.dialect}).'
+                )
+            val = _submit_or_defer_bq_read(
+                self,
+                bk,
+                operation='scalar',
+                context=context,
+                finalize_fn=lambda b, h, j: b.finalize_read_scalar(h, job=j),
+            )
+        elif _is_bigquery_backend(bk):
+            val = cast('Any', bk).read_scalar(
+                self.sql,
+                params=self.query_params,
+                context=context,
+                durable=self.durable,
+            )
+        else:
+            val = bk.read_scalar(self.sql, params=self.query_params)
+        dur = time.monotonic() - t0
+        s = modes.OperationSummary(
+            'scalar',
+            1 if val is not None else 0,
+            duration_seconds=dur,
+            format_used='scalar',
+        )
+        self.log.info(s.to_log_summary())
+        return val
+
+    def execute_complete(
+        self,
+        context: 'Context',
+        event: dict[str, Any] | None = None,
+        *,
+        deferred_state: dict[str, Any] | None = None,
+    ) -> object:
+        """Finalize a deferred BigQuery scalar read on a fresh worker."""
+        t0 = time.monotonic()
+        val = _resolve_read_complete(
+            self,
+            context,
+            event,
+            deferred_state=deferred_state,
+            finalize_fn=lambda b, h, t: b.finalize_read_scalar(h, timeout=t),
         )
         dur = time.monotonic() - t0
         s = modes.OperationSummary(
@@ -868,6 +1971,12 @@ class DataFrameToTableOperator(BaseOperator):
         dataframe_callable: Callable[..., Any] | None = None,
         op_args: Sequence[Any] | None = None,
         op_kwargs: Mapping[str, Any] | None = None,
+        *,
+        deferrable: bool = False,
+        durable: bool = True,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
+        job_timeout_ms: int | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         if dataframe is None and dataframe_callable is None:
@@ -882,7 +1991,45 @@ class DataFrameToTableOperator(BaseOperator):
         )
         self.mode: modes.WriteMode = mode if mode is not None else modes.Append()
         self.timestamp_column, self.is_dry_run = timestamp_column, dry_run_flag
+        self.deferrable = deferrable
+        self.durable = durable
+        self.poll_interval = poll_interval
+        self.cancel_on_kill = cancel_on_kill
+        self.job_timeout_ms = job_timeout_ms
+        self._active_bq_job: tuple[str, str | None, str | None] | None = None
         self.dynamic_params = _attach_dyn(self, extra, dynamic_params)
+
+    def _resolve_df_backend(self) -> Backend:
+        if self.job_timeout_ms is not None:
+            return resolve_backend(
+                self.output_table.conn_id, job_timeout_ms=self.job_timeout_ms
+            )
+        return resolve_backend(self.output_table.conn_id)
+
+    def _resolve_exec_out_from_state(self, state: Mapping[str, Any]) -> Table:
+        if not state.get('is_temp') or not state.get('exec_table_name'):
+            return self.output_table
+        temp_mode = _coerce_temporary_mode(state.get('temporary_mode'))
+        proj = state.get('exec_project')
+        loc = state.get('exec_location')
+        return Table(
+            conn_id=self.output_table.conn_id,
+            table_name=str(state['exec_table_name']),
+            project=proj if isinstance(proj, str) else None,
+            location=loc if isinstance(loc, str) else None,
+            temporary=True,
+            temporary_mode=temp_mode,
+            db_type='bigquery',
+        )
+
+    def on_kill(self) -> None:
+        """Cancel any active BigQuery job when the task is killed."""
+        _cancel_active_bq_job(
+            self,
+            self.output_table.conn_id,
+            cancel_on_kill=self.cancel_on_kill,
+            location=self.output_table.location,
+        )
 
     def _resolve_dataframe(self, context: 'Context') -> 'pd.DataFrame':
         pd = require_module('pandas', extra='dataframe', feature=type(self).__name__)
@@ -906,10 +2053,307 @@ class DataFrameToTableOperator(BaseOperator):
             )
         return df
 
+    def _run_df_stage_dml(
+        self,
+        bk: Any,  # noqa: ANN401
+        exec_out: Table,
+        *,
+        stage_table_id: str,
+        stage_columns: Sequence[str],
+        rows_input: int,
+        return_value: str,
+        deadline_iso: str | None,
+        context: 'Context',
+        temp_state: Mapping[str, Any],
+    ) -> str:
+        if not isinstance(self.mode, (modes.Merge, modes.DeleteInsert)):
+            raise TypeError(
+                f'Unsupported staged mode {type(self.mode).__name__} for '
+                f'{type(self).__name__}'
+            )
+        opts_phase2 = _make_submit_opts(
+            self,
+            context=context,
+            durable=self.durable,
+            deferrable=True,
+            deadline_iso=deadline_iso,
+            phase_key='stage_dml',
+            location=exec_out.location,
+            project=exec_out.project,
+        )
+        dml_handle, dml_job = bk.submit_staged_dataframe_dml(
+            stage_table_id=stage_table_id,
+            stage_columns=stage_columns,
+            target=exec_out,
+            mode=self.mode,
+            rows_input=rows_input,
+            options=opts_phase2,
+        )
+        if dml_handle.state == 'active':
+            extra_state = {
+                **dict(temp_state),
+                'df_phase': 'stage_dml',
+                'return_value': return_value,
+                'stage_table_id': stage_table_id,
+                'conn_id': self.output_table.conn_id,
+                'deadline_iso': dml_handle.deadline_iso or deadline_iso,
+            }
+            _defer_bq_job(
+                self,
+                bk,
+                dml_handle,
+                context=context,
+                durable=self.durable,
+                poll_interval=self.poll_interval,
+                cancel_on_kill=self.cancel_on_kill,
+                extra_state=extra_state,
+            )
+        summary = _finalize_sql_outcome(
+            bk,
+            dml_handle,
+            context=context,
+            durable=self.durable,
+            job=dml_job,
+        )
+        self.log.info(summary.to_log_summary())
+        return return_value
+
+    def _execute_deferrable_direct(
+        self,
+        bk: Any,  # noqa: ANN401
+        df: 'pd.DataFrame',
+        exec_out: Table,
+        out: Table,
+        context: 'Context',
+        *,
+        is_temp: bool,
+        existed_before: bool,
+        on_created: Callable[[], None] | None,
+        created_flag: list[bool],
+    ) -> str:
+        _, deadline_iso = _compute_deadline_iso(
+            self,
+            context,
+            conn_id=out.conn_id,
+            job_timeout_ms=self.job_timeout_ms,
+            durable=self.durable,
+            phase_key='main',
+        )
+        opts = _make_submit_opts(
+            self,
+            context=context,
+            durable=self.durable,
+            deferrable=True,
+            deadline_iso=deadline_iso,
+            phase_key='main',
+            on_table_created=on_created,
+            location=exec_out.location,
+            project=exec_out.project,
+        )
+        handle, job = bk.submit_load_dataframe(
+            df,
+            exec_out,
+            self.mode,
+            timestamp_column=self.timestamp_column,
+            options=opts,
+        )
+        created_flag[0] = created_flag[0] or (
+            is_temp and not existed_before and handle.claimed_table_created is not None
+        )
+        if handle.state == 'active':
+            extra_state = {
+                'df_phase': 'direct',
+                'return_value': str(out),
+                'conn_id': out.conn_id,
+                **_temp_extra_state(
+                    exec_out,
+                    is_temp=is_temp,
+                    existed_before=existed_before,
+                    created_by_us=created_flag[0],
+                ),
+            }
+            _defer_bq_job(
+                self,
+                bk,
+                handle,
+                context=context,
+                durable=self.durable,
+                poll_interval=self.poll_interval,
+                cancel_on_kill=self.cancel_on_kill,
+                extra_state=extra_state,
+            )
+        summary = _finalize_load_outcome(
+            bk, handle, context=context, durable=self.durable, job=job
+        )
+        self.log.info(summary.to_log_summary())
+        return str(out)
+
+    def _execute_deferrable_staged(
+        self,
+        bk: Any,  # noqa: ANN401
+        df: 'pd.DataFrame',
+        exec_out: Table,
+        out: Table,
+        context: 'Context',
+        *,
+        temp_state: Mapping[str, Any],
+    ) -> str:
+        if (
+            isinstance(self.mode, modes.Merge)
+            and self.mode.pre_truncate
+            and len(df) == 0
+        ):
+            raise ValueError(
+                'Refusing to pre_truncate target with 0 rows in source DataFrame'
+            )
+        _, deadline_iso = _compute_deadline_iso(
+            self,
+            context,
+            conn_id=out.conn_id,
+            job_timeout_ms=self.job_timeout_ms,
+            durable=self.durable,
+            phase_key='stage_load',
+        )
+        stage_tid = _build_stage_table_id(
+            bk, exec_out, context=context, durable=self.durable, df=df
+        )
+        opts_phase1 = _make_submit_opts(
+            self,
+            context=context,
+            durable=self.durable,
+            deferrable=True,
+            deadline_iso=deadline_iso,
+            phase_key='stage_load',
+            location=exec_out.location,
+            project=exec_out.project,
+        )
+        stage_cols = [str(c) for c in df.columns]
+        deferred = False
+        try:
+            handle, job = bk.submit_load_dataframe(
+                df,
+                exec_out,
+                self.mode,
+                timestamp_column=self.timestamp_column,
+                stage_table_id=stage_tid,
+                options=opts_phase1,
+            )
+            eff_deadline = handle.deadline_iso or deadline_iso
+            if handle.state == 'active':
+                extra_state = {
+                    **dict(temp_state),
+                    'df_phase': 'stage_load',
+                    'return_value': str(out),
+                    'conn_id': out.conn_id,
+                    'stage_table_id': stage_tid,
+                    'stage_columns': stage_cols,
+                    'deadline_iso': eff_deadline,
+                    'rows_input': len(df),
+                }
+                _defer_bq_job(
+                    self,
+                    bk,
+                    handle,
+                    context=context,
+                    durable=self.durable,
+                    poll_interval=self.poll_interval,
+                    cancel_on_kill=self.cancel_on_kill,
+                    extra_state=extra_state,
+                )
+            _finalize_load_outcome(
+                bk, handle, context=context, durable=self.durable, job=job
+            )
+            resolved_cols = _extract_stage_columns(
+                bk, handle, {'stage_columns': stage_cols}, job=job
+            )
+            return self._run_df_stage_dml(
+                bk,
+                exec_out,
+                stage_table_id=stage_tid,
+                stage_columns=resolved_cols,
+                rows_input=len(df),
+                return_value=str(out),
+                deadline_iso=eff_deadline,
+                context=context,
+                temp_state=temp_state,
+            )
+        except _DEFERRED_CLS:
+            deferred = True
+            raise
+        finally:
+            if not deferred:
+                _safe_drop_stage_table(
+                    self.log,
+                    bk,
+                    stage_tid,
+                    location=exec_out.location,
+                    project=exec_out.project,
+                )
+
+    def _execute_deferrable(
+        self,
+        bk: Backend,
+        df: 'pd.DataFrame',
+        out: Table,
+        context: 'Context',
+    ) -> str:
+        exec_out, is_temp, existed_before = _resolve_exec_temp(bk, out, dry_run=False)
+        created_flag = [False]
+        deferred = False
+
+        def _mark_created() -> None:
+            created_flag[0] = True
+
+        on_created = _mark_created if is_temp else None
+        try:
+            temp_state = _temp_extra_state(
+                exec_out,
+                is_temp=is_temp,
+                existed_before=existed_before,
+                created_by_us=created_flag[0],
+            )
+            if _use_staged_df_mode(
+                bk, self.mode, exec_out, context=context, durable=self.durable
+            ):
+                return self._execute_deferrable_staged(
+                    bk, df, exec_out, out, context, temp_state=temp_state
+                )
+            return self._execute_deferrable_direct(
+                bk,
+                df,
+                exec_out,
+                out,
+                context,
+                is_temp=is_temp,
+                existed_before=existed_before,
+                on_created=on_created,
+                created_flag=created_flag,
+            )
+        except _DEFERRED_CLS:
+            deferred = True
+            raise
+        finally:
+            if not deferred:
+                _safe_drop_temp(
+                    self.log,
+                    bk,
+                    exec_out,
+                    dry_run=False,
+                    created_by_us=created_flag[0],
+                    existed_before=existed_before,
+                )
+
     def execute(self, context: 'Context') -> str:
         df = self._resolve_dataframe(context)
-        out, bk = self.output_table, resolve_backend(self.output_table.conn_id)
+        out, bk = self.output_table, self._resolve_df_backend()
         ts, dry = self.timestamp_column, self.is_dry_run
+        if self.deferrable and not dry:
+            if not _is_bigquery_backend(bk):
+                raise ValueError(
+                    'deferrable=True is only supported for BigQuery connections '
+                    f'(got {bk.dialect}).'
+                )
+            return self._execute_deferrable(bk, df, out, context)
         exec_out, is_temp, existed_before = _resolve_exec_temp(bk, out, dry_run=dry)
         created_by_us = False
 
@@ -919,14 +2363,26 @@ class DataFrameToTableOperator(BaseOperator):
 
         on_created = _mark_created if is_temp else None
         try:
-            s = bk.write_dataframe(
-                df,
-                exec_out,
-                self.mode,
-                dry_run=dry,
-                timestamp_column=ts,
-                on_table_created=on_created,
-            )
+            if not dry and _is_bigquery_backend(bk):
+                s = cast('Any', bk).write_dataframe(
+                    df,
+                    exec_out,
+                    self.mode,
+                    dry_run=False,
+                    timestamp_column=ts,
+                    on_table_created=on_created,
+                    context=context,
+                    durable=self.durable,
+                )
+            else:
+                s = bk.write_dataframe(
+                    df,
+                    exec_out,
+                    self.mode,
+                    dry_run=dry,
+                    timestamp_column=ts,
+                    on_table_created=on_created,
+                )
             self.log.info(s.to_log_summary())
             return str(out)
         finally:
@@ -938,6 +2394,148 @@ class DataFrameToTableOperator(BaseOperator):
                 created_by_us=created_by_us,
                 existed_before=existed_before,
             )
+
+    def _complete_df_stage_load(
+        self,
+        bk: Any,  # noqa: ANN401
+        handle: 'BigQueryJobHandle',
+        state: Mapping[str, Any],
+        timeout_s: float | None,
+        context: 'Context',
+    ) -> str:
+        _finalize_load_outcome(
+            bk,
+            handle,
+            context=context,
+            durable=self.durable,
+            timeout=timeout_s,
+        )
+        stage_tid = state.get('stage_table_id')
+        if not isinstance(stage_tid, str) or not stage_tid:
+            raise _ERR_CLS('Deferred stage_load state is missing stage_table_id.')
+        stage_cols = _extract_stage_columns(bk, handle, state)
+        raw_rows = state.get('rows_input', 0)
+        rows_input = (
+            raw_rows
+            if isinstance(raw_rows, int) and not isinstance(raw_rows, bool)
+            else 0
+        )
+        exec_out = self._resolve_exec_out_from_state(state)
+        temp_state = _temp_extra_state(
+            exec_out,
+            is_temp=bool(state.get('is_temp')),
+            existed_before=bool(state.get('existed_before')),
+            created_by_us=bool(state.get('created_by_us')),
+        )
+        deadline_iso = (
+            state.get('deadline_iso')
+            if isinstance(state.get('deadline_iso'), str)
+            else handle.deadline_iso
+        )
+        return_value = str(state.get('return_value') or self.output_table)
+        return self._run_df_stage_dml(
+            bk,
+            exec_out,
+            stage_table_id=stage_tid,
+            stage_columns=stage_cols,
+            rows_input=rows_input,
+            return_value=return_value,
+            deadline_iso=deadline_iso,
+            context=context,
+            temp_state=temp_state,
+        )
+
+    def execute_complete(
+        self,
+        context: 'Context',
+        event: dict[str, Any] | None = None,
+        *,
+        deferred_state: dict[str, Any] | None = None,
+    ) -> str:
+        """Finalize a deferred BigQuery DataFrame load or staged DML job."""
+        state: dict[str, Any] = (
+            dict(deferred_state) if deferred_state is not None else {}
+        )
+        df_phase = str(state.get('df_phase') or 'direct')
+        phase_key = df_phase if df_phase in {'stage_load', 'stage_dml'} else 'main'
+        handle: BigQueryJobHandle | None = None
+        bk: Any = None
+        deferred = False
+        try:
+            handle, state = _recover_bq_handle(
+                context,
+                event,
+                deferred_state=deferred_state,
+                conn_id=self.output_table.conn_id,
+                durable=self.durable,
+                phase_key=phase_key,
+            )
+            df_phase = str(state.get('df_phase') or df_phase)
+            conn_id = (
+                state.get('conn_id') or handle.conn_id or self.output_table.conn_id
+            )
+            bk = resolve_backend(
+                conn_id,
+                location=handle.location,
+                job_timeout_ms=self.job_timeout_ms,
+            )
+            deadline_dt = resolve_deadline_utc(deadline_iso=handle.deadline_iso)
+            remaining = _check_deadline_or_cancel(
+                bk,
+                handle,
+                deadline_dt,
+                context=context,
+                durable=self.durable,
+                cancel_on_kill=self.cancel_on_kill,
+                label=handle.operation,
+            )
+            timeout_s = remaining.total_seconds() if remaining is not None else None
+            if df_phase == 'stage_load':
+                return self._complete_df_stage_load(
+                    bk, handle, state, timeout_s, context
+                )
+            summary = (
+                _finalize_sql_outcome(
+                    bk, handle, context=context, durable=self.durable, timeout=timeout_s
+                )
+                if df_phase == 'stage_dml'
+                else _finalize_load_outcome(
+                    bk, handle, context=context, durable=self.durable, timeout=timeout_s
+                )
+            )
+            self.log.info(summary.to_log_summary())
+            return str(state.get('return_value') or self.output_table)
+        except _DEFERRED_CLS:
+            deferred = True
+            raise
+        except Exception:
+            _cleanup_claimed_shell_best_effort(
+                bk, self.output_table.conn_id, handle, state
+            )
+            raise
+        finally:
+            if not deferred:
+                stage_tid = state.get('stage_table_id')
+                if isinstance(stage_tid, str) and stage_tid:
+                    loc_val = (
+                        handle.location if handle is not None else state.get('location')
+                    )
+                    proj_val = (
+                        handle.project_id
+                        if handle is not None
+                        else state.get('project_id')
+                    )
+                    loc = loc_val if isinstance(loc_val, str) and loc_val else None
+                    proj = proj_val if isinstance(proj_val, str) and proj_val else None
+                    clean_bk, _ = _resolve_backend_for_cleanup(
+                        bk, self.output_table.conn_id, state, loc
+                    )
+                    _safe_drop_stage_table(
+                        self.log, clean_bk, stage_tid, location=loc, project=proj
+                    )
+                _cleanup_deferred_temp(
+                    self.log, bk, self.output_table.conn_id, handle, state
+                )
 
 
 class SQLCheckOperator(BaseSQLCheckOperator):
@@ -975,6 +2573,10 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         sql_caller_dir: str | Path | None = None,
         _sql_provider: SQLProvider | None = None,
         _extra_input_containers: tuple[object, ...] = (),
+        deferrable: bool = False,
+        durable: bool = True,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         resolved_sql, provider, tv_copy = _init_sql_source(
@@ -1015,6 +2617,11 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         self.job_timeout_ms = job_timeout_ms
         self.priority = priority
         self.maximum_bytes_billed = maximum_bytes_billed
+        self.deferrable = deferrable
+        self.durable = durable
+        self.poll_interval = poll_interval
+        self.cancel_on_kill = cancel_on_kill
+        self._active_bq_job: tuple[str, str | None, str | None] | None = None
         self.dynamic_params = _attach_dyn(self, extra, dynamic_params)
         self._sql_provider: SQLProvider = provider
         self._extra_input_containers: tuple[object, ...] = extra_containers
@@ -1052,7 +2659,7 @@ class SQLCheckOperator(BaseSQLCheckOperator):
     ) -> None:
         _render_sql(self, context, jinja_env)
 
-    def _execute_via_backend(self) -> None:
+    def _build_check_backend(self) -> tuple[Backend, dict[str, Any] | None, str | None]:
         if not self.conn_id:
             raise ValueError(f'conn_id is required for {self.__class__.__name__}.')
         hook_loc = (
@@ -1091,33 +2698,218 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         params = (
             self.query_params
             if self.query_params is not None
-            else (self.parameters if isinstance(self.parameters, Mapping) else None)
+            else (
+                cast('dict[str, Any]', self.parameters)
+                if isinstance(self.parameters, Mapping)
+                else None
+            )
         )
-        rows = cast(
-            'list[tuple[Any, ...]]',
-            backend.read_records(self.sql, params=params, as_dict=False),
-        )
+        return backend, params, eff_loc
+
+    def _evaluate_check_rows(
+        self,
+        rows: list[tuple[Any, ...]],
+        *,
+        sql_label: str,
+        backend: Any = None,  # noqa: ANN401
+        handle: 'BigQueryJobHandle | None' = None,
+        context: Mapping[str, Any] | None = None,
+    ) -> None:
         records = rows[0] if rows else None
         self.check_results = self._build_check_results(records)
         if not records:
-            self._raise_exception(f'The following query returned zero rows: {self.sql}')
-        if not all(records):
+            if backend is not None and handle is not None:
+                backend.mark_checkpoint_phase(
+                    handle, context=context, durable=self.durable, phase='failed'
+                )
             self._raise_exception(
-                f'Test failed.\nQuery:\n{self.sql}\nResults:\n{records!s}'
+                f'The following query returned zero rows: {sql_label}'
+            )
+        if not all(records):
+            if backend is not None and handle is not None:
+                backend.mark_checkpoint_phase(
+                    handle, context=context, durable=self.durable, phase='failed'
+                )
+            self._raise_exception(
+                f'Test failed.\nQuery:\n{sql_label}\nResults:\n{records!s}'
+            )
+        if backend is not None and handle is not None:
+            backend.mark_checkpoint_phase(
+                handle, context=context, durable=self.durable, phase='completed'
             )
         self.log.info('Success.')
+
+    def _execute_via_backend(self, context: Mapping[str, Any] | None = None) -> None:
+        backend, params, _ = self._build_check_backend()
+        if context is not None and _is_bigquery_backend(backend):
+            rows = cast(
+                'list[tuple[Any, ...]]',
+                cast('Any', backend).read_records(
+                    self.sql,
+                    params=params,
+                    as_dict=False,
+                    context=context,
+                    durable=self.durable,
+                ),
+            )
+        else:
+            rows = cast(
+                'list[tuple[Any, ...]]',
+                backend.read_records(self.sql, params=params, as_dict=False),
+            )
+        self._evaluate_check_rows(rows, sql_label=self.sql)
+
+    def _execute_deferrable_check(self, context: 'Context') -> None:
+        backend, params, eff_loc = self._build_check_backend()
+        if not _is_bigquery_backend(backend):
+            raise ValueError(
+                'deferrable=True is only supported for BigQuery connections '
+                f'(got {backend.dialect}).'
+            )
+        conn_id = self.conn_id or self.source_conn or ''
+        _, deadline_iso = _compute_deadline_iso(
+            self,
+            context,
+            conn_id=conn_id,
+            job_timeout_ms=self.job_timeout_ms,
+            durable=self.durable,
+        )
+        opts = _make_submit_opts(
+            self,
+            context=context,
+            durable=self.durable,
+            deferrable=True,
+            deadline_iso=deadline_iso,
+            params=params,
+            location=eff_loc,
+        )
+        handle, job = cast('Any', backend).submit_read_query(
+            self.sql, operation='check', options=opts
+        )
+        if handle.state == 'active':
+            _defer_bq_job(
+                self,
+                backend,
+                handle,
+                context=context,
+                durable=self.durable,
+                poll_interval=self.poll_interval,
+                cancel_on_kill=self.cancel_on_kill,
+                extra_state={'conn_id': conn_id},
+            )
+        try:
+            _raise_if_failed_read(backend, handle, job=job)
+            rows = cast(
+                'list[tuple[Any, ...]]',
+                cast('Any', backend).finalize_read_records(
+                    handle, as_dict=False, job=job
+                ),
+            )
+        except Exception:
+            cast('Any', backend).mark_checkpoint_phase(
+                handle, context=context, durable=self.durable, phase='failed'
+            )
+            raise
+        self._evaluate_check_rows(
+            rows,
+            sql_label=self.sql,
+            backend=backend,
+            handle=handle,
+            context=context,
+        )
 
     def execute(self, context: 'Context') -> None:
         _resolve_exec_sql(self, context)
         self.log.info('Executing SQL data quality check')
         dialect = _check_conn_dialect(self.conn_id)
-        if dialect == 'bigquery' or (
-            dialect == 'postgres'
-            and (self.lock_timeout is not None or self.statement_timeout is not None)
+        if dialect == 'bigquery':
+            if self.deferrable:
+                self._execute_deferrable_check(context)
+                return
+            self._execute_via_backend(context=context)
+            return
+        if self.deferrable:
+            raise ValueError(
+                'deferrable=True is only supported for BigQuery connections '
+                f'(got {dialect or "unknown"}).'
+            )
+        if dialect == 'postgres' and (
+            self.lock_timeout is not None or self.statement_timeout is not None
         ):
-            self._execute_via_backend()
+            self._execute_via_backend(context=context)
             return
         super().execute(context)
+
+    def execute_complete(
+        self,
+        context: 'Context',
+        event: dict[str, Any] | None = None,
+        *,
+        deferred_state: dict[str, Any] | None = None,
+    ) -> None:
+        """Finalize a deferred BigQuery check query on a fresh worker."""
+        handle, state = _recover_bq_handle(
+            context,
+            event,
+            deferred_state=deferred_state,
+            conn_id=self.conn_id or self.source_conn,
+            durable=self.durable,
+        )
+        conn_id = (
+            state.get('conn_id') or handle.conn_id or self.conn_id or self.source_conn
+        )
+        if not conn_id:
+            raise ValueError(f'conn_id is required for {self.__class__.__name__}.')
+        backend = resolve_backend(
+            conn_id,
+            location=handle.location,
+            job_timeout_ms=self.job_timeout_ms,
+        )
+        deadline_dt = resolve_deadline_utc(deadline_iso=handle.deadline_iso)
+        remaining = _check_deadline_or_cancel(
+            backend,
+            handle,
+            deadline_dt,
+            context=context,
+            durable=self.durable,
+            cancel_on_kill=self.cancel_on_kill,
+            label=handle.operation,
+        )
+        timeout_s = remaining.total_seconds() if remaining is not None else None
+        try:
+            _raise_if_failed_read(backend, handle)
+            rows = cast(
+                'list[tuple[Any, ...]]',
+                cast('Any', backend).finalize_read_records(
+                    handle, as_dict=False, timeout=timeout_s
+                ),
+            )
+        except Exception:
+            cast('Any', backend).mark_checkpoint_phase(
+                handle, context=context, durable=self.durable, phase='failed'
+            )
+            raise
+        sql_label = (
+            str(self.sql)
+            if self.sql is not SET_DURING_EXECUTION
+            else '<deferred SQL check>'
+        )
+        self._evaluate_check_rows(
+            rows,
+            sql_label=sql_label,
+            backend=backend,
+            handle=handle,
+            context=context,
+        )
+
+    def on_kill(self) -> None:
+        """Cancel any active BigQuery job when the task is killed."""
+        _cancel_active_bq_job(
+            self,
+            self.conn_id or self.source_conn,
+            cancel_on_kill=self.cancel_on_kill,
+            location=self.location or self.definition.effective_location(),
+        )
 
     def get_openlineage_facets_on_start(self) -> object:
         """Return OpenLineage facets from operator inlets and outlets."""

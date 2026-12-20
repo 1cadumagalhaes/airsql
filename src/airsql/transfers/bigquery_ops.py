@@ -2,31 +2,51 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import time
 from collections.abc import Iterable, Mapping
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from airflow.sdk import Asset, BaseOperator, XComArg
+from airflow.sdk.exceptions import AirflowException, AirflowTaskTimeout
 
 from airsql import enums
 from airsql._extras import require_attr, require_module
 from airsql._lineage import build_openlineage_facets
+from airsql._recovery import (
+    JobCheckpoint,
+    ReconciliationRequest,
+    TaskStateCheckpointStore,
+    build_bigquery_job_trigger,
+    compute_operation_fingerprint,
+    extract_task_identity,
+    reconcile_external_job,
+    remaining_timeout,
+    resolve_deadline_utc,
+    resolve_timeout_seconds,
+)
 from airsql.modes import OperationSummary
 from airsql.table import Table, build_asset_uri
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
+    from datetime import datetime
     from types import ModuleType
 
     from airflow.providers.google.cloud.hooks.bigquery import BigQueryHook
     from airflow.sdk import Context
     from google.cloud import bigquery
+
+    from airsql._recovery import ExternalJobState, ReconciledJob, RecoveryPhase
 else:
     BigQueryHook: Any = None
 
 _BQ_TWO_PART = 2
 _BQ_THREE_PART = 3
+_BQ_RESULT_TIMEOUT_SECONDS = 600.0
 _logger = logging.getLogger(__name__)
 
 
@@ -50,6 +70,96 @@ def _bq() -> ModuleType:
         package='google-cloud-bigquery',
         feature='BigQuery operators',
     )
+
+
+def _bq_exceptions() -> tuple[type[Exception], type[Exception]]:
+    mod = require_module(
+        'google.api_core.exceptions',
+        extra='bigquery',
+        package='google-api-core',
+        feature='BigQuery operators',
+    )
+    return mod.Conflict, mod.NotFound
+
+
+def _optional_job_id_kw(job_id: str | None) -> dict[str, str]:
+    return {'job_id': job_id} if job_id is not None else {}
+
+
+def _classify_bq_job_state(job: Any) -> ExternalJobState:  # noqa: ANN401
+    state = getattr(job, 'state', None)
+    if isinstance(state, str):
+        upper = state.upper()
+        if upper in {'PENDING', 'RUNNING'}:
+            return 'active'
+        if upper == 'DONE':
+            return 'failed' if getattr(job, 'error_result', None) else 'succeeded'
+    running = getattr(job, 'running', None)
+    if callable(running) and running():
+        return 'active'
+    if getattr(job, 'error_result', None):
+        return 'failed'
+    return 'succeeded'
+
+
+def _extract_job_id(job: Any, fallback: str | None) -> str:  # noqa: ANN401
+    raw = getattr(job, 'job_id', None)
+    if isinstance(raw, str) and raw:
+        return raw
+    return fallback or ''
+
+
+def _job_error_message(job: Any, default: str) -> str:  # noqa: ANN401
+    err = getattr(job, 'error_result', None)
+    if isinstance(err, Mapping):
+        msg = err.get('message')
+        if msg:
+            return str(msg)
+    return f'{default}: {err}' if err else default
+
+
+def _raise_if_job_error(job: Any, operation: str, job_id: str) -> None:  # noqa: ANN401
+    if getattr(job, 'error_result', None):
+        raise AirflowException(
+            _job_error_message(job, f'BigQuery {operation} job {job_id} failed')
+        )
+
+
+def _compute_load_rows(operation: str, job: Any, rows_input: int) -> int:  # noqa: ANN401
+    if operation != 'bigquery_load':
+        return 0
+    out_rows = getattr(job, 'output_rows', None)
+    if isinstance(out_rows, int) and not isinstance(out_rows, bool):
+        return out_rows
+    return rows_input
+
+
+def _extract_str(source: Mapping[str, Any] | None, key: str) -> str | None:
+    if source is None:
+        return None
+    val = source.get(key)
+    return val if isinstance(val, str) and val else None
+
+
+def _extract_int(source: Mapping[str, Any] | None, key: str, default: int = 0) -> int:
+    if source is None:
+        return default
+    val = source.get(key)
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    return default
+
+
+def _fingerprint_load_input(
+    records: list[dict[str, Any]] | None,
+    source_uris: Sequence[str] | None,
+) -> tuple[str, Any]:
+    if records is None:
+        return ('uris', tuple(source_uris or ()))
+    payload = json.dumps(
+        records, sort_keys=True, separators=(',', ':'), default=str
+    ).encode('utf-8')
+    return ('records_sha256', hashlib.sha256(payload).hexdigest())
 
 
 def _extract_table_id(table: Table | str) -> str:
@@ -157,8 +267,145 @@ def _materialize_records(records: object) -> list[dict[str, Any]] | None:
     return materialized
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _JobExecutionSpec:
+    operation: str
+    destination_table_id: str
+    fingerprint: str
+    rows_input: int
+    format_used: str
+    started_at: float
+    phase_key: str = 'main'
+
+    def metadata(self) -> dict[str, str | int]:
+        return {
+            'destination_table_id': self.destination_table_id,
+            'rows_input': self.rows_input,
+            'format_used': self.format_used,
+        }
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ResolvedDeferredState:
+    job_id: str | None
+    project_id: str | None
+    location: str | None
+    destination_table_id: str
+    operation: str
+    format_used: str
+    rows_input: int
+    deadline_iso: str | None
+    fingerprint: str
+    generation: int
+    phase_key: str
+
+    def metadata(self) -> dict[str, str | int]:
+        return {
+            'destination_table_id': self.destination_table_id,
+            'rows_input': self.rows_input,
+            'format_used': self.format_used,
+        }
+
+
+class _BigQueryJobAdapter:
+    """ExternalJobAdapter implementation for BigQuery copy and load jobs."""
+
+    __slots__ = ('_client', '_location', '_on_submit', '_project_id', '_submit_fn')
+
+    def __init__(
+        self,
+        *,
+        client: Any,  # noqa: ANN401
+        project_id: str | None,
+        location: str | None,
+        submit_fn: Callable[[str | None], Any],
+        on_submit: Callable[[tuple[str, str | None, str | None]], None],
+    ) -> None:
+        self._client = client
+        self._project_id = project_id
+        self._location = location
+        self._submit_fn = submit_fn
+        self._on_submit = on_submit
+
+    def lookup(
+        self,
+        job_id: str,
+        project_id: str | None,
+        location: str | None,
+    ) -> tuple[ExternalJobState, Any | None]:
+        get_job = getattr(self._client, 'get_job', None)
+        if not callable(get_job):
+            return ('not_found', None)
+        _, not_found_cls = _bq_exceptions()
+        try:
+            job = get_job(job_id, project=project_id, location=location)
+        except not_found_cls:
+            return ('not_found', None)
+        if job is None:
+            return ('not_found', None)
+        return (_classify_bq_job_state(job), job)
+
+    def submit(
+        self,
+        job_id: str | None,
+    ) -> tuple[str, Any, str | None, str | None]:
+        job = self._submit_fn(job_id)
+        returned_job_id = _extract_job_id(job, job_id)
+        job_project = getattr(job, 'project', None)
+        resolved_project = (
+            job_project
+            if isinstance(job_project, str) and job_project
+            else self._project_id
+        )
+        job_location = getattr(job, 'location', None)
+        resolved_location = (
+            job_location
+            if isinstance(job_location, str) and job_location
+            else self._location
+        )
+        self._on_submit((returned_job_id, resolved_project, resolved_location))
+        return (returned_job_id, job, resolved_project, resolved_location)
+
+    def extract_state(self, job: Any) -> ExternalJobState:  # noqa: ANN401
+        return _classify_bq_job_state(job)
+
+    def is_conflict(self, exc: Exception) -> bool:
+        conflict_cls, _ = _bq_exceptions()
+        return isinstance(exc, conflict_cls)
+
+
 class _BigQueryAssetOperator(BaseOperator):
-    """Shared OpenLineage facet hooks for BigQuery operators."""
+    """Shared OpenLineage, deferral, and durable recovery helpers for BigQuery ops."""
+
+    destination_table_id: str
+    gcp_conn_id: str
+    location: str | None
+    deferrable: bool
+    poll_interval: float
+    cancel_on_kill: bool
+    durable: bool
+    job_timeout_ms: int | None
+    _active_bq_job: tuple[str, str | None, str | None] | None
+    _default_operation: str = 'bigquery_job'
+
+    def _default_format_used(self) -> str:
+        return 'bigquery'
+
+    def _init_recovery_options(
+        self,
+        *,
+        deferrable: bool,
+        poll_interval: float,
+        cancel_on_kill: bool,
+        durable: bool,
+        job_timeout_ms: int | None,
+    ) -> None:
+        self.deferrable = deferrable
+        self.poll_interval = poll_interval
+        self.cancel_on_kill = cancel_on_kill
+        self.durable = durable
+        self.job_timeout_ms = job_timeout_ms
+        self._active_bq_job = None
 
     def get_openlineage_facets_on_start(self) -> object:
         """Return OpenLineage facets from operator inlets and outlets."""
@@ -170,6 +417,556 @@ class _BigQueryAssetOperator(BaseOperator):
         """Return OpenLineage facets on task completion."""
         _ = task_instance
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
+
+    def on_kill(self) -> None:
+        """Cancel the active BigQuery job when the task is killed."""
+        if not getattr(self, 'cancel_on_kill', True):
+            return
+        active = getattr(self, '_active_bq_job', None)
+        if active is None:
+            return
+        job_id, project_id, location = active
+        if not job_id:
+            return
+        client = self._make_bq_hook(location).get_client(location=location)
+        self._cancel_bq_job(client, job_id, project_id, location)
+
+    def _make_bq_hook(self, location: str | None) -> Any:  # noqa: ANN401
+        loc_kw = {'location': location} if location is not None else {}
+        return _get_bigquery_hook_cls()(
+            gcp_conn_id=self.gcp_conn_id,
+            use_legacy_sql=False,
+            **loc_kw,
+        )
+
+    def _cancel_bq_job(
+        self,
+        client: Any,  # noqa: ANN401
+        job_id: str,
+        project_id: str | None,
+        location: str | None,
+    ) -> None:
+        cancel_job = getattr(client, 'cancel_job', None)
+        if not callable(cancel_job):
+            return
+        _, not_found_cls = _bq_exceptions()
+        try:
+            cancel_job(job_id, project=project_id, location=location)
+        except not_found_cls:
+            self.log.info(
+                'BigQuery job %s was already gone during cancel '
+                '(project=%s, location=%s)',
+                job_id,
+                project_id,
+                location,
+            )
+            return
+        self.log.info(
+            'Cancelled BigQuery job %s (project=%s, location=%s)',
+            job_id,
+            project_id,
+            location,
+        )
+
+    def _save_phase_checkpoint(
+        self,
+        store: TaskStateCheckpointStore,
+        *,
+        operation: str,
+        phase: RecoveryPhase,
+        job_id: str | None,
+        fingerprint: str,
+        phase_key: str,
+        project_id: str | None,
+        location: str | None,
+        generation: int,
+        deadline_iso: str | None,
+        metadata: Mapping[str, Any],
+    ) -> None:
+        if not store.is_active or not job_id or not fingerprint:
+            return
+        store.save(
+            JobCheckpoint(
+                backend='bigquery',
+                operation=operation,
+                phase=phase,
+                job_id=job_id,
+                fingerprint=fingerprint,
+                phase_key=phase_key,
+                project_id=project_id,
+                location=location,
+                conn_id=self.gcp_conn_id,
+                generation=generation,
+                deadline_iso=deadline_iso,
+                metadata=dict(metadata),
+            )
+        )
+
+    def _log_summary(
+        self,
+        *,
+        operation: str,
+        rows_loaded: int,
+        started_at: float,
+        format_used: str,
+    ) -> None:
+        summary = OperationSummary(
+            operation_type=operation,
+            rows_loaded=rows_loaded,
+            duration_seconds=time.monotonic() - started_at,
+            format_used=format_used,
+        )
+        self.log.info(summary.to_log_summary())
+
+    def _execute_legacy_sync(
+        self,
+        *,
+        spec: _JobExecutionSpec,
+        default_project: str | None,
+        location: str | None,
+        submit_fn: Callable[[str | None], Any],
+    ) -> str:
+        timeout_s = resolve_timeout_seconds(
+            execution_timeout=getattr(self, 'execution_timeout', None),
+            job_timeout_ms=self.job_timeout_ms,
+        )
+        wait_timeout = (
+            min(_BQ_RESULT_TIMEOUT_SECONDS, timeout_s)
+            if timeout_s is not None
+            else _BQ_RESULT_TIMEOUT_SECONDS
+        )
+        job = submit_fn(None)
+        job_id = _extract_job_id(job, None)
+        if job_id:
+            self._active_bq_job = (job_id, default_project, location)
+        try:
+            _raise_if_job_error(job, spec.operation, job_id)
+            job.result(timeout=wait_timeout)
+            _raise_if_job_error(job, spec.operation, job_id)
+        finally:
+            self._active_bq_job = None
+        self._log_summary(
+            operation=spec.operation,
+            rows_loaded=_compute_load_rows(spec.operation, job, spec.rows_input),
+            started_at=spec.started_at,
+            format_used=spec.format_used,
+        )
+        return spec.destination_table_id
+
+    def _finalize_job(
+        self,
+        *,
+        store: TaskStateCheckpointStore,
+        client: Any,  # noqa: ANN401
+        job: Any,  # noqa: ANN401
+        spec: _JobExecutionSpec,
+        job_id: str,
+        project_id: str | None,
+        location: str | None,
+        generation: int,
+        deadline_dt: datetime | None,
+        deadline_iso: str | None,
+    ) -> str:
+        metadata = spec.metadata()
+        remaining = remaining_timeout(deadline_dt)
+        if remaining is not None and remaining.total_seconds() <= 0:
+            if self.cancel_on_kill:
+                self._cancel_bq_job(client, job_id, project_id, location)
+            self._save_phase_checkpoint(
+                store,
+                operation=spec.operation,
+                phase='failed',
+                job_id=job_id,
+                fingerprint=spec.fingerprint,
+                phase_key=spec.phase_key,
+                project_id=project_id,
+                location=location,
+                generation=generation,
+                deadline_iso=deadline_iso,
+                metadata=metadata,
+            )
+            raise AirflowTaskTimeout(
+                f'BigQuery {spec.operation} job {job_id} timed out.'
+            )
+        result_timeout = (
+            min(_BQ_RESULT_TIMEOUT_SECONDS, remaining.total_seconds())
+            if remaining is not None
+            else _BQ_RESULT_TIMEOUT_SECONDS
+        )
+        self._active_bq_job = (job_id, project_id, location)
+        try:
+            _raise_if_job_error(job, spec.operation, job_id)
+            job.result(timeout=result_timeout)
+            _raise_if_job_error(job, spec.operation, job_id)
+        except Exception:
+            self._save_phase_checkpoint(
+                store,
+                operation=spec.operation,
+                phase='failed',
+                job_id=job_id,
+                fingerprint=spec.fingerprint,
+                phase_key=spec.phase_key,
+                project_id=project_id,
+                location=location,
+                generation=generation,
+                deadline_iso=deadline_iso,
+                metadata=metadata,
+            )
+            raise
+        finally:
+            self._active_bq_job = None
+        self._save_phase_checkpoint(
+            store,
+            operation=spec.operation,
+            phase='completed',
+            job_id=job_id,
+            fingerprint=spec.fingerprint,
+            phase_key=spec.phase_key,
+            project_id=project_id,
+            location=location,
+            generation=generation,
+            deadline_iso=deadline_iso,
+            metadata=metadata,
+        )
+        self._log_summary(
+            operation=spec.operation,
+            rows_loaded=_compute_load_rows(spec.operation, job, spec.rows_input),
+            started_at=spec.started_at,
+            format_used=spec.format_used,
+        )
+        return spec.destination_table_id
+
+    def _fail_reconciled_job(
+        self,
+        *,
+        store: TaskStateCheckpointStore,
+        reconciled: ReconciledJob[Any],
+        spec: _JobExecutionSpec,
+    ) -> NoReturn:
+        cp = reconciled.checkpoint
+        self._save_phase_checkpoint(
+            store,
+            operation=spec.operation,
+            phase='failed',
+            job_id=cp.job_id,
+            fingerprint=cp.fingerprint,
+            phase_key=cp.phase_key,
+            project_id=cp.project_id,
+            location=cp.location,
+            generation=cp.generation,
+            deadline_iso=cp.deadline_iso,
+            metadata=spec.metadata(),
+        )
+        raise AirflowException(
+            _job_error_message(
+                reconciled.job,
+                f'BigQuery {spec.operation} job {cp.job_id} failed',
+            )
+        )
+
+    def _defer_reconciled_job(
+        self,
+        *,
+        store: TaskStateCheckpointStore,
+        client: Any,  # noqa: ANN401
+        reconciled: ReconciledJob[Any],
+        spec: _JobExecutionSpec,
+        default_project: str | None,
+        deadline_dt: datetime | None,
+    ) -> str:
+        cp = reconciled.checkpoint
+        if reconciled.state == 'failed':
+            self._fail_reconciled_job(store=store, reconciled=reconciled, spec=spec)
+        if reconciled.state == 'succeeded':
+            return self._finalize_job(
+                store=store,
+                client=client,
+                job=reconciled.job,
+                spec=spec,
+                job_id=cp.job_id,
+                project_id=cp.project_id,
+                location=cp.location,
+                generation=cp.generation,
+                deadline_dt=deadline_dt,
+                deadline_iso=cp.deadline_iso,
+            )
+        remaining = remaining_timeout(deadline_dt)
+        if remaining is not None and remaining.total_seconds() <= 0:
+            if self.cancel_on_kill:
+                self._cancel_bq_job(client, cp.job_id, cp.project_id, cp.location)
+            self._save_phase_checkpoint(
+                store,
+                operation=spec.operation,
+                phase='failed',
+                job_id=cp.job_id,
+                fingerprint=cp.fingerprint,
+                phase_key=cp.phase_key,
+                project_id=cp.project_id,
+                location=cp.location,
+                generation=cp.generation,
+                deadline_iso=cp.deadline_iso,
+                metadata=spec.metadata(),
+            )
+            raise AirflowTaskTimeout(
+                f'BigQuery {spec.operation} job {cp.job_id} timed out before deferral.'
+            )
+        trigger_project = cp.project_id or default_project or ''
+        if not trigger_project:
+            raise ValueError('BigQuery project_id is required for deferrable execution')
+        if not cp.job_id:
+            raise AirflowException(
+                f'BigQuery {spec.operation} job did not return a job_id.'
+            )
+        deferred_state: dict[str, Any] = {
+            'job_id': cp.job_id,
+            'project_id': trigger_project,
+            'location': cp.location,
+            'destination_table_id': spec.destination_table_id,
+            'operation': spec.operation,
+            'rows_input': spec.rows_input,
+            'format_used': spec.format_used,
+            'deadline_iso': cp.deadline_iso,
+            'fingerprint': cp.fingerprint,
+            'generation': cp.generation,
+            'phase_key': cp.phase_key,
+        }
+        return self.defer(
+            trigger=build_bigquery_job_trigger(
+                conn_id=self.gcp_conn_id,
+                job_id=cp.job_id,
+                project_id=trigger_project,
+                location=cp.location,
+                poll_interval=self.poll_interval,
+                cancel_on_kill=self.cancel_on_kill,
+            ),
+            method_name='execute_complete',
+            kwargs={'deferred_state': deferred_state},
+            timeout=remaining,
+        )
+
+    def _execute_with_recovery(
+        self,
+        *,
+        context: Context,
+        client: Any,  # noqa: ANN401
+        default_project: str | None,
+        location: str | None,
+        spec: _JobExecutionSpec,
+        submit_fn: Callable[[str | None], Any],
+    ) -> str:
+        store = TaskStateCheckpointStore(context, durable=self.durable)
+        if not store.is_active and not self.deferrable:
+            return self._execute_legacy_sync(
+                spec=spec,
+                default_project=default_project,
+                location=location,
+                submit_fn=submit_fn,
+            )
+        identity = (
+            extract_task_identity(context, fallback_task_id=self.task_id)
+            if store.is_active
+            else None
+        )
+        timeout_s = resolve_timeout_seconds(
+            execution_timeout=getattr(self, 'execution_timeout', None),
+            job_timeout_ms=self.job_timeout_ms,
+        )
+        raw_prior = store.load(spec.phase_key)
+        prior_cp = (
+            raw_prior
+            if raw_prior is not None and raw_prior.fingerprint == spec.fingerprint
+            else None
+        )
+        deadline_dt = resolve_deadline_utc(
+            timeout_seconds=timeout_s, checkpoint=prior_cp
+        )
+        deadline_iso = deadline_dt.isoformat() if deadline_dt is not None else None
+        adapter = _BigQueryJobAdapter(
+            client=client,
+            project_id=default_project,
+            location=location,
+            submit_fn=submit_fn,
+            on_submit=lambda info: setattr(self, '_active_bq_job', info),
+        )
+        request = ReconciliationRequest(
+            store=store,
+            identity=identity,
+            backend='bigquery',
+            operation=spec.operation,
+            fingerprint=spec.fingerprint,
+            phase_key=spec.phase_key,
+            conn_id=self.gcp_conn_id,
+            project_id=default_project,
+            location=location,
+            deadline_iso=deadline_iso,
+            metadata=spec.metadata(),
+            target_phase='deferred' if self.deferrable else 'submitted',
+        )
+        reconciled = reconcile_external_job(request, adapter)
+        cp = reconciled.checkpoint
+        self._active_bq_job = (cp.job_id, cp.project_id, cp.location)
+        if self.deferrable:
+            return self._defer_reconciled_job(
+                store=store,
+                client=client,
+                reconciled=reconciled,
+                spec=spec,
+                default_project=default_project,
+                deadline_dt=deadline_dt,
+            )
+        if reconciled.state == 'failed':
+            self._fail_reconciled_job(store=store, reconciled=reconciled, spec=spec)
+        return self._finalize_job(
+            store=store,
+            client=client,
+            job=reconciled.job,
+            spec=spec,
+            job_id=cp.job_id,
+            project_id=cp.project_id,
+            location=cp.location,
+            generation=cp.generation,
+            deadline_dt=deadline_dt,
+            deadline_iso=cp.deadline_iso,
+        )
+
+    def _resolve_deferred_state(
+        self,
+        *,
+        store: TaskStateCheckpointStore,
+        event: dict[str, Any] | None,
+        deferred_state: dict[str, Any] | None,
+    ) -> _ResolvedDeferredState:
+        phase_key = _extract_str(deferred_state, 'phase_key') or 'main'
+        prior_cp = store.load(phase_key)
+        cp_meta = prior_cp.metadata if prior_cp is not None else None
+        event_map = event if isinstance(event, Mapping) else None
+        return _ResolvedDeferredState(
+            job_id=(
+                _extract_str(event_map, 'job_id')
+                or _extract_str(deferred_state, 'job_id')
+                or (prior_cp.job_id if prior_cp is not None else None)
+            ),
+            project_id=(
+                _extract_str(event_map, 'project_id')
+                or _extract_str(deferred_state, 'project_id')
+                or (prior_cp.project_id if prior_cp is not None else None)
+            ),
+            location=(
+                _extract_str(event_map, 'location')
+                or _extract_str(deferred_state, 'location')
+                or (prior_cp.location if prior_cp is not None else None)
+                or self.location
+            ),
+            destination_table_id=(
+                _extract_str(deferred_state, 'destination_table_id')
+                or _extract_str(cp_meta, 'destination_table_id')
+                or self.destination_table_id
+            ),
+            operation=(
+                _extract_str(deferred_state, 'operation')
+                or (prior_cp.operation if prior_cp is not None else None)
+                or self._default_operation
+            ),
+            format_used=(
+                _extract_str(deferred_state, 'format_used')
+                or _extract_str(cp_meta, 'format_used')
+                or self._default_format_used()
+            ),
+            rows_input=_extract_int(
+                deferred_state,
+                'rows_input',
+                default=_extract_int(cp_meta, 'rows_input', default=0),
+            ),
+            deadline_iso=(
+                _extract_str(deferred_state, 'deadline_iso')
+                or (prior_cp.deadline_iso if prior_cp is not None else None)
+            ),
+            fingerprint=(
+                _extract_str(deferred_state, 'fingerprint')
+                or (prior_cp.fingerprint if prior_cp is not None else None)
+                or ''
+            ),
+            generation=_extract_int(
+                deferred_state,
+                'generation',
+                default=prior_cp.generation if prior_cp is not None else 0,
+            ),
+            phase_key=phase_key,
+        )
+
+    def execute_complete(
+        self,
+        context: Context,
+        event: dict[str, Any] | None = None,
+        *,
+        deferred_state: dict[str, Any] | None = None,
+    ) -> str:
+        """Finalize a deferred BigQuery copy or load job on a fresh worker."""
+        t0 = time.monotonic()
+        store = TaskStateCheckpointStore(context, durable=self.durable)
+        state = self._resolve_deferred_state(
+            store=store, event=event, deferred_state=deferred_state
+        )
+
+        def _mark_failed() -> None:
+            self._save_phase_checkpoint(
+                store,
+                operation=state.operation,
+                phase='failed',
+                job_id=state.job_id,
+                fingerprint=state.fingerprint,
+                phase_key=state.phase_key,
+                project_id=state.project_id,
+                location=state.location,
+                generation=state.generation,
+                deadline_iso=state.deadline_iso,
+                metadata=state.metadata(),
+            )
+
+        if not event:
+            _mark_failed()
+            raise AirflowException('BigQuery trigger returned no event.')
+        if event.get('status') == 'error':
+            _mark_failed()
+            raise AirflowException(str(event.get('message', 'BigQuery trigger failed')))
+        if not state.job_id:
+            _mark_failed()
+            raise AirflowException('BigQuery trigger event is missing job_id.')
+
+        deadline_dt = resolve_deadline_utc(deadline_iso=state.deadline_iso)
+        remaining = remaining_timeout(deadline_dt)
+        hook = self._make_bq_hook(state.location)
+        eff_loc = state.location if state.location is not None else hook.location
+        client = hook.get_client(location=eff_loc)
+        if remaining is not None and remaining.total_seconds() <= 0:
+            if self.cancel_on_kill:
+                self._cancel_bq_job(client, state.job_id, state.project_id, eff_loc)
+            _mark_failed()
+            raise AirflowTaskTimeout(
+                f'BigQuery {state.operation} job {state.job_id} timed out.'
+            )
+        job = client.get_job(state.job_id, project=state.project_id, location=eff_loc)
+        spec = _JobExecutionSpec(
+            operation=state.operation,
+            destination_table_id=state.destination_table_id,
+            fingerprint=state.fingerprint,
+            rows_input=state.rows_input,
+            format_used=state.format_used,
+            started_at=t0,
+            phase_key=state.phase_key,
+        )
+        return self._finalize_job(
+            store=store,
+            client=client,
+            job=job,
+            spec=spec,
+            job_id=state.job_id,
+            project_id=state.project_id,
+            location=eff_loc,
+            generation=state.generation,
+            deadline_dt=deadline_dt,
+            deadline_iso=state.deadline_iso,
+        )
 
 
 def _resolve_copy_conn_id(
@@ -215,6 +1012,7 @@ class BigQueryCopyTableOperator(_BigQueryAssetOperator):
 
     template_fields: Collection[str] = ('source_table_ids', 'destination_table_id')
     ui_color = '#4285f4'
+    _default_operation = 'bigquery_copy'
 
     def __init__(
         self,
@@ -227,6 +1025,11 @@ class BigQueryCopyTableOperator(_BigQueryAssetOperator):
         location: str | None = None,
         emit_asset: bool = True,
         dry_run: bool = False,
+        deferrable: bool = False,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
+        durable: bool = True,
+        job_timeout_ms: int | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         raw_sources = (
@@ -256,10 +1059,16 @@ class BigQueryCopyTableOperator(_BigQueryAssetOperator):
         self.location = eff_loc
         self.emit_asset = emit_asset
         self.is_dry_run = dry_run
+        self._init_recovery_options(
+            deferrable=deferrable,
+            poll_interval=poll_interval,
+            cancel_on_kill=cancel_on_kill,
+            durable=durable,
+            job_timeout_ms=job_timeout_ms,
+        )
 
     def execute(self, context: Context) -> str:
         """Execute the BigQuery table copy job."""
-        _ = context
         if self.is_dry_run:
             summary = OperationSummary(
                 operation_type='bigquery_copy',
@@ -270,11 +1079,7 @@ class BigQueryCopyTableOperator(_BigQueryAssetOperator):
             return self.destination_table_id
 
         t0 = time.monotonic()
-        hook = _get_bigquery_hook_cls()(
-            gcp_conn_id=self.gcp_conn_id,
-            use_legacy_sql=False,
-            **({'location': self.location} if self.location is not None else {}),
-        )
+        hook = self._make_bq_hook(self.location)
         loc = self.location if self.location is not None else hook.location
         client = hook.get_client(location=loc)
         default_project = getattr(client, 'project', None) or hook.project_id
@@ -284,16 +1089,42 @@ class BigQueryCopyTableOperator(_BigQueryAssetOperator):
             write_disposition=self.write_disposition,
             create_disposition=self.create_disposition,
         )
-        client.copy_table(sources, dst, job_config=cfg, location=loc).result(
-            timeout=600
+        fingerprint = compute_operation_fingerprint(
+            'bigquery',
+            'bigquery_copy',
+            self.gcp_conn_id,
+            tuple(sources),
+            dst,
+            self.write_disposition,
+            self.create_disposition,
+            loc,
         )
-        summary = OperationSummary(
-            operation_type='bigquery_copy',
-            duration_seconds=time.monotonic() - t0,
+        spec = _JobExecutionSpec(
+            operation='bigquery_copy',
+            destination_table_id=dst,
+            fingerprint=fingerprint,
+            rows_input=0,
             format_used='bigquery',
+            started_at=t0,
         )
-        self.log.info(summary.to_log_summary())
-        return dst
+
+        def _submit(job_id: str | None) -> Any:  # noqa: ANN401
+            return client.copy_table(
+                sources,
+                dst,
+                job_config=cfg,
+                location=loc,
+                **_optional_job_id_kw(job_id),
+            )
+
+        return self._execute_with_recovery(
+            context=context,
+            client=client,
+            default_project=default_project,
+            location=loc,
+            spec=spec,
+            submit_fn=_submit,
+        )
 
 
 class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
@@ -305,6 +1136,7 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
         'source_uris',
     )
     ui_color = '#4285f4'
+    _default_operation = 'bigquery_load'
 
     def __init__(
         self,
@@ -323,6 +1155,11 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
         location: str | None = None,
         emit_asset: bool = True,
         dry_run: bool = False,
+        deferrable: bool = False,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
+        durable: bool = True,
+        job_timeout_ms: int | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         if isinstance(source_uris, str):
@@ -389,10 +1226,19 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
         self.location = location
         self.emit_asset = emit_asset
         self.is_dry_run = dry_run
+        self._init_recovery_options(
+            deferrable=deferrable,
+            poll_interval=poll_interval,
+            cancel_on_kill=cancel_on_kill,
+            durable=durable,
+            job_timeout_ms=job_timeout_ms,
+        )
+
+    def _default_format_used(self) -> str:
+        return self.source_format.lower()
 
     def execute(self, context: Context) -> str:
         """Load JSON records or GCS URIs into BigQuery."""
-        _ = context
         records = _materialize_records(self.records)
         if self.is_dry_run:
             summary = OperationSummary(
@@ -413,11 +1259,7 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
             return self.destination_table_id
 
         t0 = time.monotonic()
-        hook = _get_bigquery_hook_cls()(
-            gcp_conn_id=self.gcp_conn_id,
-            use_legacy_sql=False,
-            **({'location': self.location} if self.location is not None else {}),
-        )
+        hook = self._make_bq_hook(self.location)
         loc = self.location if self.location is not None else hook.location
         client = hook.get_client(location=loc)
         default_project = getattr(client, 'project', None) or hook.project_id
@@ -431,36 +1273,56 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
             partition_type=self.partition_type,
             cluster_fields=self.cluster_fields,
         )
-        rows_loaded = self._run_load(client, dst, cfg, loc, records=records)
-        summary = OperationSummary(
-            operation_type='bigquery_load',
-            rows_loaded=rows_loaded,
-            duration_seconds=time.monotonic() - t0,
+        fingerprint = compute_operation_fingerprint(
+            'bigquery',
+            'bigquery_load',
+            self.gcp_conn_id,
+            dst,
+            self.source_format,
+            self.write_disposition,
+            self.create_disposition,
+            loc,
+            self.schema_fields,
+            self.partition_by,
+            self.partition_type,
+            self.cluster_fields,
+            _fingerprint_load_input(records, self.source_uris),
+        )
+        spec = _JobExecutionSpec(
+            operation='bigquery_load',
+            destination_table_id=dst,
+            fingerprint=fingerprint,
+            rows_input=len(records) if records is not None else 0,
             format_used=self.source_format.lower(),
+            started_at=t0,
         )
-        self.log.info(summary.to_log_summary())
-        return dst
+        uris = list(self.source_uris or ())
 
-    def _run_load(
-        self,
-        client: bigquery.Client,
-        dst: str,
-        cfg: bigquery.LoadJobConfig,
-        loc: str | None,
-        *,
-        records: list[dict[str, Any]] | None = None,
-    ) -> int:
-        if records is not None:
-            client.load_table_from_json(
-                records, dst, job_config=cfg, location=loc
-            ).result(timeout=600)
-            return len(records)
-        job = client.load_table_from_uri(
-            list(self.source_uris or ()), dst, job_config=cfg, location=loc
+        def _submit(job_id: str | None) -> Any:  # noqa: ANN401
+            if records is not None:
+                return client.load_table_from_json(
+                    records,
+                    dst,
+                    job_config=cfg,
+                    location=loc,
+                    **_optional_job_id_kw(job_id),
+                )
+            return client.load_table_from_uri(
+                uris,
+                dst,
+                job_config=cfg,
+                location=loc,
+                **_optional_job_id_kw(job_id),
+            )
+
+        return self._execute_with_recovery(
+            context=context,
+            client=client,
+            default_project=default_project,
+            location=loc,
+            spec=spec,
+            submit_fn=_submit,
         )
-        job.result(timeout=600)
-        out_rows = getattr(job, 'output_rows', None)
-        return out_rows if isinstance(out_rows, int) else 0
 
 
 __all__ = ['BigQueryCopyTableOperator', 'BigQueryLoadRecordsOperator']

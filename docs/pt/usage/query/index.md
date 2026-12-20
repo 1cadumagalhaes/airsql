@@ -58,6 +58,12 @@ A maioria das operações de consulta compartilha estes parâmetros comuns:
 | `job_timeout_ms` | `int` | Timeout de job no BigQuery em milissegundos |
 | `priority` | `'INTERACTIVE' \| 'BATCH'` | Prioridade de execução no BigQuery |
 | `maximum_bytes_billed` | `int` | Limite máximo de bytes faturados no BigQuery |
+| `deferrable` | `bool` | Libera o slot do worker enquanto o BigQuery executa o job remoto (padrão: `False`) |
+| `durable` | `bool` | Habilita checkpoints no `task_state_store` do Airflow 3.3+ e reconciliação por `job_id` determinístico (padrão: `True`) |
+| `poll_interval` | `float` | Intervalo de polling do trigger em segundos quando `deferrable=True` (padrão: `4.0`) |
+| `cancel_on_kill` | `bool` | Cancela o job remoto no BigQuery quando a task é encerrada ou atinge timeout (padrão: `True`) |
+
+Os parâmetros `deferrable`, `durable`, `poll_interval` e `cancel_on_kill` estão disponíveis nos operadores SQL, em `SQLCheckOperator`, `DataFrameLoadOperator`, `DataFrameMergeOperator`, `BigQueryCopyTableOperator`, `BigQueryLoadRecordsOperator` e em todos os decorators `@sql.*` (como argumentos *keyword-only* nos decorators). O parâmetro `job_timeout_ms` também é aceito em `DataFrameLoadOperator`, `DataFrameMergeOperator`, `BigQueryCopyTableOperator` e `BigQueryLoadRecordsOperator`.
 
 ## Exemplos Rápidos
 
@@ -114,3 +120,53 @@ replace_task = SQLReplaceOperator(
     source_conn='postgres_conn',
 )
 ```
+
+## Execução Deferrable no BigQuery e Recuperação Durável
+
+Com `deferrable=True`, o AirSQL libera o slot do worker do Airflow enquanto o BigQuery executa o job remoto, reutilizando `BigQueryInsertJobTrigger` e preservando `job_id`, `project_id`, `location` e o prazo restante (`execution_timeout` / `job_timeout_ms`) quando a task é retomada em um novo worker.
+
+```python
+from airsql import Table, sql
+
+
+@sql.query(
+    output_table=Table(
+        conn_id='bigquery_conn',
+        table_name='analytics.daily_summary',
+        db_type='bigquery',
+    ),
+    source_conn='bigquery_conn',
+    deferrable=True,
+    durable=True,
+    poll_interval=4.0,
+    cancel_on_kill=True,
+)
+def build_daily_summary():
+    return 'SELECT event_date, COUNT(*) AS total FROM analytics.events GROUP BY 1'
+```
+
+### Escopo e Comportamentos Preservados
+
+- **Caminhos suportados**: operações BigQuery na mesma conexão (`query`, `append`, `replace`, `truncate`, `merge`, `delete_insert`, `ddl`, `dataframe`, `records`, `scalar`, `check`, `load_dataframe`, `merge_dataframe` incluindo as 2 fases `stage_load` -> `stage_dml`, `BigQueryCopyTableOperator` e `BigQueryLoadRecordsOperator` para `records` e `source_uris`).
+- **Execução síncrona preservada**: `deferrable=False`, `dry_run=True` e cargas com `records=[]` permanecem síncronos e nunca fazem defer.
+- **Erros de uso inválido**: `deferrable=True` em conexões não BigQuery ou operações *cross-DB* levanta `ValueError`.
+- **Outlets e limpeza**: exatamente um outlet de `Asset` do Airflow é emitido no sucesso final da task (zero em defer, erro, cancelamento ou timeout). Tabelas temporárias e tabelas de stage em 2 fases são preservadas durante `TaskDeferred` e removidas em `execute_complete()`.
+- **Compatibilidade do trigger**: `cancel_on_kill` só é repassado para `BigQueryInsertJobTrigger` quando a versão instalada de `apache-airflow-providers-google` aceita esse parâmetro.
+
+### Recuperação Durável de Jobs
+
+Com `durable=True` (padrão), o runtime em `src/airsql/_recovery.py` aplica checkpoints no `task_state_store` e reconciliação por `job_id` determinístico tanto em jobs BigQuery síncronos quanto em jobs diferidos (`deferrable`).
+
+- **Gate de versão**: requer Airflow 3.3+ com `task_state_store` (usando `retention=NEVER_EXPIRE` quando suportado). Em Airflow < 3.3, sem store disponível ou com `durable=False`, a recuperação é desabilitada graciosamente.
+- **Identidade determinística**: exclui `try_number` e inclui `dag_id`, `run_id`, `task_id`, `map_index`, `operation`, `phase_key`, `fingerprint` e `generation`. Isso fecha a lacuna submit-antes-do-checkpoint, permite reconectar a jobs ativos, recupera jobs concluídos sem append duplo, incrementa a geração em retries de jobs falhos (`g0 -> g1`) e isola tasks mapeadas.
+- **Checkpoints sem credenciais**: apenas primitivos JSON são persistidos. Chaves e padrões de segredos, assim como payloads brutos de `records`, são rejeitados ou excluídos.
+
+### Avaliação vs `ResumableJobMixin` e `BigQueryInsertJobOperator(durable=...)`
+
+O runtime próprio do AirSQL preenche lacunas encontradas no `ResumableJobMixin` (Airflow 3.4.1) e no `BigQueryInsertJobOperator(durable=...)` (`apache-airflow-providers-google` 23.1.0):
+
+| Abordagem | Limitações identificadas |
+|-----------|--------------------------|
+| `ResumableJobMixin` (Airflow 3.4.1) | Só grava o checkpoint *após* `submit_job()` (deixando a lacuna submit-antes-do-checkpoint sujeita a append duplo), omite `get_job_result()` na reconexão, é apenas síncrono e depende de `ABC`/`_apply_defaults`, incompatíveis com classes de backend e com o piso Airflow 3.3.1 |
+| `BigQueryInsertJobOperator(durable=...)` (provider Google 23.1.0) | Usa `force_rerun=True` por padrão e lança erro em `Conflict` para jobs `DONE` em vez de recuperar o job concluído |
+| AirSQL (`src/airsql/_recovery.py`) | Reutilizável para jobs síncronos e diferidos, com identidade determinística pré-submit, recuperação de resultados concluídos, retry com nova geração (`g0 -> g1`) e compatibilidade com Airflow 3.3+ |

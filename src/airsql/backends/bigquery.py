@@ -4,25 +4,44 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import hashlib
+import json
 import logging
 import re
 import string
 import time
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, assert_never
 from uuid import uuid4
 
 from airsql import backends as _bk
 from airsql import modes
 from airsql._extras import require_attr, require_module
+from airsql._recovery import (
+    JobCheckpoint,
+    ReconciliationRequest,
+    TaskStateCheckpointStore,
+    compute_operation_fingerprint,
+    extract_task_identity,
+    reconcile_external_job,
+    remaining_timeout,
+    resolve_deadline_utc,
+    resolve_timeout_seconds,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from types import ModuleType
 
     import pandas as pd
     from airflow.providers.google.cloud.hooks.bigquery import BigQueryHook
     from google.cloud import bigquery as bq
 
+    from airsql._recovery import (
+        CheckpointPrimitive,
+        ExternalJobState,
+        RecoveryPhase,
+    )
     from airsql.table import Table
 
 _TMO = 600
@@ -142,7 +161,7 @@ def _jkw(t: Table, disp: str) -> dict[str, Any]:
     }
 
 
-def _job_metrics(job: bq.QueryJob | bq.LoadJob) -> tuple[int | None, int | None]:
+def _job_metrics(job: object) -> tuple[int | None, int | None]:
     nb = getattr(job, 'total_bytes_processed', None)
     dml = getattr(job, 'num_dml_affected_rows', None)
     if dml is not None:
@@ -185,6 +204,404 @@ def _merge_sql(
         lines.append(_MATCHED.substitute(cond=cond, assignments=assigns))
     cs, vs = ', '.join(_q(c) for c in ins), ', '.join(f'source.{_q(c)}' for c in ins)
     return '\n'.join([*lines, _NOT_MATCHED.substitute(cols=cs, vals=vs)])
+
+
+_VALID_HANDLE_STATES: tuple[Literal['active', 'succeeded', 'failed'], ...] = (
+    'active',
+    'succeeded',
+    'failed',
+)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class BigQuerySubmitOptions:
+    """Options controlling BigQuery job submission and durable recovery."""
+
+    params: Mapping[str, Any] | None = None
+    context: Mapping[str, Any] | None = None
+    durable: bool = True
+    deadline_iso: str | None = None
+    target_phase: RecoveryPhase = 'submitted'
+    phase_key: str = 'main'
+    on_table_created: Callable[[], None] | None = None
+    location: str | None = None
+    project: str | None = None
+    on_job_submitted: Callable[[str, str, str], None] | None = None
+
+
+def _require_str_field(data: Mapping[str, Any], name: str) -> str:
+    value = data.get(name)
+    if not isinstance(value, str) or not value:
+        raise ValueError(f'BigQueryJobHandle field {name!r} must be a non-empty str')
+    return value
+
+
+def _optional_str_field(data: Mapping[str, Any], name: str) -> str | None:
+    value = data.get(name)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(f'BigQueryJobHandle field {name!r} must be str or None')
+    return value
+
+
+def _int_field(data: Mapping[str, Any], name: str, *, default: int = 0) -> int:
+    value = data.get(name, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f'BigQueryJobHandle field {name!r} must be an int')
+    return value
+
+
+def _bool_field(data: Mapping[str, Any], name: str, *, default: bool) -> bool:
+    value = data.get(name, default)
+    if not isinstance(value, bool):
+        raise TypeError(f'BigQueryJobHandle field {name!r} must be a bool')
+    return value
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class BigQueryJobHandle:
+    """Serializable handle identifying a submitted or recovered BigQuery job."""
+
+    job_id: str
+    project_id: str
+    location: str
+    conn_id: str
+    operation: str
+    state: Literal['active', 'succeeded', 'failed']
+    destination_table_id: str | None = None
+    claimed_table_created: str | None = None
+    has_dml_metrics: bool = True
+    rows_input: int = 0
+    format_used: str = 'sql'
+    reattached: bool = False
+    checkpoint_phase_key: str = 'main'
+    checkpoint_generation: int = 0
+    checkpoint_fingerprint: str = ''
+    deadline_iso: str | None = None
+
+    def to_deferred_dict(self) -> dict[str, Any]:
+        """Serialize handle into pure JSON primitives with no credentials."""
+        return {
+            'job_id': self.job_id,
+            'project_id': self.project_id,
+            'location': self.location,
+            'conn_id': self.conn_id,
+            'operation': self.operation,
+            'state': self.state,
+            'destination_table_id': self.destination_table_id,
+            'claimed_table_created': self.claimed_table_created,
+            'has_dml_metrics': self.has_dml_metrics,
+            'rows_input': self.rows_input,
+            'format_used': self.format_used,
+            'reattached': self.reattached,
+            'checkpoint_phase_key': self.checkpoint_phase_key,
+            'checkpoint_generation': self.checkpoint_generation,
+            'checkpoint_fingerprint': self.checkpoint_fingerprint,
+            'deadline_iso': self.deadline_iso,
+        }
+
+    @classmethod
+    def from_deferred_dict(cls, data: Mapping[str, Any]) -> BigQueryJobHandle:
+        """Deserialize and validate a handle from deferred trigger state."""
+        raw_state = _require_str_field(data, 'state')
+        if raw_state not in _VALID_HANDLE_STATES:
+            raise ValueError(f'Invalid BigQueryJobHandle state: {raw_state!r}')
+        format_used = data.get('format_used', 'sql')
+        phase_key = data.get('checkpoint_phase_key', 'main')
+        fingerprint = data.get('checkpoint_fingerprint', '')
+        if (
+            not isinstance(format_used, str)
+            or not isinstance(phase_key, str)
+            or not isinstance(fingerprint, str)
+        ):
+            raise TypeError('BigQueryJobHandle string metadata fields must be str')
+        return cls(
+            job_id=_require_str_field(data, 'job_id'),
+            project_id=_require_str_field(data, 'project_id'),
+            location=_require_str_field(data, 'location'),
+            conn_id=_require_str_field(data, 'conn_id'),
+            operation=_require_str_field(data, 'operation'),
+            state=raw_state,
+            destination_table_id=_optional_str_field(data, 'destination_table_id'),
+            claimed_table_created=_optional_str_field(data, 'claimed_table_created'),
+            has_dml_metrics=_bool_field(data, 'has_dml_metrics', default=True),
+            rows_input=_int_field(data, 'rows_input', default=0),
+            format_used=format_used,
+            reattached=_bool_field(data, 'reattached', default=False),
+            checkpoint_phase_key=phase_key,
+            checkpoint_generation=_int_field(data, 'checkpoint_generation', default=0),
+            checkpoint_fingerprint=fingerprint,
+            deadline_iso=_optional_str_field(data, 'deadline_iso'),
+        )
+
+
+def _classify_bq_job_state(job: object) -> ExternalJobState:
+    state = getattr(job, 'state', None)
+    if isinstance(state, str):
+        upper = state.upper()
+        if upper in {'PENDING', 'RUNNING'}:
+            return 'active'
+        if upper == 'DONE':
+            return 'failed' if getattr(job, 'error_result', None) else 'succeeded'
+    running = getattr(job, 'running', None)
+    if callable(running) and running():
+        return 'active'
+    if getattr(job, 'error_result', None):
+        return 'failed'
+    return 'succeeded'
+
+
+def _optional_job_id_kw(job_id: str | None) -> dict[str, Any]:
+    return {'job_id': job_id} if job_id is not None else {}
+
+
+def _table_created_iso(tbl: bq.Table | None) -> str | None:
+    if tbl is None:
+        return None
+    created = getattr(tbl, 'created', None)
+    if created is None:
+        return None
+    if isinstance(created, datetime.datetime):
+        return created.isoformat()
+    return str(created)
+
+
+def _raise_if_job_error(job: object, job_id: str) -> None:
+    if err := getattr(job, 'error_result', None):
+        raise RuntimeError(f'BigQuery job {job_id} failed: {err}')
+
+
+def _raise_if_handle_failed(handle: BigQueryJobHandle, job: object) -> None:
+    if handle.state == 'failed':
+        _raise_if_job_error(job, handle.job_id)
+        raise RuntimeError(f'BigQuery job {handle.job_id} failed')
+
+
+def _remaining_timeout_seconds(
+    deadline_iso: str | None, explicit_timeout: float | None
+) -> float:
+    if explicit_timeout is not None:
+        return explicit_timeout
+    if deadline_iso is None:
+        return _TMO
+    rem = remaining_timeout(resolve_deadline_utc(deadline_iso=deadline_iso))
+    if rem is None:
+        return _TMO
+    return max(rem.total_seconds(), 0.0)
+
+
+def _is_durable_active(context: Mapping[str, Any] | None, *, durable: bool) -> bool:
+    return (
+        context is not None
+        and durable
+        and TaskStateCheckpointStore(context, durable=durable).is_active
+    )
+
+
+def _df_fingerprint(df: pd.DataFrame) -> str:
+    dtypes = [(str(c), str(dt)) for c, dt in zip(df.columns, df.dtypes, strict=False)]
+    body = df.to_json(
+        orient='split',
+        date_format='iso',
+        double_precision=15,
+        default_handler=str,
+    )
+    payload = json.dumps(
+        {'shape': list(df.shape), 'dtypes': dtypes, 'body': body},
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:32]
+
+
+def _target_fingerprint(target: Table, tid: str) -> dict[str, Any]:
+    return {
+        'tid': tid,
+        'location': target.location,
+        'project': target.project,
+        'partition_by': target.partition_by,
+        'partition_type': target.partition_type.value
+        if target.partition_type
+        else None,
+        'cluster_by': list(target.cluster_by) if target.cluster_by else None,
+        'schema_fields': target.schema_fields,
+    }
+
+
+def _mode_fingerprint(mode: modes.WriteMode) -> dict[str, Any]:
+    info: dict[str, Any] = {'type': type(mode).__name__}
+    if isinstance(mode, modes.Replace):
+        info['truncate'] = mode.truncate
+    elif isinstance(mode, modes.Merge):
+        info.update({
+            'conflict_columns': list(mode.conflict_columns),
+            'update_columns': list(mode.update_columns)
+            if mode.update_columns is not None
+            else None,
+            'update_where': mode.update_where,
+            'pre_truncate': mode.pre_truncate,
+        })
+    elif isinstance(mode, modes.DeleteInsert):
+        info['where'] = mode.where
+    return info
+
+
+def _format_records(
+    res: Iterable[Any], job: object, *, as_dict: bool
+) -> list[dict[str, Any]] | list[tuple[Any, ...]]:
+    rows = list(res)
+    if not rows:
+        return []
+    if not as_dict:
+        return [tuple(r.values() if hasattr(r, 'values') else r) for r in rows]
+    schema = getattr(res, 'schema', None) or getattr(job, 'schema', None) or []
+    cols = [f.name for f in schema]
+    return [
+        dict(r.items())
+        if hasattr(r, 'items')
+        else (
+            dict(zip(cols, r, strict=False))
+            if cols
+            else {str(i): v for i, v in enumerate(r)}
+        )
+        for r in rows
+    ]
+
+
+def _extract_scalar(res: Iterable[Any]) -> object:
+    first = next(iter(res), None)
+    if first is None:
+        return None
+    vals = tuple(first.values()) if hasattr(first, 'values') else tuple(first)
+    return vals[0] if vals else None
+
+
+def _sql_summary_from_job(
+    handle: BigQueryJobHandle, job: object, t0: float
+) -> modes.OperationSummary:
+    nb, dml = _job_metrics(job)
+    if handle.operation == 'ddl':
+        rows = dml or 0
+        return _sum('ddl', t0, handle.format_used, rows, rows, nb=nb)
+    warnings: tuple[str, ...] = ()
+    if handle.has_dml_metrics and dml is None:
+        if handle.format_used == 'dataframe':
+            ld = 0
+            rows = handle.rows_input
+            warnings = (
+                'BigQuery DML job did not report num_dml_affected_rows; '
+                'rows_loaded is unreported (0).',
+            )
+        else:
+            rows = ld = 0
+            warnings = (
+                'BigQuery job did not report num_dml_affected_rows; '
+                'affected row count is unreported (0).',
+            )
+    else:
+        ld = dml if dml is not None else 0
+        rows = handle.rows_input if handle.format_used == 'dataframe' else ld
+    return _sum(
+        handle.operation, t0, handle.format_used, rows, ld, nb=nb, warnings=warnings
+    )
+
+
+def _load_summary_from_job(
+    handle: BigQueryJobHandle, job: object, t0: float
+) -> modes.OperationSummary:
+    nb, _ = _job_metrics(job)
+    out_rows = getattr(job, 'output_rows', None)
+    ld = (
+        out_rows
+        if isinstance(out_rows, int) and not isinstance(out_rows, bool)
+        else handle.rows_input
+    )
+    return _sum(handle.operation, t0, handle.format_used, handle.rows_input, ld, nb=nb)
+
+
+def _meta_str(meta: Mapping[str, CheckpointPrimitive], key: str) -> str | None:
+    value = meta.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _meta_int(
+    meta: Mapping[str, CheckpointPrimitive], key: str, *, default: int
+) -> int:
+    value = meta.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return value
+
+
+def _meta_bool(
+    meta: Mapping[str, CheckpointPrimitive], key: str, *, default: bool
+) -> bool:
+    value = meta.get(key)
+    return value if isinstance(value, bool) else default
+
+
+def _ensure_read_dataframe_deps() -> None:
+    _ = _bq()
+    _ = require_module(
+        'pandas', extra='dataframe', feature='BigQueryBackend.read_dataframe'
+    )
+    _ = require_module(
+        'pyarrow', extra='dataframe', feature='BigQueryBackend.read_dataframe'
+    )
+    _ = require_module(
+        'db_dtypes',
+        extra='bigquery',
+        package='db-dtypes',
+        feature='BigQueryBackend.read_dataframe',
+    )
+
+
+class _BQReconcileAdapter:
+    """ExternalJobAdapter bridging BigQueryBackend to reconcile_external_job."""
+
+    def __init__(
+        self,
+        backend: BigQueryBackend,
+        submit_fn: Callable[[str | None], tuple[str, Any, str | None, str | None]],
+    ) -> None:
+        self._backend = backend
+        self._submit_fn = submit_fn
+
+    def lookup(
+        self,
+        job_id: str,
+        project_id: str | None,
+        location: str | None,
+    ) -> tuple[ExternalJobState, Any]:
+        return self._backend.inspect_job_state(
+            job_id, project_id=project_id, location=location
+        )
+
+    def submit(
+        self,
+        job_id: str | None,
+    ) -> tuple[str, Any, str | None, str | None]:
+        return self._submit_fn(job_id)
+
+    def extract_state(self, job: object) -> ExternalJobState:
+        return _classify_bq_job_state(job)
+
+    def is_conflict(self, exc: Exception) -> bool:
+        conflict, _ = _bq_exceptions()
+        return isinstance(exc, conflict)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ReconcileSpec:
+    operation: str
+    fingerprint: str
+    project_id: str | None
+    location: str
+    options: BigQuerySubmitOptions
+    destination_table_id: str | None = None
+    has_dml_metrics: bool = True
+    rows_input: int = 0
+    format_used: str = 'sql'
 
 
 class BigQueryBackend:
@@ -276,22 +693,834 @@ class BigQueryBackend:
         cl, loc = self._read_ctx(target)
         return cl, target.bigquery_table_id(default_project=cl.project), loc
 
-    def read_dataframe(
-        self, sql: str, *, params: Mapping[str, Any] | None = None
-    ) -> pd.DataFrame:
+    def _initial_deadline_iso(self, explicit: str | None) -> str | None:
+        if explicit is not None:
+            return explicit
+        tmo_s = resolve_timeout_seconds(job_timeout_ms=self.job_timeout_ms)
+        dl = resolve_deadline_utc(timeout_seconds=tmo_s)
+        return dl.isoformat() if dl is not None else None
+
+    def get_job(
+        self,
+        job_id: str,
+        *,
+        project_id: str | None = None,
+        location: str | None = None,
+    ) -> Any:  # noqa: ANN401
+        cl, loc = self._read_ctx(location=location, project=project_id)
+        return cl.get_job(
+            job_id,
+            project=project_id or getattr(cl, 'project', None),
+            location=loc,
+        )
+
+    def inspect_job_state(
+        self,
+        job_id: str,
+        *,
+        project_id: str | None = None,
+        location: str | None = None,
+    ) -> tuple[ExternalJobState, Any]:
+        _, not_found = _bq_exceptions()
+        try:
+            job = self.get_job(job_id, project_id=project_id, location=location)
+        except not_found:
+            return 'not_found', None
+        return _classify_bq_job_state(job), job
+
+    def cancel_job(
+        self,
+        job_id: str,
+        *,
+        project_id: str | None = None,
+        location: str | None = None,
+    ) -> None:
+        cl, loc = self._read_ctx(location=location, project=project_id)
+        cl.cancel_job(
+            job_id,
+            project=project_id or getattr(cl, 'project', None),
+            location=loc,
+        )
+
+    def cleanup_claimed_shell_by_created(
+        self,
+        tid: str,
+        created_iso: str | None,
+        *,
+        location: str | None = None,
+        project: str | None = None,
+    ) -> None:
+        if created_iso is None:
+            return
+        cl, _ = self._read_ctx(location=location, project=project)
+        _, not_found = _bq_exceptions()
+        try:
+            cur_tbl = cl.get_table(tid)
+        except not_found:
+            return
+        if _table_created_iso(cur_tbl) == created_iso and (cur_tbl.num_rows or 0) == 0:
+            cl.delete_table(tid, not_found_ok=True)
+
+    def _notify_if_created_by_iso(
+        self,
+        tid: str | None,
+        created_iso: str | None,
+        on_table_created: Callable[[], None] | None,
+        *,
+        location: str | None = None,
+        project: str | None = None,
+    ) -> None:
+        if tid is None or created_iso is None or on_table_created is None:
+            return
+        cl, _ = self._read_ctx(location=location, project=project)
+        _, not_found = _bq_exceptions()
+        try:
+            cur_tbl = cl.get_table(tid)
+        except not_found:
+            return
+        if _table_created_iso(cur_tbl) == created_iso:
+            on_table_created()
+
+    def mark_checkpoint_phase(
+        self,
+        handle: BigQueryJobHandle,
+        *,
+        context: Mapping[str, Any] | None,
+        durable: bool = True,
+        phase: RecoveryPhase,
+    ) -> None:
+        store = TaskStateCheckpointStore(context, durable=durable)
+        if not store.is_active or not handle.checkpoint_fingerprint:
+            return
+        checkpoint = JobCheckpoint(
+            backend='bigquery',
+            operation=handle.operation,
+            phase=phase,
+            job_id=handle.job_id,
+            fingerprint=handle.checkpoint_fingerprint,
+            phase_key=handle.checkpoint_phase_key,
+            project_id=handle.project_id,
+            location=handle.location,
+            conn_id=handle.conn_id,
+            generation=handle.checkpoint_generation,
+            deadline_iso=handle.deadline_iso,
+            metadata={
+                'destination_table_id': handle.destination_table_id,
+                'claimed_table_created': handle.claimed_table_created,
+                'has_dml_metrics': handle.has_dml_metrics,
+                'rows_input': handle.rows_input,
+                'format_used': handle.format_used,
+            },
+        )
+        store.save(checkpoint)
+
+    def _reconcile_job(
+        self,
+        spec: _ReconcileSpec,
+        submit_fn: Callable[[str | None], tuple[str, Any, str | None, str | None]],
+        captured: dict[str, Any],
+    ) -> tuple[BigQueryJobHandle, Any]:
+        opts = spec.options
+        store = TaskStateCheckpointStore(opts.context, durable=opts.durable)
+        identity = extract_task_identity(opts.context) if store.is_active else None
+        base_meta: dict[str, CheckpointPrimitive] = {
+            'destination_table_id': spec.destination_table_id,
+            'claimed_table_created': None,
+            'has_dml_metrics': spec.has_dml_metrics,
+            'rows_input': spec.rows_input,
+            'format_used': spec.format_used,
+        }
+        request = ReconciliationRequest(
+            store=store,
+            identity=identity,
+            backend='bigquery',
+            operation=spec.operation,
+            fingerprint=spec.fingerprint,
+            phase_key=opts.phase_key,
+            conn_id=self.conn_id,
+            project_id=spec.project_id,
+            location=spec.location,
+            deadline_iso=self._initial_deadline_iso(opts.deadline_iso),
+            metadata=base_meta,
+            target_phase=opts.target_phase,
+        )
+        reconciled = reconcile_external_job(
+            request, _BQReconcileAdapter(self, submit_fn)
+        )
+        ckpt = reconciled.checkpoint
+        meta = dict(ckpt.metadata)
+        updated = False
+        for key in (
+            'claimed_table_created',
+            'destination_table_id',
+            'has_dml_metrics',
+            'rows_input',
+            'format_used',
+        ):
+            if key in captured and captured[key] is not None:
+                meta[key] = captured[key]
+                updated = True
+        if updated and store.is_active:
+            store.save(
+                JobCheckpoint(
+                    backend='bigquery',
+                    operation=ckpt.operation,
+                    phase=ckpt.phase,
+                    job_id=ckpt.job_id,
+                    fingerprint=ckpt.fingerprint,
+                    phase_key=ckpt.phase_key,
+                    project_id=ckpt.project_id,
+                    location=ckpt.location,
+                    conn_id=ckpt.conn_id,
+                    generation=ckpt.generation,
+                    deadline_iso=ckpt.deadline_iso,
+                    metadata=meta,
+                )
+            )
+        job = reconciled.job
+        proj = str(
+            ckpt.project_id or getattr(job, 'project', None) or spec.project_id or ''
+        )
+        loc = str(ckpt.location or getattr(job, 'location', None) or spec.location)
+        handle = BigQueryJobHandle(
+            job_id=ckpt.job_id,
+            project_id=proj,
+            location=loc,
+            conn_id=self.conn_id,
+            operation=spec.operation,
+            state=reconciled.state,
+            destination_table_id=_meta_str(meta, 'destination_table_id'),
+            claimed_table_created=_meta_str(meta, 'claimed_table_created'),
+            has_dml_metrics=_meta_bool(
+                meta, 'has_dml_metrics', default=spec.has_dml_metrics
+            ),
+            rows_input=_meta_int(meta, 'rows_input', default=spec.rows_input),
+            format_used=_meta_str(meta, 'format_used') or spec.format_used,
+            reattached=reconciled.reattached,
+            checkpoint_phase_key=ckpt.phase_key,
+            checkpoint_generation=ckpt.generation,
+            checkpoint_fingerprint=ckpt.fingerprint,
+            deadline_iso=ckpt.deadline_iso,
+        )
+        if not captured.get('notified') and opts.on_job_submitted is not None:
+            opts.on_job_submitted(handle.job_id, handle.project_id, handle.location)
+        return handle, job
+
+    def _finish_submit(
+        self,
+        job_id: str | None,
+        job: object,
+        cl: bq.Client,
+        loc: str,
+        opts: BigQuerySubmitOptions,
+        captured: dict[str, Any],
+    ) -> tuple[str, Any, str | None, str | None]:
+        jid = str(job_id or getattr(job, 'job_id', None) or f'airsql_{uuid4().hex}')
+        proj = str(
+            getattr(job, 'project', None)
+            or opts.project
+            or getattr(cl, 'project', None)
+            or ''
+        )
+        resolved_loc = str(getattr(job, 'location', None) or loc)
+        if opts.on_job_submitted is not None:
+            opts.on_job_submitted(jid, proj, resolved_loc)
+            captured['notified'] = True
+        return jid, job, proj or None, resolved_loc
+
+    def submit_ddl(
+        self,
+        sql: str,
+        *,
+        options: BigQuerySubmitOptions | None = None,
+    ) -> tuple[BigQueryJobHandle, Any]:
+        opts = options or BigQuerySubmitOptions()
+        cl, loc = self._read_ctx(location=opts.location, project=opts.project)
+        proj = opts.project or getattr(cl, 'project', None)
+        qp = _qp(opts.params)
+        fp = compute_operation_fingerprint(
+            'bigquery', 'ddl', sql, opts.params, loc, proj
+        )
+        captured: dict[str, Any] = {}
+
+        def _submit(
+            job_id: str | None,
+        ) -> tuple[str, Any, str | None, str | None]:
+            job = cl.query(
+                sql,
+                job_config=self._qcfg(qp),
+                location=loc,
+                **_optional_job_id_kw(job_id),
+            )
+            return self._finish_submit(job_id, job, cl, loc, opts, captured)
+
+        spec = _ReconcileSpec(
+            operation='ddl',
+            fingerprint=fp,
+            project_id=proj,
+            location=loc,
+            options=opts,
+            has_dml_metrics=False,
+            format_used='sql',
+        )
+        return self._reconcile_job(spec, _submit, captured)
+
+    def submit_read_query(
+        self,
+        sql: str,
+        *,
+        operation: Literal['dataframe', 'records', 'scalar', 'check'],
+        options: BigQuerySubmitOptions | None = None,
+    ) -> tuple[BigQueryJobHandle, Any]:
+        if operation == 'dataframe':
+            _ensure_read_dataframe_deps()
+        opts = options or BigQuerySubmitOptions()
+        cl, loc = self._read_ctx(location=opts.location, project=opts.project)
+        proj = opts.project or getattr(cl, 'project', None)
+        qp = _qp(opts.params)
+        op_name = f'read_{operation}'
+        fp = compute_operation_fingerprint(
+            'bigquery', op_name, sql, opts.params, loc, proj
+        )
+        captured: dict[str, Any] = {}
+
+        def _submit(
+            job_id: str | None,
+        ) -> tuple[str, Any, str | None, str | None]:
+            job = cl.query(
+                sql,
+                job_config=self._qcfg(qp),
+                location=loc,
+                **_optional_job_id_kw(job_id),
+            )
+            return self._finish_submit(job_id, job, cl, loc, opts, captured)
+
+        spec = _ReconcileSpec(
+            operation=op_name,
+            fingerprint=fp,
+            project_id=proj,
+            location=loc,
+            options=opts,
+            has_dml_metrics=False,
+            format_used='sql',
+        )
+        return self._reconcile_job(spec, _submit, captured)
+
+    def submit_sql_to_table(
+        self,
+        sql: str,
+        target: Table,
+        mode: modes.WriteMode,
+        *,
+        options: BigQuerySubmitOptions | None = None,
+    ) -> tuple[BigQueryJobHandle, Any]:
+        opts = options or BigQuerySubmitOptions()
+        if isinstance(mode, modes.ExecuteDDL):
+            ddl_opts = BigQuerySubmitOptions(
+                params=opts.params,
+                context=opts.context,
+                durable=opts.durable,
+                deadline_iso=opts.deadline_iso,
+                target_phase=opts.target_phase,
+                phase_key=opts.phase_key,
+                on_table_created=opts.on_table_created,
+                location=opts.location or target.location,
+                project=opts.project or target.project,
+                on_job_submitted=opts.on_job_submitted,
+            )
+            return self.submit_ddl(sql, options=ddl_opts)
+        cl, tid, loc = self._ctx(target)
+        proj = target.project or opts.project or getattr(cl, 'project', None)
+        op = type(mode).__name__.lower()
+        qp = _qp(opts.params)
+        fp = compute_operation_fingerprint(
+            'bigquery',
+            op,
+            sql,
+            _target_fingerprint(target, tid),
+            _mode_fingerprint(mode),
+            opts.params,
+            loc,
+            proj,
+        )
+        captured: dict[str, Any] = {}
+
+        def _submit(
+            job_id: str | None,
+        ) -> tuple[str, Any, str | None, str | None]:
+            job = self._submit_sql_write(
+                (cl, tid, loc),
+                sql,
+                target,
+                mode,
+                qp,
+                job_id=job_id,
+                on_table_created=opts.on_table_created,
+                captured=captured,
+            )
+            return self._finish_submit(job_id, job, cl, loc, opts, captured)
+
+        spec = _ReconcileSpec(
+            operation=op,
+            fingerprint=fp,
+            project_id=proj,
+            location=loc,
+            options=opts,
+            destination_table_id=tid,
+            has_dml_metrics=True,
+            format_used='sql',
+        )
+        return self._reconcile_job(spec, _submit, captured)
+
+    def _submit_sql_write(
+        self,
+        ctx: tuple[bq.Client, str, str],
+        sql: str,
+        target: Table,
+        mode: modes.WriteMode,
+        qp: Sequence[bq.ScalarQueryParameter | bq.ArrayQueryParameter],
+        *,
+        job_id: str | None,
+        on_table_created: Callable[[], None] | None,
+        captured: dict[str, Any],
+    ) -> object:
+        cl, tid, loc = ctx
+        conflict, _ = _bq_exceptions()
+        if isinstance(mode, modes.Merge):
+            pr = cl.query(sql, job_config=self._qcfg(qp, dry=True), location=loc)
+            sc = [f.name for f in pr.schema] if pr.schema else []
+            stmt = self._build_merge_statement(
+                cl, target, tid, mode, f'({sql})', sc, qp
+            )
+            return cl.query(
+                stmt,
+                job_config=self._qcfg(qp),
+                location=loc,
+                **_optional_job_id_kw(job_id),
+            )
+        check_exists = (
+            isinstance(mode, (modes.FailIfExists, modes.DeleteInsert))
+            or on_table_created is not None
+        )
+        existed = self._exists(cl, tid) if check_exists else False
+        if isinstance(mode, modes.FailIfExists) and existed:
+            raise ValueError(f'Table {target} already exists')
+        need_schema = not existed and (
+            isinstance(mode, modes.FailIfExists) or on_table_created is not None
+        )
+        claim_schema = (
+            self._sql_claim_schema(cl, sql, target, loc, qp) if need_schema else None
+        )
+        claimed_tbl, exists_now = self._claim_if_needed(
+            ctx,
+            target,
+            mode,
+            existed=existed,
+            on_table_created=on_table_created,
+            schema=claim_schema,
+        )
+        captured['claimed_table_created'] = _table_created_iso(claimed_tbl)
+        if claimed_tbl is None and isinstance(mode, modes.DeleteInsert) and exists_now:
+            stmt = _DELETE_INSERT_TX.substitute(
+                tid=_q(tid), where=mode.where, src=sql.strip().rstrip(';')
+            )
+            return cl.query(
+                stmt,
+                job_config=self._qcfg(qp),
+                location=loc,
+                **_optional_job_id_kw(job_id),
+            )
+        cfg = self._qcfg(qp, destination=tid, jkw=_jkw(target, self._disp(mode)))
+        try:
+            job = self._with_ds_submit(
+                cl,
+                tid,
+                loc,
+                lambda: cl.query(
+                    sql,
+                    job_config=cfg,
+                    location=loc,
+                    **_optional_job_id_kw(job_id),
+                ),
+            )
+        except Exception as exc:
+            if not isinstance(exc, conflict):
+                self._cleanup_claimed_shell(cl, tid, claimed_tbl)
+            raise
+        if claimed_tbl is not None and on_table_created is not None:
+            on_table_created()
+        return job
+
+    def submit_load_dataframe(
+        self,
+        df: pd.DataFrame,
+        target: Table,
+        mode: modes.WriteMode,
+        *,
+        timestamp_column: str | None = None,
+        stage_table_id: str | None = None,
+        options: BigQuerySubmitOptions | None = None,
+    ) -> tuple[BigQueryJobHandle, Any]:
+        if stage_table_id is None and isinstance(mode, modes.ExecuteDDL):
+            raise TypeError('ExecuteDDL mode is not supported for write_dataframe')
         _ = _bq()
         _ = require_module(
-            'pandas', extra='dataframe', feature='BigQueryBackend.read_dataframe'
+            'pandas', extra='dataframe', feature='BigQueryBackend.write_dataframe'
         )
-        _ = require_module(
-            'pyarrow', extra='dataframe', feature='BigQueryBackend.read_dataframe'
+        orig_cols = [str(c) for c in df.columns]
+        if not orig_cols:
+            raise ValueError('Source DataFrame has no columns')
+        opts = options or BigQuerySubmitOptions()
+        cl, tid, loc = self._ctx(target)
+        proj = target.project or opts.project or getattr(cl, 'project', None)
+        dest_tid = stage_table_id or tid
+        op = 'stage_load' if stage_table_id is not None else type(mode).__name__.lower()
+        fp = compute_operation_fingerprint(
+            'bigquery',
+            op,
+            dest_tid,
+            _target_fingerprint(target, tid),
+            _mode_fingerprint(mode),
+            timestamp_column,
+            loc,
+            proj,
+            _df_fingerprint(df),
         )
-        _ = require_module(
-            'db_dtypes',
-            extra='bigquery',
-            package='db-dtypes',
-            feature='BigQueryBackend.read_dataframe',
+        captured: dict[str, Any] = {}
+
+        def _submit(
+            job_id: str | None,
+        ) -> tuple[str, Any, str | None, str | None]:
+            if stage_table_id is not None:
+                job = self._load_df_submit(
+                    cl, df, target, stage_table_id, 'WRITE_TRUNCATE', loc, job_id=job_id
+                )
+            else:
+                job = self._submit_df_write(
+                    (cl, tid, loc),
+                    df,
+                    target,
+                    mode,
+                    timestamp_column=timestamp_column,
+                    on_table_created=opts.on_table_created,
+                    job_id=job_id,
+                    captured=captured,
+                )
+            return self._finish_submit(job_id, job, cl, loc, opts, captured)
+
+        spec = _ReconcileSpec(
+            operation=op,
+            fingerprint=fp,
+            project_id=proj,
+            location=loc,
+            options=opts,
+            destination_table_id=dest_tid,
+            has_dml_metrics=False,
+            rows_input=len(df),
+            format_used='dataframe',
         )
+        return self._reconcile_job(spec, _submit, captured)
+
+    def _submit_df_write(
+        self,
+        ctx: tuple[bq.Client, str, str],
+        df: pd.DataFrame,
+        target: Table,
+        mode: modes.WriteMode,
+        *,
+        timestamp_column: str | None,
+        on_table_created: Callable[[], None] | None,
+        job_id: str | None,
+        captured: dict[str, Any],
+    ) -> object:
+        cl, tid, loc = ctx
+        conflict, _ = _bq_exceptions()
+        orig_cols = [str(c) for c in df.columns]
+        existed, schema = self._inspect_table(cl, tid)
+        if isinstance(mode, modes.FailIfExists) and existed:
+            raise ValueError(f'Table {target} already exists')
+        if not isinstance(mode, modes.FailIfExists) and not (
+            isinstance(mode, modes.Replace) and not mode.truncate
+        ):
+            _bk.validate_matched_columns(
+                orig_cols, list(schema), is_empty=df.empty, target_label=target
+            )
+        prep = _bk.apply_automatic_timestamps(
+            self, df, target, timestamp_column, schema=schema
+        )
+        claim_schema = (
+            _df_schema_fields(prep, target)
+            if not existed
+            and (isinstance(mode, modes.FailIfExists) or on_table_created is not None)
+            and (target.schema_fields or target.partition_by or target.cluster_by)
+            else None
+        )
+        claimed_tbl, _ = self._claim_if_needed(
+            ctx,
+            target,
+            mode,
+            existed=existed,
+            on_table_created=on_table_created,
+            schema=claim_schema,
+        )
+        captured['claimed_table_created'] = _table_created_iso(claimed_tbl)
+        captured['rows_input'] = len(prep)
+        disp = self._disp(mode)
+        try:
+            job = self._load_df_submit(cl, prep, target, tid, disp, loc, job_id=job_id)
+        except Exception as exc:
+            if not isinstance(exc, conflict):
+                self._cleanup_claimed_shell(cl, tid, claimed_tbl)
+            raise
+        if claimed_tbl is not None and on_table_created is not None:
+            on_table_created()
+        return job
+
+    def submit_staged_dataframe_dml(
+        self,
+        *,
+        stage_table_id: str,
+        stage_columns: Sequence[str],
+        target: Table,
+        mode: modes.Merge | modes.DeleteInsert,
+        rows_input: int,
+        options: BigQuerySubmitOptions | None = None,
+    ) -> tuple[BigQueryJobHandle, Any]:
+        opts = options or BigQuerySubmitOptions()
+        cl, tid, loc = self._ctx(target)
+        proj = target.project or opts.project or getattr(cl, 'project', None)
+        op = type(mode).__name__.lower()
+        cols = list(stage_columns)
+        fp = compute_operation_fingerprint(
+            'bigquery',
+            f'staged_{op}',
+            stage_table_id,
+            cols,
+            _target_fingerprint(target, tid),
+            _mode_fingerprint(mode),
+            rows_input,
+            loc,
+            proj,
+        )
+        captured: dict[str, Any] = {}
+
+        def _submit(
+            job_id: str | None,
+        ) -> tuple[str, Any, str | None, str | None]:
+            if isinstance(mode, modes.Merge):
+                if mode.pre_truncate and rows_input == 0:
+                    raise ValueError(
+                        'Refusing to pre_truncate target with 0 rows in source DataFrame'
+                    )
+                stmt = self._build_merge_statement(
+                    cl, target, tid, mode, _q(stage_table_id), cols, qp=None
+                )
+            else:
+                stmt = _DELETE_INSERT_TX.substitute(
+                    tid=_q(tid),
+                    where=mode.where,
+                    src=_SELECT_ALL.substitute(src=_q(stage_table_id)),
+                )
+            job = cl.query(
+                stmt,
+                job_config=self._qcfg(),
+                location=loc,
+                **_optional_job_id_kw(job_id),
+            )
+            return self._finish_submit(job_id, job, cl, loc, opts, captured)
+
+        spec = _ReconcileSpec(
+            operation=op,
+            fingerprint=fp,
+            project_id=proj,
+            location=loc,
+            options=opts,
+            destination_table_id=tid,
+            has_dml_metrics=True,
+            rows_input=rows_input,
+            format_used='dataframe',
+        )
+        return self._reconcile_job(spec, _submit, captured)
+
+    def _resolve_job_for_finalize(self, handle: BigQueryJobHandle, job: object) -> Any:  # noqa: ANN401
+        if job is not None:
+            return job
+        return self.get_job(
+            handle.job_id, project_id=handle.project_id, location=handle.location
+        )
+
+    def finalize_sql_job(
+        self,
+        handle: BigQueryJobHandle,
+        *,
+        timeout: float | None = None,
+        job: object = None,
+        t0: float | None = None,
+    ) -> modes.OperationSummary:
+        start = t0 if t0 is not None else time.monotonic()
+        tmo = _remaining_timeout_seconds(handle.deadline_iso, timeout)
+        resolved = self._resolve_job_for_finalize(handle, job)
+        try:
+            _raise_if_job_error(resolved, handle.job_id)
+            resolved.result(timeout=tmo)
+        except Exception:
+            if handle.destination_table_id and handle.claimed_table_created:
+                self.cleanup_claimed_shell_by_created(
+                    handle.destination_table_id,
+                    handle.claimed_table_created,
+                    location=handle.location,
+                    project=handle.project_id,
+                )
+            raise
+        return _sql_summary_from_job(handle, resolved, start)
+
+    def finalize_read_dataframe(
+        self,
+        handle: BigQueryJobHandle,
+        *,
+        timeout: float | None = None,
+        job: object = None,
+    ) -> pd.DataFrame:
+        tmo = _remaining_timeout_seconds(handle.deadline_iso, timeout)
+        resolved = self._resolve_job_for_finalize(handle, job)
+        _raise_if_job_error(resolved, handle.job_id)
+        return _bk.normalize_dataframe_dtypes(
+            resolved.result(timeout=tmo).to_dataframe()
+        )
+
+    def finalize_read_records(
+        self,
+        handle: BigQueryJobHandle,
+        *,
+        as_dict: bool = True,
+        timeout: float | None = None,
+        job: object = None,
+    ) -> list[dict[str, Any]] | list[tuple[Any, ...]]:
+        tmo = _remaining_timeout_seconds(handle.deadline_iso, timeout)
+        resolved = self._resolve_job_for_finalize(handle, job)
+        _raise_if_job_error(resolved, handle.job_id)
+        res = resolved.result(timeout=tmo)
+        return _format_records(res, resolved, as_dict=as_dict)
+
+    def finalize_read_scalar(
+        self,
+        handle: BigQueryJobHandle,
+        *,
+        timeout: float | None = None,
+        job: object = None,
+    ) -> object:
+        tmo = _remaining_timeout_seconds(handle.deadline_iso, timeout)
+        resolved = self._resolve_job_for_finalize(handle, job)
+        _raise_if_job_error(resolved, handle.job_id)
+        res = resolved.result(timeout=tmo)
+        return _extract_scalar(res)
+
+    def finalize_load_dataframe(
+        self,
+        handle: BigQueryJobHandle,
+        *,
+        timeout: float | None = None,
+        job: object = None,
+        t0: float | None = None,
+    ) -> modes.OperationSummary:
+        start = t0 if t0 is not None else time.monotonic()
+        tmo = _remaining_timeout_seconds(handle.deadline_iso, timeout)
+        resolved = self._resolve_job_for_finalize(handle, job)
+        try:
+            _raise_if_job_error(resolved, handle.job_id)
+            resolved.result(timeout=tmo)
+        except Exception:
+            if handle.destination_table_id and handle.claimed_table_created:
+                self.cleanup_claimed_shell_by_created(
+                    handle.destination_table_id,
+                    handle.claimed_table_created,
+                    location=handle.location,
+                    project=handle.project_id,
+                )
+            raise
+        return _load_summary_from_job(handle, resolved, start)
+
+    def _run_durable_read[R](
+        self,
+        handle: BigQueryJobHandle,
+        job: object,
+        *,
+        context: Mapping[str, Any] | None,
+        durable: bool,
+        finalize_fn: Callable[[], R],
+    ) -> R:
+        try:
+            _raise_if_handle_failed(handle, job)
+            result = finalize_fn()
+        except Exception:
+            self.mark_checkpoint_phase(
+                handle, context=context, durable=durable, phase='failed'
+            )
+            raise
+        self.mark_checkpoint_phase(
+            handle, context=context, durable=durable, phase='completed'
+        )
+        return result
+
+    def _run_durable_write(
+        self,
+        handle: BigQueryJobHandle,
+        job: object,
+        *,
+        context: Mapping[str, Any] | None,
+        durable: bool,
+        t0: float,
+        is_load: bool = False,
+    ) -> modes.OperationSummary:
+        try:
+            _raise_if_handle_failed(handle, job)
+            if (
+                handle.state == 'succeeded'
+                and str(getattr(job, 'state', '')).upper() == 'DONE'
+            ):
+                summary = (
+                    _load_summary_from_job(handle, job, t0)
+                    if is_load
+                    else _sql_summary_from_job(handle, job, t0)
+                )
+            elif is_load:
+                summary = self.finalize_load_dataframe(handle, job=job, t0=t0)
+            else:
+                summary = self.finalize_sql_job(handle, job=job, t0=t0)
+        except Exception:
+            self.mark_checkpoint_phase(
+                handle, context=context, durable=durable, phase='failed'
+            )
+            raise
+        self.mark_checkpoint_phase(
+            handle, context=context, durable=durable, phase='completed'
+        )
+        return summary
+
+    def read_dataframe(
+        self,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        context: Mapping[str, Any] | None = None,
+        durable: bool = True,
+    ) -> pd.DataFrame:
+        _ensure_read_dataframe_deps()
+        if _is_durable_active(context, durable=durable):
+            handle, job = self.submit_read_query(
+                sql,
+                operation='dataframe',
+                options=BigQuerySubmitOptions(
+                    params=params, context=context, durable=durable
+                ),
+            )
+            return self._run_durable_read(
+                handle,
+                job,
+                context=context,
+                durable=durable,
+                finalize_fn=lambda: self.finalize_read_dataframe(handle, job=job),
+            )
         cl, loc = self._read_ctx()
         job = cl.query(sql, job_config=self._qcfg(_qp(params)), location=loc)
         return _bk.normalize_dataframe_dtypes(job.result(timeout=_TMO).to_dataframe())
@@ -302,39 +1531,58 @@ class BigQueryBackend:
         *,
         params: Mapping[str, Any] | None = None,
         as_dict: bool = True,
+        context: Mapping[str, Any] | None = None,
+        durable: bool = True,
     ) -> list[dict[str, Any]] | list[tuple[Any, ...]]:
+        if _is_durable_active(context, durable=durable):
+            handle, job = self.submit_read_query(
+                sql,
+                operation='records',
+                options=BigQuerySubmitOptions(
+                    params=params, context=context, durable=durable
+                ),
+            )
+            return self._run_durable_read(
+                handle,
+                job,
+                context=context,
+                durable=durable,
+                finalize_fn=lambda: self.finalize_read_records(
+                    handle, as_dict=as_dict, job=job
+                ),
+            )
         cl, loc = self._read_ctx()
         job = cl.query(sql, job_config=self._qcfg(_qp(params)), location=loc)
         res = job.result(timeout=_TMO)
-        rows = list(res)
-        if not rows:
-            return []
-        if not as_dict:
-            return [tuple(r.values() if hasattr(r, 'values') else r) for r in rows]
-        schema = getattr(res, 'schema', None) or getattr(job, 'schema', None) or []
-        cols = [f.name for f in schema]
-        return [
-            dict(r.items())
-            if hasattr(r, 'items')
-            else (
-                dict(zip(cols, r, strict=False))
-                if cols
-                else {str(i): v for i, v in enumerate(r)}
-            )
-            for r in rows
-        ]
+        return _format_records(res, job, as_dict=as_dict)
 
     def read_scalar(
-        self, sql: str, *, params: Mapping[str, Any] | None = None
+        self,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        context: Mapping[str, Any] | None = None,
+        durable: bool = True,
     ) -> object:
+        if _is_durable_active(context, durable=durable):
+            handle, job = self.submit_read_query(
+                sql,
+                operation='scalar',
+                options=BigQuerySubmitOptions(
+                    params=params, context=context, durable=durable
+                ),
+            )
+            return self._run_durable_read(
+                handle,
+                job,
+                context=context,
+                durable=durable,
+                finalize_fn=lambda: self.finalize_read_scalar(handle, job=job),
+            )
         cl, loc = self._read_ctx()
         job = cl.query(sql, job_config=self._qcfg(_qp(params)), location=loc)
         res = job.result(timeout=_TMO)
-        first = next(iter(res), None)
-        if first is None:
-            return None
-        vals = tuple(first.values()) if hasattr(first, 'values') else tuple(first)
-        return vals[0] if vals else None
+        return _extract_scalar(res)
 
     def execute_ddl(
         self,
@@ -344,8 +1592,24 @@ class BigQueryBackend:
         params: Mapping[str, Any] | None = None,
         location: str | None = None,
         project: str | None = None,
+        context: Mapping[str, Any] | None = None,
+        durable: bool = True,
     ) -> modes.OperationSummary:
         t0 = time.monotonic()
+        if not dry_run and _is_durable_active(context, durable=durable):
+            handle, job = self.submit_ddl(
+                sql,
+                options=BigQuerySubmitOptions(
+                    params=params,
+                    context=context,
+                    durable=durable,
+                    location=location,
+                    project=project,
+                ),
+            )
+            return self._run_durable_write(
+                handle, job, context=context, durable=durable, t0=t0
+            )
         cl, loc = self._read_ctx(location=location, project=project)
         job = cl.query(
             sql, job_config=self._qcfg(_qp(params), dry=dry_run), location=loc
@@ -378,7 +1642,7 @@ class BigQueryBackend:
             return False, {}
         return True, {f.name: f.field_type for f in tbl.schema}
 
-    def execute_sql_to_table(
+    def execute_sql_to_table(  # noqa: PLR0913
         self,
         sql: str,
         target: Table,
@@ -388,6 +1652,8 @@ class BigQueryBackend:
         timestamp_column: str | None = None,
         params: Mapping[str, Any] | None = None,
         on_table_created: Callable[[], None] | None = None,
+        context: Mapping[str, Any] | None = None,
+        durable: bool = True,
     ) -> modes.OperationSummary:
         _ = timestamp_column
         if isinstance(mode, modes.ExecuteDDL):
@@ -397,8 +1663,34 @@ class BigQueryBackend:
                 params=params,
                 location=target.location,
                 project=target.project,
+                context=context,
+                durable=durable,
             )
-        t0, op, qp = time.monotonic(), type(mode).__name__.lower(), _qp(params)
+        t0, op = time.monotonic(), type(mode).__name__.lower()
+        if not dry_run and _is_durable_active(context, durable=durable):
+            handle, job = self.submit_sql_to_table(
+                sql,
+                target,
+                mode,
+                options=BigQuerySubmitOptions(
+                    params=params,
+                    context=context,
+                    durable=durable,
+                    on_table_created=on_table_created,
+                ),
+            )
+            summary = self._run_durable_write(
+                handle, job, context=context, durable=durable, t0=t0
+            )
+            self._notify_if_created_by_iso(
+                handle.destination_table_id,
+                handle.claimed_table_created,
+                on_table_created,
+                location=handle.location,
+                project=handle.project_id,
+            )
+            return summary
+        qp = _qp(params)
         cl, tid, loc = self._ctx(target)
         if dry_run:
             job = cl.query(sql, job_config=self._qcfg(qp, dry=True), location=loc)
@@ -422,6 +1714,116 @@ class BigQueryBackend:
             rows = dml
         return _sum(op, t0, 'sql', rows, rows, nb=nb, warnings=warnings)
 
+    def _durable_staged_df_write(
+        self,
+        df: pd.DataFrame,
+        target: Table,
+        mode: modes.Merge | modes.DeleteInsert,
+        *,
+        context: Mapping[str, Any] | None,
+        durable: bool,
+        t0: float,
+    ) -> modes.OperationSummary:
+        cl, tid, loc = self._ctx(target)
+        identity = extract_task_identity(context)
+        if identity is not None:
+            stage_fp = compute_operation_fingerprint('stage', tid, _df_fingerprint(df))
+            stage_tid = f'{tid}_tmp_{stage_fp[:12]}'
+        else:
+            stage_tid = f'{tid}_tmp_{uuid4().hex[:12]}'
+        stage_cols = [str(c) for c in df.columns]
+        try:
+            stage_handle, stage_job = self.submit_load_dataframe(
+                df,
+                target,
+                mode,
+                stage_table_id=stage_tid,
+                options=BigQuerySubmitOptions(
+                    context=context,
+                    durable=durable,
+                    phase_key='stage_load',
+                    location=loc,
+                    project=target.project,
+                ),
+            )
+            self._run_durable_write(
+                stage_handle,
+                stage_job,
+                context=context,
+                durable=durable,
+                t0=t0,
+                is_load=True,
+            )
+            dml_handle, dml_job = self.submit_staged_dataframe_dml(
+                stage_table_id=stage_tid,
+                stage_columns=stage_cols,
+                target=target,
+                mode=mode,
+                rows_input=len(df),
+                options=BigQuerySubmitOptions(
+                    context=context,
+                    durable=durable,
+                    phase_key='stage_dml',
+                    location=loc,
+                    project=target.project,
+                ),
+            )
+            return self._run_durable_write(
+                dml_handle, dml_job, context=context, durable=durable, t0=t0
+            )
+        finally:
+            cl.delete_table(stage_tid, not_found_ok=True)
+
+    def _durable_write_dataframe(
+        self,
+        df: pd.DataFrame,
+        target: Table,
+        mode: modes.WriteMode,
+        *,
+        timestamp_column: str | None,
+        on_table_created: Callable[[], None] | None,
+        context: Mapping[str, Any] | None,
+        durable: bool,
+        t0: float,
+    ) -> modes.OperationSummary:
+        if isinstance(mode, modes.Merge):
+            return self._durable_staged_df_write(
+                df, target, mode, context=context, durable=durable, t0=t0
+            )
+        if isinstance(mode, modes.DeleteInsert):
+            store = TaskStateCheckpointStore(context, durable=durable)
+            has_main = store.load('main') is not None
+            has_stage = (
+                store.load('stage_load') is not None
+                or store.load('stage_dml') is not None
+            )
+            if has_stage or (not has_main and self.table_exists(target)):
+                return self._durable_staged_df_write(
+                    df, target, mode, context=context, durable=durable, t0=t0
+                )
+        handle, job = self.submit_load_dataframe(
+            df,
+            target,
+            mode,
+            timestamp_column=timestamp_column,
+            options=BigQuerySubmitOptions(
+                context=context,
+                durable=durable,
+                on_table_created=on_table_created,
+            ),
+        )
+        summary = self._run_durable_write(
+            handle, job, context=context, durable=durable, t0=t0, is_load=True
+        )
+        self._notify_if_created_by_iso(
+            handle.destination_table_id,
+            handle.claimed_table_created,
+            on_table_created,
+            location=handle.location,
+            project=handle.project_id,
+        )
+        return summary
+
     def write_dataframe(
         self,
         df: pd.DataFrame,
@@ -431,6 +1833,8 @@ class BigQueryBackend:
         dry_run: bool = False,
         timestamp_column: str | None = None,
         on_table_created: Callable[[], None] | None = None,
+        context: Mapping[str, Any] | None = None,
+        durable: bool = True,
     ) -> modes.OperationSummary:
         if isinstance(mode, modes.ExecuteDDL):
             raise TypeError('ExecuteDDL mode is not supported for write_dataframe')
@@ -444,6 +1848,17 @@ class BigQueryBackend:
         orig_cols = [str(c) for c in df.columns]
         if not orig_cols:
             raise ValueError('Source DataFrame has no columns')
+        if _is_durable_active(context, durable=durable):
+            return self._durable_write_dataframe(
+                df,
+                target,
+                mode,
+                timestamp_column=timestamp_column,
+                on_table_created=on_table_created,
+                context=context,
+                durable=durable,
+                t0=t0,
+            )
         ctx = self._ctx(target)
         existed, schema = self._inspect_table(ctx[0], ctx[1])
         if isinstance(mode, modes.FailIfExists) and existed:
@@ -782,6 +2197,16 @@ class BigQueryBackend:
             job.result(timeout=_TMO)
         return job
 
+    def _with_ds_submit[JobT: (bq.QueryJob, bq.LoadJob)](
+        self, cl: bq.Client, tid: str, loc: str, fn: Callable[[], JobT]
+    ) -> JobT:
+        _, not_found = _bq_exceptions()
+        try:
+            return fn()
+        except not_found:
+            self._ensure_ds(cl, tid, loc)
+            return fn()
+
     def _load_df(
         self,
         cl: bq.Client,
@@ -800,17 +2225,45 @@ class BigQueryBackend:
             cl, tid, loc, lambda: ld(df, tid, job_config=cfg, location=loc)
         )
 
-    def _merge(
+    def _load_df_submit(
+        self,
+        cl: bq.Client,
+        df: pd.DataFrame,
+        target: Table,
+        tid: str,
+        disp: str,
+        loc: str,
+        *,
+        job_id: str | None = None,
+    ) -> bq.LoadJob:
+        mod = _bq()
+        sf = target.schema_fields
+        schema = [mod.SchemaField.from_api_repr(f) for f in sf] if sf else None
+        cfg = mod.LoadJobConfig(schema=schema, **_jkw(target, disp))
+        ld = cl.load_table_from_dataframe
+        return self._with_ds_submit(
+            cl,
+            tid,
+            loc,
+            lambda: ld(
+                df,
+                tid,
+                job_config=cfg,
+                location=loc,
+                **_optional_job_id_kw(job_id),
+            ),
+        )
+
+    def _build_merge_statement(
         self,
         cl: bq.Client,
         target: Table,
         tid: str,
         mode: modes.Merge,
-        loc: str,
         src: str,
         scols: list[str],
         qp: Sequence[bq.ScalarQueryParameter | bq.ArrayQueryParameter] | None = None,
-    ) -> tuple[int | None, int | None]:
+    ) -> str:
         if not mode.conflict_columns:
             raise ValueError('conflict_columns must not be empty')
         schema = self.get_table_schema(target)
@@ -827,6 +2280,20 @@ class BigQueryBackend:
         stmt = _merge_sql(tid, src, ins, mode.conflict_columns, upd, mode.update_where)
         if mode.pre_truncate and self._exists(cl, tid):
             stmt = _PRE_TRUNCATE_MERGE_TX.substitute(tid=_q(tid), merge=stmt)
+        return stmt
+
+    def _merge(
+        self,
+        cl: bq.Client,
+        target: Table,
+        tid: str,
+        mode: modes.Merge,
+        loc: str,
+        src: str,
+        scols: list[str],
+        qp: Sequence[bq.ScalarQueryParameter | bq.ArrayQueryParameter] | None = None,
+    ) -> tuple[int | None, int | None]:
+        stmt = self._build_merge_statement(cl, target, tid, mode, src, scols, qp)
         job = cl.query(stmt, job_config=self._qcfg(qp), location=loc)
         job.result(timeout=_TMO)
         return _job_metrics(job)
@@ -840,4 +2307,4 @@ class BigQueryBackend:
         return True
 
 
-__all__ = ['BigQueryBackend']
+__all__ = ['BigQueryBackend', 'BigQueryJobHandle', 'BigQuerySubmitOptions']
