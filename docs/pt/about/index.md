@@ -59,4 +59,6 @@ Visite o [repositório no GitHub](https://github.com/1cadumagalhaes/airsql) para
 
 ## Licença
 
-O AirSQL é distribuído sob a Licença MIT, tornando-o gratuito para uso em projetos pessoais e comerciais.
+O AirSQL é distribuído sob a [Licença MIT](https://github.com/1cadumagalhaes/airsql/blob/main/LICENSE), tornando-o gratuito para uso em projetos pessoais e comerciais.
+
+A proveniência e a atribuição de terceiros estão documentadas em [`THIRD_PARTY_NOTICES.md`](https://github.com/1cadumagalhaes/airsql/blob/main/THIRD_PARTY_NOTICES.md). Wheels e source distributions publicados no PyPI incluem `LICENSE` e `THIRD_PARTY_NOTICES.md`, sem código de terceiros vendorizado ou binários. O site de documentação hospeda localmente as fontes Inter e JetBrains Mono sob SIL OFL 1.1 (`docs/assets/fonts/`), e integrações de runtime e opcionais, como provedores do Apache Airflow e OpenLineage, continuam sendo dependências externas regidas por suas próprias licenças.
