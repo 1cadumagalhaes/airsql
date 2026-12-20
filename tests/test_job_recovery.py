@@ -341,6 +341,9 @@ def test_resumable_probe_uses_find_spec_without_importing(monkeypatch):
         seen.append(name)
         return object()
 
+    monkeypatch.delitem(
+        sys.modules, 'airflow.sdk.bases.resumablejobmixin', raising=False
+    )
     monkeypatch.setattr(importlib.util, 'find_spec', fake_find_spec)
     caps = detect_recovery_capabilities(None)
     assert seen == ['airflow.sdk.bases.resumablejobmixin']
@@ -358,6 +361,12 @@ def test_resumable_probe_handles_missing_parent_package(monkeypatch):
 
 
 def test_google_probe_does_not_import_provider_operator_or_trigger(monkeypatch):
+    monkeypatch.delitem(
+        sys.modules, 'airflow.providers.google.cloud.operators.bigquery', raising=False
+    )
+    monkeypatch.delitem(
+        sys.modules, 'airflow.providers.google.cloud.triggers.bigquery', raising=False
+    )
     monkeypatch.setattr(recovery, '_read_google_provider_version', lambda: '23.1.0')
     caps = detect_recovery_capabilities({'task_state_store': RichStore()})
     assert caps.google_provider_durable_supported is True
@@ -1430,3 +1439,739 @@ def test_build_bigquery_job_trigger_omits_cancel_on_kill_for_old_provider(
     assert captured['location'] is None
     assert captured['dataset_id'] is None
     assert captured['table_id'] is None
+
+
+# --- End-to-end BigQuery worker-crash durable recovery (#56) ---------------
+
+import json as _json  # noqa: E402
+
+import pandas as _pd  # noqa: E402
+from airflow.providers.google.cloud.hooks import bigquery as _bq_hook_mod  # noqa: E402
+from airflow.sdk import DAG as _DAG  # noqa: E402
+from google.api_core.exceptions import Conflict as _BQConflict  # noqa: E402
+from google.api_core.exceptions import NotFound as _BQNotFound  # noqa: E402
+from google.cloud import bigquery as _bq  # noqa: E402
+
+import airsql.transfers.bigquery_ops as _bq_ops  # noqa: E402
+from airsql import modes as _modes  # noqa: E402
+from airsql.decorators import sql as _sql  # noqa: E402
+from airsql.operators import (  # noqa: E402
+    SQLAppendOperator as _SQLAppendOperator,
+)
+from airsql.operators import (  # noqa: E402
+    SQLMergeOperator as _SQLMergeOperator,
+)
+from airsql.operators import (  # noqa: E402
+    SQLReplaceOperator as _SQLReplaceOperator,
+)
+from airsql.operators import (  # noqa: E402
+    SQLToTableOperator as _SQLToTableOperator,
+)
+from airsql.table import Table as _Table  # noqa: E402
+from airsql.transfers.bigquery_ops import (  # noqa: E402
+    BigQueryCopyTableOperator as _BigQueryCopyTableOperator,
+)
+from airsql.transfers.bigquery_ops import (  # noqa: E402
+    BigQueryLoadRecordsOperator as _BigQueryLoadRecordsOperator,
+)
+
+_CRED_KEY_FRAGMENTS = (
+    'password',
+    'passwd',
+    'secret',
+    'token',
+    'private_key',
+    'keyfile',
+    'credential',
+    'authorization',
+    'api_key',
+    'service_account',
+    'dsn',
+    'conn_uri',
+)
+_CRED_VALUE_PATTERNS = (
+    re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'),
+    re.compile(r'^bearer\s+\S+', re.IGNORECASE),
+    re.compile(r'://[^/\s:@]+:[^/\s@]+@'),
+)
+
+
+class _WorkerKilledError(BaseException):
+    """Simulated SIGKILL interrupting a worker right after external submit."""
+
+
+def _assert_checkpoint_hygiene(
+    store: RichStore,
+    *,
+    forbidden_strings: tuple[str, ...] = (),
+) -> list[dict[str, Any]]:
+    """Verify every persisted checkpoint is JSON-safe, cred-free, and payload-free."""
+    payloads: list[dict[str, Any]] = []
+    for key, raw in store.data.items():
+        if not key.startswith(DEFAULT_CHECKPOINT_PREFIX):
+            continue
+        encoded = _json.dumps(raw)
+        parsed = _json.loads(encoded)
+        assert isinstance(parsed, dict)
+        assert 'records' not in parsed
+        meta = parsed.get('metadata') or {}
+        assert isinstance(meta, dict)
+        assert 'records' not in meta
+        for field_key, field_val in [*parsed.items(), *meta.items()]:
+            lowered = str(field_key).lower()
+            assert not any(frag in lowered for frag in _CRED_KEY_FRAGMENTS), (
+                f'Credential key {field_key!r} persisted in checkpoint'
+            )
+            if isinstance(field_val, str):
+                for pat in _CRED_VALUE_PATTERNS:
+                    assert not pat.search(field_val), (
+                        f'Secret pattern matched in checkpoint field {field_key!r}'
+                    )
+        for forbidden in forbidden_strings:
+            assert forbidden not in encoded, (
+                f'Raw payload marker {forbidden!r} leaked into checkpoint'
+            )
+        payloads.append(parsed)
+    return payloads
+
+
+class _E2EBQResult:
+    def __init__(self, rows: list[tuple[Any, ...]] | None = None) -> None:
+        self._rows = list(rows or [])
+
+    def __iter__(self) -> Any:
+        return iter(self._rows)
+
+    def to_dataframe(self) -> _pd.DataFrame:
+        return _pd.DataFrame()
+
+
+class _E2EBQJob:
+    """In-memory BigQuery job tracking state, destination side-effects, and polls."""
+
+    def __init__(
+        self,
+        *,
+        job_id: str,
+        project: str,
+        location: str,
+        state: str = 'RUNNING',
+        error_result: dict[str, Any] | None = None,
+        num_dml_affected_rows: int | None = 2,
+        output_rows: int | None = 2,
+        schema: list[_bq.SchemaField] | None = None,
+        on_done: Any = None,
+    ) -> None:
+        self.job_id = job_id
+        self.project = project
+        self.location = location
+        self.state = state
+        self.error_result = error_result
+        self.num_dml_affected_rows = num_dml_affected_rows
+        self.output_rows = output_rows
+        self.total_bytes_processed = 1024
+        self.schema = list(schema or [])
+        self._on_done = on_done
+        self._applied = False
+        self.result_calls = 0
+
+    def apply_done(self) -> None:
+        if not self._applied and self.error_result is None and self._on_done:
+            self._applied = True
+            self._on_done()
+
+    def running(self) -> bool:
+        return self.state in {'PENDING', 'RUNNING'}
+
+    def result(
+        self, timeout: float | None = None, *, max_results: int | None = None
+    ) -> _E2EBQResult:
+        _ = (timeout, max_results)
+        self.result_calls += 1
+        if self.error_result is not None:
+            raise RuntimeError(str(self.error_result.get('message', 'job failed')))
+        self.state = 'DONE'
+        self.apply_done()
+        return _E2EBQResult()
+
+
+class _E2EBQClient:
+    """Stateful BigQuery client tracking real submit counts and destination rows."""
+
+    def __init__(
+        self,
+        project: str = 'test-project',
+        location: str = 'us-central1',
+    ) -> None:
+        self.project = project
+        self.default_location = location
+        self.jobs: dict[str, _E2EBQJob] = {}
+        self.tables: dict[str, _bq.Table] = {}
+        self.table_rows: dict[str, list[dict[str, Any]]] = {}
+        self.submit_job_ids: list[str | None] = []
+        self.lookup_job_ids: list[str] = []
+        self.default_schema: list[_bq.SchemaField] = [
+            _bq.SchemaField('id', 'INTEGER'),
+            _bq.SchemaField('name', 'STRING'),
+        ]
+        self.kill_on_next_submit = False
+        self.next_job_state = 'RUNNING'
+        self.next_error_result: dict[str, Any] | None = None
+        self._job_seq = 0
+        self._creation_seq = 0
+
+    def seed_table(
+        self,
+        table_id: str,
+        rows: list[dict[str, Any]] | None = None,
+    ) -> _bq.Table:
+        proj, ds_id, tbl_id = table_id.split('.')
+        tbl = _bq.Table(
+            _bq.TableReference(_bq.DatasetReference(proj, ds_id), tbl_id),
+            schema=self.default_schema,
+        )
+        self._creation_seq += 1
+        tbl._properties['creationTime'] = str(1700000000000 + self._creation_seq)
+        seeded = list(rows or [])
+        tbl._properties['numRows'] = str(len(seeded))
+        self.tables[table_id] = tbl
+        self.table_rows[table_id] = seeded
+        return tbl
+
+    def _write_rows(
+        self,
+        table_id: str,
+        rows: list[dict[str, Any]],
+        write_disposition: str = 'WRITE_APPEND',
+    ) -> None:
+        if write_disposition == 'WRITE_TRUNCATE':
+            self.table_rows[table_id] = list(rows)
+        elif write_disposition == 'WRITE_EMPTY':
+            if self.table_rows.get(table_id):
+                raise _BQConflict(f'Table {table_id} is not empty')
+            self.table_rows[table_id] = list(rows)
+        else:
+            self.table_rows.setdefault(table_id, []).extend(rows)
+        if table_id not in self.tables:
+            self.seed_table(table_id, rows=self.table_rows[table_id])
+        else:
+            self.tables[table_id]._properties['numRows'] = str(
+                len(self.table_rows[table_id])
+            )
+
+    def _record_submit(
+        self,
+        job_id: str | None,
+        location: str | None,
+        *,
+        on_done: Any = None,
+        output_rows: int = 2,
+    ) -> _E2EBQJob:
+        self.submit_job_ids.append(job_id)
+        if job_id is not None and job_id in self.jobs:
+            raise _BQConflict(f'Already Exists: Job {job_id}')
+        resolved_id = job_id
+        if resolved_id is None:
+            self._job_seq += 1
+            resolved_id = f'manual_bq_{self._job_seq}'
+        job = _E2EBQJob(
+            job_id=resolved_id,
+            project=self.project,
+            location=location or self.default_location,
+            state=self.next_job_state,
+            error_result=self.next_error_result,
+            output_rows=output_rows,
+            schema=self.default_schema,
+            on_done=on_done,
+        )
+        if job.state == 'DONE':
+            job.apply_done()
+        self.jobs[resolved_id] = job
+        if self.kill_on_next_submit:
+            self.kill_on_next_submit = False
+            raise _WorkerKilledError(f'SIGKILL after submitting {resolved_id}')
+        return job
+
+    def query(
+        self,
+        sql_text: str,
+        job_config: Any = None,
+        location: str | None = None,
+        project: str | None = None,
+        job_id: str | None = None,
+    ) -> _E2EBQJob:
+        _ = project
+        if getattr(job_config, 'dry_run', False):
+            return _E2EBQJob(
+                job_id=f'dry_{self._job_seq + 1}',
+                project=self.project,
+                location=location or self.default_location,
+                state='DONE',
+                schema=self.default_schema,
+            )
+        dest = getattr(job_config, 'destination', None)
+        wd = str(getattr(job_config, 'write_disposition', None) or 'WRITE_APPEND')
+        synthetic = [{'id': 1, 'name': 'a'}, {'id': 2, 'name': 'b'}]
+        on_done = None
+        if dest is not None:
+            dest_id = str(dest)
+
+            def _write_dest() -> None:
+                self._write_rows(dest_id, synthetic, wd)
+
+            on_done = _write_dest
+        elif 'MERGE ' in sql_text.upper():
+            match = re.search(r'MERGE `([^`]+)`', sql_text)
+            if match:
+                dest_id = match.group(1)
+
+                def _write_merge() -> None:
+                    self._write_rows(dest_id, synthetic, 'WRITE_TRUNCATE')
+
+                on_done = _write_merge
+        return self._record_submit(job_id, location, on_done=on_done)
+
+    def copy_table(
+        self,
+        sources: Any,
+        destination: str,
+        job_config: Any = None,
+        location: str | None = None,
+        job_id: str | None = None,
+    ) -> _E2EBQJob:
+        src_list = [sources] if isinstance(sources, str) else list(sources)
+        wd = str(getattr(job_config, 'write_disposition', None) or 'WRITE_TRUNCATE')
+        copied: list[dict[str, Any]] = []
+        for src in src_list:
+            copied.extend(self.table_rows.get(src, [{'id': 1, 'name': 'src'}]))
+        return self._record_submit(
+            job_id,
+            location,
+            output_rows=len(copied),
+            on_done=lambda: self._write_rows(destination, copied, wd),
+        )
+
+    def load_table_from_json(
+        self,
+        json_rows: Any,
+        destination: str,
+        job_config: Any = None,
+        location: str | None = None,
+        job_id: str | None = None,
+    ) -> _E2EBQJob:
+        rows = list(json_rows)
+        wd = str(getattr(job_config, 'write_disposition', None) or 'WRITE_TRUNCATE')
+        return self._record_submit(
+            job_id,
+            location,
+            output_rows=len(rows),
+            on_done=lambda: self._write_rows(destination, rows, wd),
+        )
+
+    def load_table_from_uri(
+        self,
+        source_uris: Any,
+        destination: str,
+        job_config: Any = None,
+        location: str | None = None,
+        job_id: str | None = None,
+    ) -> _E2EBQJob:
+        _ = source_uris
+        wd = str(getattr(job_config, 'write_disposition', None) or 'WRITE_TRUNCATE')
+        rows = [{'id': 1, 'name': 'u1'}, {'id': 2, 'name': 'u2'}]
+        return self._record_submit(
+            job_id,
+            location,
+            output_rows=len(rows),
+            on_done=lambda: self._write_rows(destination, rows, wd),
+        )
+
+    def get_job(
+        self,
+        job_id: str,
+        project: str | None = None,
+        location: str | None = None,
+    ) -> _E2EBQJob:
+        _ = (project, location)
+        self.lookup_job_ids.append(job_id)
+        job = self.jobs.get(job_id)
+        if job is None:
+            raise _BQNotFound(f'Job {job_id} not found')
+        return job
+
+    def get_table(self, table_ref: Any) -> _bq.Table:
+        key = str(table_ref)
+        if key in self.tables:
+            return self.tables[key]
+        raise _BQNotFound(f'Table {key} not found')
+
+    def dataset(
+        self, dataset_id: str, project: str | None = None
+    ) -> _bq.DatasetReference:
+        return _bq.DatasetReference(project or self.project, dataset_id)
+
+    def create_dataset(self, ds: _bq.Dataset, exists_ok: bool = True) -> _bq.Dataset:
+        _ = exists_ok
+        return ds
+
+    def create_table(self, tbl: _bq.Table, exists_ok: bool = True) -> _bq.Table:
+        key = f'{tbl.project}.{tbl.dataset_id}.{tbl.table_id}'
+        if not exists_ok and key in self.tables:
+            raise _BQConflict(f'Table {key} already exists')
+        self._creation_seq += 1
+        tbl._properties.setdefault(
+            'creationTime', str(1700000000000 + self._creation_seq)
+        )
+        tbl._properties.setdefault('numRows', '0')
+        self.tables[key] = tbl
+        self.table_rows.setdefault(key, [])
+        return tbl
+
+    def delete_table(self, table_id: str, not_found_ok: bool = True) -> None:
+        if table_id not in self.tables and not not_found_ok:
+            raise _BQNotFound(f'Table {table_id} not found')
+        self.tables.pop(table_id, None)
+        self.table_rows.pop(table_id, None)
+
+
+class _E2EBQHook:
+    def __init__(
+        self,
+        client: _E2EBQClient,
+        *,
+        gcp_conn_id: str = 'bigquery_conn',
+        location: str = 'us-central1',
+    ) -> None:
+        self.client = client
+        self.gcp_conn_id = gcp_conn_id
+        self.project_id = client.project
+        self.location = location
+
+    def get_client(
+        self, project_id: str | None = None, location: str | None = None
+    ) -> _E2EBQClient:
+        _ = (project_id, location)
+        return self.client
+
+
+def _patch_e2e_bq(
+    monkeypatch: pytest.MonkeyPatch,
+    client: _E2EBQClient,
+) -> None:
+    def _factory(**kw: Any) -> _E2EBQHook:
+        return _E2EBQHook(
+            client,
+            gcp_conn_id=str(kw.get('gcp_conn_id', 'bigquery_conn')),
+            location=str(kw.get('location') or client.default_location),
+        )
+
+    monkeypatch.setattr(_bq_hook_mod, 'BigQueryHook', _factory)
+    monkeypatch.setattr(_bq_ops, 'BigQueryHook', _factory)
+
+
+def _e2e_tbl(name: str) -> _Table:
+    return _Table(
+        conn_id='bigquery_conn',
+        table_name=f'analytics.{name}',
+        project='test-project',
+        db_type='bigquery',
+    )
+
+
+def _e2e_ctx(store: RichStore, ti: FakeTI) -> Any:
+    return {
+        'task_state_store': store,
+        'ti': ti,
+        'ds': '2026-01-15',
+        'ts_nodash': '20260115T000000',
+        'params': {},
+    }
+
+
+def _make_dec_append_op(dst: _Table) -> Any:
+    with _DAG('rec_dag', schedule=None):
+
+        @_sql.append(output_table=dst, source_conn='bigquery_conn')
+        def dec_append() -> str:
+            return 'SELECT 1 AS id, "a" AS name'
+
+        return getattr(dec_append(), 'operator', None)
+
+
+def _build_recovery_op(kind: str, dst: _Table, src: _Table) -> Any:
+    builders = {
+        'append': lambda: _SQLAppendOperator(
+            task_id='rec_append',
+            sql='SELECT 1 AS id, "a" AS name',
+            output_table=dst,
+            source_conn='bigquery_conn',
+        ),
+        'append_decorator': lambda: _make_dec_append_op(dst),
+        'merge': lambda: _SQLMergeOperator(
+            task_id='rec_merge',
+            sql='SELECT 1 AS id, "a" AS name',
+            output_table=dst,
+            conflict_columns=['id'],
+            source_conn='bigquery_conn',
+        ),
+        'replace': lambda: _SQLReplaceOperator(
+            task_id='rec_replace',
+            sql='SELECT 1 AS id, "a" AS name',
+            output_table=dst,
+            source_conn='bigquery_conn',
+        ),
+        'fail_if_exists': lambda: _SQLToTableOperator(
+            task_id='rec_fie',
+            sql='SELECT 1 AS id, "a" AS name',
+            output_table=dst,
+            source_conn='bigquery_conn',
+            mode=_modes.FailIfExists(),
+        ),
+        'copy': lambda: _BigQueryCopyTableOperator(
+            task_id='rec_copy',
+            source_tables=src,
+            destination_table=dst,
+            gcp_conn_id='bigquery_conn',
+        ),
+        'load_records': lambda: _BigQueryLoadRecordsOperator(
+            task_id='rec_load_recs',
+            destination_table=dst,
+            records=[
+                {'id': 1, 'name': 'secret-sentinel-row'},
+                {'id': 2, 'name': 'row-two'},
+            ],
+            gcp_conn_id='bigquery_conn',
+            write_disposition='WRITE_APPEND',
+        ),
+        'load_uris': lambda: _BigQueryLoadRecordsOperator(
+            task_id='rec_load_uris',
+            destination_table=dst,
+            source_uris=['gs://bucket/data/*.jsonl'],
+            gcp_conn_id='bigquery_conn',
+            write_disposition='WRITE_APPEND',
+        ),
+    }
+    return builders[kind]()
+
+
+@pytest.mark.parametrize(
+    'kind',
+    [
+        'append',
+        'append_decorator',
+        'merge',
+        'replace',
+        'fail_if_exists',
+        'copy',
+        'load_records',
+        'load_uris',
+    ],
+)
+@pytest.mark.parametrize('external_state', ['RUNNING', 'DONE'])
+def test_e2e_worker_killed_before_checkpoint_recovers_without_double_write(
+    monkeypatch: pytest.MonkeyPatch,
+    conn_registry: dict[str, str],
+    kind: str,
+    external_state: str,
+) -> None:
+    client = _E2EBQClient()
+    _patch_e2e_bq(monkeypatch, client)
+    src = _e2e_tbl('src_e2e')
+    dst = _e2e_tbl(f'dst_{kind}_{external_state.lower()}')
+    client.seed_table(
+        src.bigquery_table_id(), rows=[{'id': 1, 'name': 'a'}, {'id': 2, 'name': 'b'}]
+    )
+    if kind in {'merge', 'replace'}:
+        client.seed_table(dst.bigquery_table_id())
+
+    store = RichStore()
+    ti1 = FakeTI(dag_id='rec_dag', run_id='run__1', task_id=f't_{kind}', try_number=1)
+    client.kill_on_next_submit = True
+    client.next_job_state = external_state
+
+    with pytest.raises(_WorkerKilledError):
+        _build_recovery_op(kind, dst, src).execute(_e2e_ctx(store, ti1))
+
+    # Worker died BEFORE checkpoint was persisted.
+    assert store.data == {}
+    assert len(client.submit_job_ids) == 1
+    first_job_id = client.submit_job_ids[0]
+    assert first_job_id is not None
+
+    # Retry on attempt 2 must probe deterministic ID, reattach/recover, and NOT resubmit.
+    ti2 = FakeTI(dag_id='rec_dag', run_id='run__1', task_id=f't_{kind}', try_number=2)
+    _build_recovery_op(kind, dst, src).execute(_e2e_ctx(store, ti2))
+
+    assert len(client.submit_job_ids) == 1
+    assert first_job_id in client.lookup_job_ids
+    assert len(client.table_rows[dst.bigquery_table_id()]) == 2
+    checkpoints = _assert_checkpoint_hygiene(
+        store, forbidden_strings=('secret-sentinel-row',)
+    )
+    assert len(checkpoints) == 1
+    assert checkpoints[0]['phase'] == 'completed'
+    assert checkpoints[0]['job_id'] == first_job_id
+
+
+@pytest.mark.parametrize('external_state', ['RUNNING', 'DONE'])
+def test_e2e_worker_killed_after_checkpoint_reattaches_or_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+    conn_registry: dict[str, str],
+    external_state: str,
+) -> None:
+    client = _E2EBQClient()
+    _patch_e2e_bq(monkeypatch, client)
+    src = _e2e_tbl('src_after')
+    dst = _e2e_tbl(f'dst_after_{external_state.lower()}')
+    store = RichStore()
+
+    ti1 = FakeTI(dag_id='rec_dag', run_id='run__2', task_id='rec_append', try_number=1)
+    client.next_job_state = external_state
+    op1 = _build_recovery_op('append', dst, src)
+    orig_set = store.set
+
+    def _save_then_kill(key: str, value: Any, *, retention: Any = None) -> None:
+        orig_set(key, value, retention=retention)
+        raise _WorkerKilledError('SIGKILL after checkpoint persisted')
+
+    store.set = _save_then_kill  # type: ignore[method-assign]
+    with pytest.raises(_WorkerKilledError):
+        op1.execute(_e2e_ctx(store, ti1))
+
+    assert len(client.submit_job_ids) == 1
+    job_id = client.submit_job_ids[0]
+    assert job_id is not None
+    cp_before = TaskStateCheckpointStore(_e2e_ctx(store, ti1)).load()
+    assert cp_before is not None
+    assert cp_before.job_id == job_id
+    # Restore store.set for retry worker.
+    store.set = orig_set  # type: ignore[method-assign]
+
+    ti2 = FakeTI(dag_id='rec_dag', run_id='run__2', task_id='rec_append', try_number=2)
+    _build_recovery_op('append', dst, src).execute(_e2e_ctx(store, ti2))
+
+    assert len(client.submit_job_ids) == 1
+    if external_state == 'DONE':
+        assert client.jobs[job_id].result_calls == 0
+    assert len(client.table_rows[dst.bigquery_table_id()]) == 2
+    checkpoints = _assert_checkpoint_hygiene(store)
+    assert checkpoints[0]['phase'] == 'completed'
+
+
+def test_e2e_failed_job_before_checkpoint_advances_generation_on_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    conn_registry: dict[str, str],
+) -> None:
+    client = _E2EBQClient()
+    _patch_e2e_bq(monkeypatch, client)
+    src = _e2e_tbl('src_fail')
+    dst = _e2e_tbl('dst_fail')
+    store = RichStore()
+
+    ti1 = FakeTI(dag_id='rec_dag', run_id='run__3', task_id='rec_append', try_number=1)
+    client.next_job_state = 'DONE'
+    client.next_error_result = {'reason': 'backendError', 'message': 'transient'}
+    client.kill_on_next_submit = True
+    with pytest.raises(_WorkerKilledError):
+        _build_recovery_op('append', dst, src).execute(_e2e_ctx(store, ti1))
+
+    assert store.data == {}
+    g0_id = client.submit_job_ids[0]
+    assert g0_id is not None
+    assert g0_id.endswith('_g0')
+
+    # Retry sees g0 failed externally, advances to g1, submits a healthy job.
+    client.next_job_state = 'DONE'
+    client.next_error_result = None
+    ti2 = FakeTI(dag_id='rec_dag', run_id='run__3', task_id='rec_append', try_number=2)
+    _build_recovery_op('append', dst, src).execute(_e2e_ctx(store, ti2))
+
+    assert len(client.submit_job_ids) == 2
+    g1_id = client.submit_job_ids[1]
+    assert g1_id is not None
+    assert g1_id.endswith('_g1')
+    assert len(client.table_rows[dst.bigquery_table_id()]) == 2
+    checkpoints = _assert_checkpoint_hygiene(store)
+    assert checkpoints[0]['generation'] == 1
+    assert checkpoints[0]['phase'] == 'completed'
+
+
+def test_e2e_mapped_tasks_are_isolated_across_crash_and_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    conn_registry: dict[str, str],
+) -> None:
+    client = _E2EBQClient()
+    _patch_e2e_bq(monkeypatch, client)
+    src = _e2e_tbl('src_map')
+    dst0 = _e2e_tbl('dst_map_0')
+    dst1 = _e2e_tbl('dst_map_1')
+    store0 = RichStore()
+    store1 = RichStore()
+
+    ti0_a1 = FakeTI(
+        dag_id='rec_dag',
+        run_id='run__map',
+        task_id='rec_append',
+        map_index=0,
+        try_number=1,
+    )
+    ti1_a1 = FakeTI(
+        dag_id='rec_dag',
+        run_id='run__map',
+        task_id='rec_append',
+        map_index=1,
+        try_number=1,
+    )
+    # Partition 0 crashes before checkpointing; partition 1 runs normally.
+    client.kill_on_next_submit = True
+    client.next_job_state = 'DONE'
+    with pytest.raises(_WorkerKilledError):
+        _build_recovery_op('append', dst0, src).execute(_e2e_ctx(store0, ti0_a1))
+
+    _build_recovery_op('append', dst1, src).execute(_e2e_ctx(store1, ti1_a1))
+    assert store0.data == {}
+    assert len(client.table_rows[dst1.bigquery_table_id()]) == 2
+
+    # Retry partition 0 recovers its own deterministic job ID without affecting partition 1.
+    ti0_a2 = FakeTI(
+        dag_id='rec_dag',
+        run_id='run__map',
+        task_id='rec_append',
+        map_index=0,
+        try_number=2,
+    )
+    _build_recovery_op('append', dst0, src).execute(_e2e_ctx(store0, ti0_a2))
+
+    assert len(client.submit_job_ids) == 2
+    assert client.submit_job_ids[0] != client.submit_job_ids[1]
+    assert len(client.table_rows[dst0.bigquery_table_id()]) == 2
+    assert len(client.table_rows[dst1.bigquery_table_id()]) == 2
+    _assert_checkpoint_hygiene(store0)
+    _assert_checkpoint_hygiene(store1)
+
+
+@pytest.mark.parametrize('reason', ['durable_false', 'old_airflow'])
+def test_e2e_non_durable_or_old_airflow_skips_prior_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    conn_registry: dict[str, str],
+    reason: str,
+) -> None:
+    if reason == 'old_airflow':
+        monkeypatch.setattr(recovery, '_read_airflow_version', lambda: '3.2.9')
+    client = _E2EBQClient()
+    _patch_e2e_bq(monkeypatch, client)
+    dst = _e2e_tbl(f'dst_{reason}')
+    store = RichStore()
+    ti = FakeTI(dag_id='rec_dag', run_id='run__old', task_id='non_dur', try_number=1)
+
+    op = _SQLAppendOperator(
+        task_id='non_dur',
+        sql='SELECT 1 AS id, "a" AS name',
+        output_table=dst,
+        source_conn='bigquery_conn',
+        durable=reason != 'durable_false',
+    )
+    op.execute(_e2e_ctx(store, ti))
+    assert store.data == {}
+    assert client.lookup_job_ids == []
+    assert client.submit_job_ids == [None]
