@@ -20,11 +20,11 @@ separately by users.
 AirSQL is built with `uv_build` (metadata version 2.4). The published wheel and
 source distribution contain only first-party AirSQL code and metadata:
 
-- **Wheel**: `airsql/**/*.py` (26 files) plus `airsql-<version>.dist-info/`
+- **Wheel**: `airsql/**/*.py` (28 files) plus `airsql-<version>.dist-info/`
   (`METADATA`, `WHEEL`, `RECORD`, `entry_points.txt`, and `licenses/LICENSE` and
   `licenses/THIRD_PARTY_NOTICES.md`).
 - **Sdist**: `PKG-INFO`, `pyproject.toml`, `pyproject.toml.orig`, `README.md`,
-  `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `src/airsql/**/*.py` (26 files).
+  `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `src/airsql/**/*.py` (28 files).
 
 No vendored or adapted third-party Python code, no bundled fonts, no product
 binaries, and no Apache-2.0 `NOTICE`-bearing code are redistributed inside the
@@ -63,8 +63,8 @@ upstream license terms.
 
 ### 2.1 Bundled or Adapted Source Code
 
-**None.** `src/airsql/**` (26 files, 9,255 lines), `tests/**` (21 test files),
-`tools/og/**` (2 files), and `overrides/**` (5 templates extending Zensical's
+**None.** `src/airsql/**` (28 files, 10,983 lines), `tests/**` (25 Python files,
+including 20 `test_*.py` test modules), `tools/og/**` (2 files), and `overrides/**` (5 templates extending Zensical's
 Material theme `base.html`) contain no vendored, bundled, or adapted third-party
 source code or binaries. All third-party library usage is through published
 imports and APIs only. No root `NOTICE` file is currently required or distributed.
@@ -88,26 +88,54 @@ and optional external binaries are not bundled into AirSQL.
 
 ### Direct Runtime Dependencies (`[project].dependencies`)
 
-| Package | Declared constraint | Upstream | License |
-| --- | --- | --- | --- |
-| `apache-airflow-providers-common-sql` | `>=1.31.0` | https://github.com/apache/airflow | Apache-2.0 |
-| `apache-airflow-providers-postgres` | `>=6.5.4` | https://github.com/apache/airflow | Apache-2.0 |
-| `apache-airflow-providers-google` | `>=19.5.0` | https://github.com/apache/airflow | Apache-2.0 |
-| `pandas` | `>=3.0.1` | https://github.com/pandas-dev/pandas | BSD-3-Clause |
-| `pydantic` | `>=2.12.5` | https://github.com/pydantic/pydantic | MIT |
-| `minijinja` | `>=3.1.0` | https://github.com/mitsuhiko/minijinja | Apache-2.0 |
-| `pyarrow` | `>=23.0.1` | https://github.com/apache/arrow | Apache-2.0 |
-| `sqlalchemy` | `>=2.0.0` | https://www.sqlalchemy.org | MIT |
-| `psycopg[binary,pool]` | `>=3.3.0` | https://github.com/psycopg/psycopg | LGPL-3.0-only |
-| `db-dtypes` | `>=1.4.4` | https://github.com/googleapis/google-cloud-python/tree/main/packages/db-dtypes | Apache-2.0 |
+| Package | Declared constraint | Role / 1.0.0 boundary | Upstream | License |
+| --- | --- | --- | --- | --- |
+| `apache-airflow-providers-common-sql` | `>=1.31.0` | Minimal core (required through `1.0.0`) | https://github.com/apache/airflow | Apache-2.0 |
+| `pydantic` | `>=2.12.5` | Minimal core (required through `1.0.0`) | https://github.com/pydantic/pydantic | MIT |
+| `minijinja` | `>=3.1.0` | Minimal core (required through `1.0.0`) | https://github.com/mitsuhiko/minijinja | Apache-2.0 |
+| `apache-airflow-providers-postgres` | `>=6.5.4` | `0.20.x` compatibility default → optional `postgres` extra in `1.0.0` | https://github.com/apache/airflow | Apache-2.0 |
+| `apache-airflow-providers-google` | `>=19.5.0` | `0.20.x` compatibility default → optional `bigquery` (alias `google`) extra in `1.0.0` | https://github.com/apache/airflow | Apache-2.0 |
+| `pandas` | `>=3.0.1` | `0.20.x` compatibility default → optional `dataframe` (alias `pandas`) extra in `1.0.0` | https://github.com/pandas-dev/pandas | BSD-3-Clause |
+| `pyarrow` | `>=23.0.1` | `0.20.x` compatibility default → optional `dataframe` (alias `pandas`) extra in `1.0.0` | https://github.com/apache/arrow | Apache-2.0 |
+| `sqlalchemy` | `>=2.0.0` | `0.20.x` compatibility default → optional `postgres` extra in `1.0.0` | https://www.sqlalchemy.org | MIT |
+| `psycopg[binary,pool]` | `>=3.3.0` | `0.20.x` compatibility default → optional `postgres` extra in `1.0.0` | https://github.com/psycopg/psycopg | LGPL-3.0-only |
+| `db-dtypes` | `>=1.4.4` | `0.20.x` compatibility default → optional `bigquery` (alias `google`) extra in `1.0.0` | https://github.com/googleapis/google-cloud-python/tree/main/packages/db-dtypes | Apache-2.0 |
+
+During the `0.20.x` compatibility period, bare `airsql` keeps all existing default
+dependencies installed so existing DAGs do not break in a minor release. Starting
+in `1.0.0`, bare `airsql` installs only the minimal core
+(`apache-airflow-providers-common-sql`, `pydantic`, `minijinja`) and the other
+dependencies become strictly opt-in extras.
 
 ### Optional Runtime Extras (`[project.optional-dependencies]`)
 
 | Extra | Package | Declared constraint | Upstream | License |
 | --- | --- | --- | --- | --- |
+| `postgres` | `apache-airflow-providers-postgres` | `>=6.5.4` | https://github.com/apache/airflow | Apache-2.0 |
+| `postgres` | `psycopg[binary,pool]` | `>=3.3.0` | https://github.com/psycopg/psycopg | LGPL-3.0-only |
+| `postgres` | `sqlalchemy` | `>=2.0.0` | https://www.sqlalchemy.org | MIT |
+| `bigquery` | `apache-airflow-providers-google` | `>=19.5.0` | https://github.com/apache/airflow | Apache-2.0 |
+| `bigquery` | `db-dtypes` | `>=1.4.4` | https://github.com/googleapis/google-cloud-python/tree/main/packages/db-dtypes | Apache-2.0 |
+| `google` (alias of `bigquery`) | `apache-airflow-providers-google` | `>=19.5.0` | https://github.com/apache/airflow | Apache-2.0 |
+| `google` (alias of `bigquery`) | `db-dtypes` | `>=1.4.4` | https://github.com/googleapis/google-cloud-python/tree/main/packages/db-dtypes | Apache-2.0 |
+| `dataframe` | `pandas` | `>=3.0.1` | https://github.com/pandas-dev/pandas | BSD-3-Clause |
+| `dataframe` | `pyarrow` | `>=23.0.1` | https://github.com/apache/arrow | Apache-2.0 |
+| `pandas` (alias of `dataframe`) | `pandas` | `>=3.0.1` | https://github.com/pandas-dev/pandas | BSD-3-Clause |
+| `pandas` (alias of `dataframe`) | `pyarrow` | `>=23.0.1` | https://github.com/apache/arrow | Apache-2.0 |
 | `openlineage` | `apache-airflow-providers-openlineage` | `>=2.0.0` | https://github.com/apache/airflow | Apache-2.0 |
+| `all` | `apache-airflow-providers-postgres` | `>=6.5.4` | https://github.com/apache/airflow | Apache-2.0 |
+| `all` | `psycopg[binary,pool]` | `>=3.3.0` | https://github.com/psycopg/psycopg | LGPL-3.0-only |
+| `all` | `sqlalchemy` | `>=2.0.0` | https://www.sqlalchemy.org | MIT |
+| `all` | `apache-airflow-providers-google` | `>=19.5.0` | https://github.com/apache/airflow | Apache-2.0 |
+| `all` | `db-dtypes` | `>=1.4.4` | https://github.com/googleapis/google-cloud-python/tree/main/packages/db-dtypes | Apache-2.0 |
+| `all` | `pandas` | `>=3.0.1` | https://github.com/pandas-dev/pandas | BSD-3-Clause |
+| `all` | `pyarrow` | `>=23.0.1` | https://github.com/apache/arrow | Apache-2.0 |
+| `all` | `apache-airflow-providers-openlineage` | `>=2.0.0` | https://github.com/apache/airflow | Apache-2.0 |
 
-Optional extras are user-selected and not installed by default; verify installed
+Optional extras are user-selected and not installed by default (except during the
+`0.20.x` compatibility period described above, where their packages remain in the
+default dependency list). Starting in `1.0.0`, only the minimal core is installed
+by bare `airsql`. No unimplemented placeholder extras are declared; verify installed
 distribution metadata for the exact release in use.
 
 ### Build and Development / Documentation Tooling

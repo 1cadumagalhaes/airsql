@@ -56,11 +56,46 @@ Or with uv:
 uv add airsql
 ```
 
-For optional OpenLineage support:
+### Composable Extras
+
+Install only the integrations your DAGs need:
+
+| Extra | Includes |
+| --- | --- |
+| `postgres` | `apache-airflow-providers-postgres>=6.5.4`, `psycopg[binary,pool]>=3.3.0`, `sqlalchemy>=2.0.0` |
+| `bigquery` (alias: `google`) | `apache-airflow-providers-google>=19.5.0`, `db-dtypes>=1.4.4` |
+| `dataframe` (alias: `pandas`) | `pandas>=3.0.1`, `pyarrow>=23.0.1` |
+| `openlineage` | `apache-airflow-providers-openlineage>=2.0.0` |
+| `all` | Union of `postgres`, `bigquery`, `dataframe`, and `openlineage` |
 
 ```bash
+# Single provider
+pip install "airsql[postgres]"
+pip install "airsql[bigquery]"
+
+# Combined extras
+pip install "airsql[postgres,dataframe]"
+pip install "airsql[postgres,bigquery,dataframe]"
+
+# OpenLineage facet emission
 pip install "airsql[openlineage]"
+
+# Full bundle
+pip install "airsql[all]"
 ```
+
+Or with uv:
+
+```bash
+uv add "airsql[postgres]"
+uv add "airsql[bigquery]"
+uv add "airsql[postgres,dataframe]"
+uv add "airsql[postgres,bigquery,dataframe]"
+uv add "airsql[openlineage]"
+uv add "airsql[all]"
+```
+
+> **`0.20.x` compatibility vs `1.0.0` minimal core:** during `0.20.x`, bare `airsql` keeps all existing default dependencies installed. Starting in `1.0.0`, bare `airsql` installs only the minimal core (`apache-airflow-providers-common-sql>=1.31.0`, `pydantic>=2.12.5`, `minijinja>=3.1.0`) and provider, DataFrame, and OpenLineage integrations become strictly opt-in extras. See [Getting Started](https://1cadumagalhaes.github.io/airsql/getting-started/) for the full extras table and migration examples.
 
 ## Quick Start
 
