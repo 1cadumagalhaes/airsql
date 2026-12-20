@@ -26,8 +26,10 @@ import_data = GCSToPostgresOperator(
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `target_table_name` | `str` | Yes | PostgreSQL table (schema.table) |
-| `bucket_name` | `str` | Yes | GCS bucket name |
-| `object_name` | `str` | Yes | GCS object path |
+| `bucket_name` | `str \| None` | No* | GCS bucket name (legacy GCS interface; mutually exclusive with `source_path`) |
+| `object_name` | `str \| Sequence[str] \| None` | No* | GCS object path(s) (legacy GCS interface; mutually exclusive with `source_path`) |
+| `source_path` | `ObjectStoragePath \| str \| Path \| Sequence[...]` | No* | Portable source path(s) (templated; mutually exclusive with `bucket_name`/`object_name`) |
+| `storage_conn_id` | `str \| None` | No | Airflow connection ID resolved lazily at runtime for `source_path` when not embedded in the path |
 | `postgres_conn_id` | `str` | Yes | PostgreSQL connection ID |
 | `gcp_conn_id` | `str` | No | GCP connection ID |
 | `conflict_columns` | `Sequence[str]` | No | Columns for upsert conflict resolution |
@@ -53,6 +55,61 @@ import_data = GCSToPostgresOperator(
 | `dry_run` | `bool` | No | Simulate without writing (default: `False`) |
 
 Supported file formats are `parquet`, `csv`, and `jsonl` (Avro files are rejected).
+
+*Provide either `source_path` or both `bucket_name` and `object_name`.
+
+## Portable Paths with `ObjectStoragePath`
+
+`airsql.File` remains for SQL templates, while `airflow.sdk.ObjectStoragePath` is the portable boundary for transfer file I/O. Pass `source_path` to read from local filesystems, S3, Azure, in-memory filesystems, or GCS through a single interface. Legacy `bucket_name`/`object_name` remain fully supported for GCS.
+
+### Examples
+
+```python
+from airflow.sdk import ObjectStoragePath
+from airsql.transfers import GCSToPostgresOperator
+
+# Local filesystem
+local_load = GCSToPostgresOperator(
+    task_id='local_to_pg',
+    source_path=ObjectStoragePath('file:///data/exports/users.parquet'),
+    target_table_name='staging.users',
+    postgres_conn_id='postgres_default',
+)
+
+# S3 with Airflow conn_id and Jinja templating (resolved at runtime)
+s3_load = GCSToPostgresOperator(
+    task_id='s3_to_pg',
+    source_path='s3://analytics-bucket/exports/{{ ds }}/events.jsonl',
+    storage_conn_id='aws_default',
+    target_table_name='staging.events',
+    postgres_conn_id='postgres_default',
+)
+
+# GCS (keeps native GCSHook when no custom fsspec filesystem is attached)
+gcs_load = GCSToPostgresOperator(
+    task_id='gcs_to_pg_path',
+    source_path=ObjectStoragePath('gs://data-bucket/exports/users.csv'),
+    gcp_conn_id='google_cloud_default',
+    target_table_name='staging.users',
+    postgres_conn_id='postgres_default',
+)
+```
+
+### Supported URI Schemes and Provider Extras
+
+| Scheme(s) | Provider & Filesystem | Install / Extra |
+|-----------|-----------------------|-----------------|
+| `file` | Built-in `fsspec` (`LocalFileSystem`) | No extra cloud provider required |
+| `gs`, `gcs` | `apache-airflow-providers-google` + `gcsfs` | `uv add "airsql[google]"` (or `pip install "airsql[google]"`) — native GCS hook & BigQuery URI load |
+| `s3`, `s3a` | `apache-airflow-providers-amazon` + `s3fs` | `uv add apache-airflow-providers-amazon s3fs` (or `pip install "apache-airflow-providers-amazon[s3fs]"`) |
+| `abfs`, `abfss`, `wasb`, `wasbs`, `az` | `apache-airflow-providers-microsoft-azure` + `adlfs` | `uv add apache-airflow-providers-microsoft-azure adlfs` (or `pip install "apache-airflow-providers-microsoft-azure" adlfs`) |
+| `memory` | Built-in `fsspec` (`MemoryFileSystem`) | Register via `airflow.sdk.io.attach('memory', fs=MemoryFileSystem())` |
+
+!!! note "Lazy resolution, missing providers, and Asset inference"
+    - **Parse-time laziness**: AirSQL strips embedded `conn_id@` authorities at DAG-parse time and resolves connections and cloud filesystems lazily at runtime.
+    - **`MissingStorageProviderError`**: If a scheme's provider or filesystem package is missing at runtime, AirSQL raises `MissingStorageProviderError` (a subclass of `ImportError`) with the exact install command.
+    - **Native GCS fast path**: Single-bucket `gs://`/`gcs://` loads sharing one effective connection keep the native `GCSHook` path whenever no custom `fsspec` filesystem or extra storage options are attached.
+    - **Automatic `Asset` inlets**: Schemeless, relative, or pure-template strings (without `://`) skip automatic `Asset` inference at DAG-parse time to avoid resolving the host working directory.
 
 ## Examples
 

@@ -26,14 +26,17 @@ export = PostgresToGCSOperator(
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `postgres_conn_id` | `str` | Yes | PostgreSQL connection ID |
-| `bucket_name` | `str` | Yes | GCS bucket name (legacy alias: `bucket`) |
-| `object_name` | `str` | Yes | GCS object path (legacy alias: `filename`) |
-| `sql` | `str` | Yes* | SQL query to extract data |
-| `source_table` | `str` | Yes* | Source table name (alternative to `sql`) |
+| `bucket_name` | `str \| None` | No* | GCS bucket name (legacy alias: `bucket`; mutually exclusive with `destination_path`) |
+| `object_name` | `str \| None` | No* | GCS object path (legacy alias: `filename`; mutually exclusive with `destination_path`) |
+| `destination_path` | `ObjectStoragePath \| str \| Path \| None` | No* | Portable destination file path (templated; mutually exclusive with `bucket_name`/`object_name`) |
+| `sql` | `str` | Yes** | SQL query to extract data |
+| `source_table` | `str` | Yes** | Source table name (alternative to `sql`) |
 | `where` | `str` | No | Optional `WHERE` filter when using `source_table` |
 | `gcp_conn_id` | `str` | No | GCP connection ID (default: `'google_cloud_default'`) |
+| `storage_conn_id` | `str \| None` | No | Airflow connection ID resolved lazily at runtime for `destination_path`/`schema_path` when not embedded |
 | `export_format` | `str` | No | `csv` or `jsonl` (default: `'csv'`; streamed via PostgreSQL `COPY`) |
-| `schema_filename` | `str` | No | Path for BigQuery schema JSON |
+| `schema_filename` | `str` | No | Path for BigQuery schema JSON (mutually exclusive with `schema_path`) |
+| `schema_path` | `ObjectStoragePath \| str \| Path \| None` | No | Portable path for BigQuery schema JSON (templated; mutually exclusive with `schema_filename`) |
 | `schema_overrides` | `Mapping[str, str]` | No | Override inferred BigQuery types by column name |
 | `batch_size` | `int` | No | Rows per batch/chunk (default: `50000`) |
 | `pandas_chunksize` | `int` | No | Alias overriding `batch_size` when provided |
@@ -50,7 +53,63 @@ export = PostgresToGCSOperator(
 | `dry_run` | `bool` | No | Simulate without writing (default: `False`) |
 | `create_only` | `bool` | No | Create GCS objects with generation-match `if_generation_match=0` instead of overwriting existing objects (default: `False`) |
 
-*Provide either `sql` or `source_table`.
+*Provide either `destination_path` (must point to a file, not a directory) or both `bucket_name` and `object_name`.
+
+**Provide either `sql` or `source_table`.
+
+## Portable Paths with `ObjectStoragePath`
+
+`airsql.File` remains for SQL templates, while `airflow.sdk.ObjectStoragePath` is the portable boundary for transfer file I/O. Pass `destination_path` (and optionally `schema_path`) to stream exports to local filesystems, S3, Azure, in-memory filesystems, or GCS. Legacy `bucket_name`/`object_name` remain fully supported for GCS.
+
+### Examples
+
+```python
+from airflow.sdk import ObjectStoragePath
+from airsql.transfers import PostgresToGCSOperator
+
+# Local filesystem
+local_export = PostgresToGCSOperator(
+    task_id='pg_to_local',
+    sql='SELECT * FROM users',
+    postgres_conn_id='postgres_default',
+    destination_path=ObjectStoragePath('file:///data/exports/users.csv'),
+)
+
+# S3 with Airflow conn_id and Jinja templating (resolved at runtime)
+s3_export = PostgresToGCSOperator(
+    task_id='pg_to_s3',
+    sql='SELECT * FROM events',
+    postgres_conn_id='postgres_default',
+    destination_path='s3://analytics-bucket/events/{{ ds }}/data.jsonl',
+    schema_path='s3://analytics-bucket/schemas/{{ ds }}/events.json',
+    storage_conn_id='aws_default',
+    export_format='jsonl',
+)
+
+# GCS (keeps native GCSHook when no custom fsspec filesystem is attached)
+gcs_export = PostgresToGCSOperator(
+    task_id='pg_to_gcs_path',
+    sql='SELECT * FROM reports.daily',
+    postgres_conn_id='postgres_default',
+    destination_path=ObjectStoragePath('gs://backup-bucket/reports/{{ ds }}/daily.csv'),
+    gcp_conn_id='google_cloud_default',
+    create_only=True,
+)
+```
+
+When using `destination_path`, `execute()` returns the real destination URI (`file://...`, `s3://...`, `gs://...`). For `last_uploaded_objects`, keys are real destination URIs (mapped to durable scalar preconditions) on portable `ObjectStoragePath` adapter destinations (`file://`, `s3://`, `abfs://`, or custom attached filesystems), and GCS object names (mapped to GCS generations) when routed through native GCS.
+
+### Supported URI Schemes and Provider Extras
+
+| Scheme(s) | Provider & Filesystem | Install / Extra |
+|-----------|-----------------------|-----------------|
+| `file` | Built-in `fsspec` (`LocalFileSystem`) | No extra cloud provider required |
+| `gs`, `gcs` | `apache-airflow-providers-google` + `gcsfs` | `uv add "airsql[google]"` (or `pip install "airsql[google]"`) — native GCS hook & BigQuery URI load |
+| `s3`, `s3a` | `apache-airflow-providers-amazon` + `s3fs` | `uv add apache-airflow-providers-amazon s3fs` (or `pip install "apache-airflow-providers-amazon[s3fs]"`) |
+| `abfs`, `abfss`, `wasb`, `wasbs`, `az` | `apache-airflow-providers-microsoft-azure` + `adlfs` | `uv add apache-airflow-providers-microsoft-azure adlfs` (or `pip install "apache-airflow-providers-microsoft-azure" adlfs`) |
+| `memory` | Built-in `fsspec` (`MemoryFileSystem`) | Register via `airflow.sdk.io.attach('memory', fs=MemoryFileSystem())` |
+
+If a required provider or filesystem package is missing at runtime, AirSQL raises `MissingStorageProviderError` (a subclass of `ImportError`) with the install command. Embedded `conn_id@` authorities are stripped at DAG-parse time and resolved lazily at runtime; schemeless, relative, or pure-template `destination_path` strings skip automatic `Asset` outlet inference at parse time to avoid resolving the host CWD.
 
 ## Examples
 
@@ -159,7 +218,14 @@ export = PostgresToGCSOperator(
 
 ## Staging and Generation-Bound Cleanup
 
-`PostgresToGCSOperator` remains synchronous streaming for active PostgreSQL `COPY` I/O and is not deferrable. Set `create_only=True` to create objects with generation-match `if_generation_match=0`, failing instead of overwriting an existing object; `PostgresToBigQueryOperator` enables this when staging composite transfers. After execution, `last_uploaded_objects` records each uploaded object name and its GCS generation so composite outer operators can perform generation-bound cleanup.
+`PostgresToGCSOperator` remains synchronous streaming for active PostgreSQL `COPY` I/O and is not deferrable.
+
+- **Native GCS (`create_only=True`)**: objects are created with `if_generation_match=0`, failing instead of overwriting an existing object; `PostgresToBigQueryOperator` enables this when staging composite transfers. After execution, `last_uploaded_objects` records each uploaded object name and its GCS generation so composite outer operators can perform generation-bound cleanup (for portable non-GCS or custom-attached `destination_path` destinations, keys are real destination URIs).
+- **Portable write safety (non-GCS / custom `fsspec`)**:
+  - **Direct streaming, no atomic rename**: writes stream directly to the destination path without staging-and-rename.
+  - **`create_only=True` precondition**: local `file://` paths open exclusively (`'xb'`); remote non-native filesystems run a **non-atomic** pre-existence check (`FileExistsError` if already present) before opening `'wb'`.
+  - **Ownership-verified interrupted-write cleanup**: each write tracks an `ObjectOwnershipToken` (byte count, SHA-256, inode for `file://`, and provider generation/version/ETag when exposed). Aborted or interrupted writes are deleted only when `created_by_attempt=True` and the live object still matches that token—never deleting pre-existing objects or objects owned by another attempt.
+  - **Overwrite (`create_only=False`) abort caveat**: interrupting an overwrite never deletes the pre-existing object, though non-resumable filesystems may leave partial bytes.
 
 ## Format Selection
 
