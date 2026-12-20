@@ -1,0 +1,1065 @@
+"""Explicit engine and connector capability modeling for AirSQL planning.
+
+This module never performs network or provider work at import time. Remote
+connection facts are opt-in through :class:`RemoteFactResolver` implementations.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import re
+from dataclasses import dataclass, field, replace
+from enum import StrEnum
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
+
+from airsql.modes import (
+    Append,
+    DeleteInsert,
+    ExecuteDDL,
+    FailIfExists,
+    LoadAppend,
+    LoadDeleteInsert,
+    LoadPartitionSwap,
+    LoadReaderSafeReplace,
+    LoadReplace,
+    LoadUpsert,
+    Merge,
+    Replace,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from airsql.modes import LoadStrategy, WriteMode
+    from airsql.table import Table
+
+_READ_ONLY_RELATIONS = frozenset({'external_table', 'foreign_table'})
+
+_SECRET_KEY_PATTERN = (
+    r'(?P<keyq>["\']?)'  # noqa: S105
+    r'(?<![A-Za-z0-9])'
+    r'(?P<key>password|passwd|secrets?|tokens?|api_keys?|private_keys?|'
+    r'credentials?|authorization|dsn|conn_uri|keyfile|service_accounts?)'
+    r'(?![A-Za-z0-9])'
+    r'(?P=keyq)'
+    r'\s*(?P<sep>[:=])\s*'
+    r'(?:(?:Bearer|Basic)\s+)?'
+    r'(?P<value>"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s,;]+)'
+)
+_KEY_VALUE_RE = re.compile(_SECRET_KEY_PATTERN, re.IGNORECASE)
+_PEM_BLOCK_RE = re.compile(
+    r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?'
+    r'-----END [A-Z0-9 ]*PRIVATE KEY-----',
+    re.DOTALL,
+)
+_PEM_OPEN_RE = re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*', re.DOTALL)
+_BEARER_RE = re.compile(r'(?i)\bBearer\s+\S+')
+_URI_CREDENTIALS_RE = re.compile(r'([A-Za-z][A-Za-z0-9+.\-]*://)[^/\s@]+@')
+
+
+class CapabilityState(StrEnum):
+    """Tri-state capability value."""
+
+    SUPPORTED = 'supported'
+    UNSUPPORTED = 'unsupported'
+    UNKNOWN = 'unknown'
+
+    @property
+    def is_supported(self) -> bool:
+        """Return True when the capability is explicitly supported."""
+        return self is CapabilityState.SUPPORTED
+
+    @property
+    def is_unsupported(self) -> bool:
+        """Return True when the capability is explicitly unsupported."""
+        return self is CapabilityState.UNSUPPORTED
+
+    @property
+    def is_unknown(self) -> bool:
+        """Return True when the capability has not been determined."""
+        return self is CapabilityState.UNKNOWN
+
+
+class EngineKind(StrEnum):
+    """Supported SQL engine families."""
+
+    POSTGRES = 'postgres'
+    BIGQUERY = 'bigquery'
+    ALLOYDB = 'alloydb'
+    UNKNOWN = 'unknown'
+
+
+class WriteModeKind(StrEnum):
+    """Engine-independent write mode categories."""
+
+    APPEND = 'append'
+    REPLACE = 'replace'
+    REPLACE_TRUNCATE = 'replace_truncate'
+    READER_SAFE_REPLACE = 'reader_safe_replace'
+    FAIL_IF_EXISTS = 'fail_if_exists'
+    MERGE = 'merge'
+    DELETE_INSERT = 'delete_insert'
+    PARTITION_SWAP = 'partition_swap'
+    EXECUTE_DDL = 'execute_ddl'
+
+
+class TransferRouteKind(StrEnum):
+    """Engine-independent transfer route categories."""
+
+    SAME_ENGINE_SQL = 'same_engine_sql'
+    FEDERATED_QUERY = 'federated_query'
+    DIRECT_ARROW_STREAM = 'direct_arrow_stream'
+    STAGED_OBJECT_STORAGE = 'staged_object_storage'
+    BOUNDED_LOCAL_FALLBACK = 'bounded_local_fallback'
+
+
+class RelationKind(StrEnum):
+    """Kind of table relation exposed by a connection."""
+
+    MANAGED_TABLE = 'managed_table'
+    TEMP_TABLE = 'temp_table'
+    EXTERNAL_TABLE = 'external_table'
+    BIGLAKE_TABLE = 'biglake_table'
+    FOREIGN_TABLE = 'foreign_table'
+    UNKNOWN = 'unknown'
+
+
+class FederationMechanism(StrEnum):
+    """Declared federation mechanisms between connections."""
+
+    BIGQUERY_EXTERNAL_QUERY = 'bigquery_external_query'
+    BIGLAKE_CONNECTION = 'biglake_connection'
+    POSTGRES_FDW = 'postgres_fdw'
+    BIGQUERY_FDW = 'bigquery_fdw'
+
+
+_CONN_TYPE_ENGINES: dict[str, EngineKind] = {
+    'postgres': EngineKind.POSTGRES,
+    'postgresql': EngineKind.POSTGRES,
+    'google_cloud_platform': EngineKind.BIGQUERY,
+    'gcpbigquery': EngineKind.BIGQUERY,
+    'bigquery': EngineKind.BIGQUERY,
+    'alloydb': EngineKind.ALLOYDB,
+}
+
+VALID_FEATURES: frozenset[str] = frozenset({
+    'temp_tables',
+    'session_temp_tables',
+    'deferrable',
+    'dry_run',
+    'federation',
+    'direct_arrow_read',
+    'direct_arrow_write',
+    'staging_export',
+    'staging_import',
+})
+
+_FEATURE_FIELDS: dict[str, str] = {
+    'temp_tables': 'supports_temp_tables',
+    'session_temp_tables': 'supports_session_temp_tables',
+    'deferrable': 'supports_deferrable',
+    'dry_run': 'supports_dry_run',
+    'federation': 'supports_federation',
+    'direct_arrow_read': 'supports_direct_arrow_read',
+    'direct_arrow_write': 'supports_direct_arrow_write',
+    'staging_export': 'supports_staging_export',
+    'staging_import': 'supports_staging_import',
+}
+
+_MODE_TYPE_KINDS: dict[type, WriteModeKind] = {
+    Append: WriteModeKind.APPEND,
+    LoadAppend: WriteModeKind.APPEND,
+    LoadReplace: WriteModeKind.REPLACE,
+    LoadReaderSafeReplace: WriteModeKind.READER_SAFE_REPLACE,
+    FailIfExists: WriteModeKind.FAIL_IF_EXISTS,
+    Merge: WriteModeKind.MERGE,
+    LoadUpsert: WriteModeKind.MERGE,
+    DeleteInsert: WriteModeKind.DELETE_INSERT,
+    LoadDeleteInsert: WriteModeKind.DELETE_INSERT,
+    LoadPartitionSwap: WriteModeKind.PARTITION_SWAP,
+    ExecuteDDL: WriteModeKind.EXECUTE_DDL,
+}
+
+
+def _require_non_empty(value: str, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'{name} must be a non-empty string')
+    return value.strip()
+
+
+def _reject_secret(value: str, name: str) -> None:
+    if _contains_secret(value):
+        raise ValueError(f'{name} must not contain secret material')
+
+
+def _redact_key_value(match: re.Match[str]) -> str:
+    keyquote = match.group('keyq') or ''
+    key = match.group('key') or ''
+    separator = '=' if match.group('sep') == '=' else ': '
+    return f'{keyquote}{key}{keyquote}{separator}[REDACTED]'
+
+
+def _contains_secret(text: str) -> bool:
+    return bool(
+        _URI_CREDENTIALS_RE.search(text)
+        or _PEM_OPEN_RE.search(text)
+        or _BEARER_RE.search(text)
+        or _KEY_VALUE_RE.search(text)
+    )
+
+
+def redact_secrets(text: str) -> str:
+    """Redact URI credentials, bearer tokens, private keys and secret fields."""
+    redacted = _PEM_BLOCK_RE.sub('[REDACTED]', text)
+    redacted = _PEM_OPEN_RE.sub('[REDACTED]', redacted)
+    redacted = _KEY_VALUE_RE.sub(_redact_key_value, redacted)
+    redacted = _BEARER_RE.sub('Bearer [REDACTED]', redacted)
+    return _URI_CREDENTIALS_RE.sub(r'\1[REDACTED]@', redacted)
+
+
+def normalize_region(region: str | None) -> str | None:
+    """Normalize a region name to lowercase, or None when absent."""
+    if region is None:
+        return None
+    stripped = region.strip()
+    return stripped.lower() or None
+
+
+def write_mode_kind(
+    mode: WriteMode | LoadStrategy | WriteModeKind | str,
+) -> WriteModeKind:
+    """Map algebraic mode objects or strings to a WriteModeKind."""
+    if isinstance(mode, WriteModeKind):
+        return mode
+    if isinstance(mode, str):
+        try:
+            return WriteModeKind(mode)
+        except ValueError as exc:
+            raise ValueError(f'Unknown write mode {mode!r}') from exc
+    if isinstance(mode, Replace):
+        return (
+            WriteModeKind.REPLACE_TRUNCATE if mode.truncate else WriteModeKind.REPLACE
+        )
+    kind = _MODE_TYPE_KINDS.get(type(mode))
+    if kind is None:
+        raise ValueError(f'Unknown write mode {mode!r}')
+    return kind
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class StagingRoute:
+    """Configured object-storage staging location for transfers."""
+
+    bucket: str
+    scheme: str = 'gs'
+    region: str | None = None
+    formats: tuple[str, ...] = ('parquet', 'csv', 'jsonl')
+    conn_id: str | None = None
+
+    def __post_init__(self) -> None:
+        bucket = _require_non_empty(self.bucket, 'bucket')
+        scheme = _require_non_empty(self.scheme, 'scheme')
+        normalized_formats: list[str] = []
+        for fmt in self.formats:
+            normalized = fmt.strip().lower()
+            if normalized and normalized not in normalized_formats:
+                normalized_formats.append(normalized)
+        object.__setattr__(self, 'bucket', bucket)
+        object.__setattr__(self, 'scheme', scheme)
+        object.__setattr__(self, 'region', normalize_region(self.region))
+        object.__setattr__(self, 'formats', tuple(normalized_formats))
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe dictionary representation."""
+        return {
+            'bucket': self.bucket,
+            'scheme': self.scheme,
+            'region': self.region,
+            'formats': list(self.formats),
+            'conn_id': self.conn_id,
+        }
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FederationMapping:
+    """Approved mapping describing how one connection federates another."""
+
+    source_conn_id: str
+    target_conn_id: str
+    federation_conn_id: str
+    mechanism: FederationMechanism
+    region: str | None = None
+    approved: bool = True
+    read_only: bool = True
+
+    def __post_init__(self) -> None:
+        source = _require_non_empty(self.source_conn_id, 'source_conn_id')
+        target = _require_non_empty(self.target_conn_id, 'target_conn_id')
+        federation = _require_non_empty(self.federation_conn_id, 'federation_conn_id')
+        _reject_secret(federation, 'federation_conn_id')
+        object.__setattr__(self, 'source_conn_id', source)
+        object.__setattr__(self, 'target_conn_id', target)
+        object.__setattr__(self, 'federation_conn_id', federation)
+        object.__setattr__(self, 'mechanism', FederationMechanism(self.mechanism))
+        object.__setattr__(self, 'region', normalize_region(self.region))
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe dictionary representation."""
+        return {
+            'source_conn_id': self.source_conn_id,
+            'target_conn_id': self.target_conn_id,
+            'federation_conn_id': self.federation_conn_id,
+            'mechanism': self.mechanism.value,
+            'region': self.region,
+            'approved': self.approved,
+            'read_only': self.read_only,
+        }
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CapabilityResolution:
+    """Resolved capability state plus its provenance."""
+
+    state: CapabilityState
+    source: Literal['engine', 'connector', 'relation_kind', 'provider']
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe dictionary representation."""
+        return {
+            'state': self.state.value,
+            'source': self.source,
+            'reason': self.reason,
+        }
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EngineCapabilities:
+    """Static capability profile for an engine family."""
+
+    engine: EngineKind
+    required_extra: str | None = None
+    required_modules: tuple[str, ...] = ()
+    write_modes: Mapping[WriteModeKind, CapabilityState] = field(default_factory=dict)
+    supported_routes: Mapping[TransferRouteKind, CapabilityState] = field(
+        default_factory=dict
+    )
+    supports_temp_tables: CapabilityState = CapabilityState.UNKNOWN
+    supports_session_temp_tables: CapabilityState = CapabilityState.UNKNOWN
+    supports_deferrable: CapabilityState = CapabilityState.UNKNOWN
+    supports_dry_run: CapabilityState = CapabilityState.UNKNOWN
+    supports_federation: CapabilityState = CapabilityState.UNKNOWN
+    supports_direct_arrow_read: CapabilityState = CapabilityState.UNKNOWN
+    supports_direct_arrow_write: CapabilityState = CapabilityState.UNKNOWN
+    supports_staging_export: CapabilityState = CapabilityState.UNKNOWN
+    supports_staging_import: CapabilityState = CapabilityState.UNKNOWN
+    notes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'engine', EngineKind(self.engine))
+        modes = {
+            WriteModeKind(kind): CapabilityState(state)
+            for kind, state in self.write_modes.items()
+        }
+        routes = {
+            TransferRouteKind(route): CapabilityState(state)
+            for route, state in self.supported_routes.items()
+        }
+        object.__setattr__(self, 'write_modes', MappingProxyType(modes))
+        object.__setattr__(self, 'supported_routes', MappingProxyType(routes))
+        for field_name in _FEATURE_FIELDS.values():
+            object.__setattr__(
+                self, field_name, CapabilityState(getattr(self, field_name))
+            )
+
+    def write_mode_state(
+        self, mode: WriteMode | LoadStrategy | WriteModeKind | str
+    ) -> CapabilityState:
+        """Return the engine capability state for a write mode."""
+        return self.write_modes.get(write_mode_kind(mode), CapabilityState.UNKNOWN)
+
+    def route_state(self, route: TransferRouteKind) -> CapabilityState:
+        """Return the engine capability state for a transfer route."""
+        kind = (
+            route if isinstance(route, TransferRouteKind) else TransferRouteKind(route)
+        )
+        return self.supported_routes.get(kind, CapabilityState.UNKNOWN)
+
+    def feature_state(self, feature: str) -> CapabilityState:
+        """Return the engine capability state for a named feature."""
+        if feature not in VALID_FEATURES:
+            raise ValueError(f'Unknown capability feature {feature!r}')
+        return cast('CapabilityState', getattr(self, _FEATURE_FIELDS[feature]))
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe, deterministic dictionary representation."""
+        return {
+            'engine': self.engine.value,
+            'required_extra': self.required_extra,
+            'required_modules': list(self.required_modules),
+            'write_modes': {
+                kind.value: self.write_modes[kind].value
+                for kind in sorted(self.write_modes, key=lambda item: item.value)
+            },
+            'supported_routes': {
+                route.value: self.supported_routes[route].value
+                for route in sorted(self.supported_routes, key=lambda item: item.value)
+            },
+            'features': {
+                feature: self.feature_state(feature).value
+                for feature in sorted(VALID_FEATURES)
+            },
+            'supports_temp_tables': self.supports_temp_tables.value,
+            'supports_session_temp_tables': self.supports_session_temp_tables.value,
+            'supports_deferrable': self.supports_deferrable.value,
+            'supports_dry_run': self.supports_dry_run.value,
+            'supports_federation': self.supports_federation.value,
+            'supports_direct_arrow_read': self.supports_direct_arrow_read.value,
+            'supports_direct_arrow_write': self.supports_direct_arrow_write.value,
+            'supports_staging_export': self.supports_staging_export.value,
+            'supports_staging_import': self.supports_staging_import.value,
+            'notes': list(self.notes),
+        }
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ConnectorCapabilities:
+    """Capabilities and declared overrides for one Airflow connection."""
+
+    conn_id: str
+    engine: EngineKind = EngineKind.UNKNOWN
+    connector_type: str | None = None
+    relation_kind: RelationKind = RelationKind.MANAGED_TABLE
+    instance_key: str | None = None
+    region: str | None = None
+    provider_available: CapabilityState = CapabilityState.UNKNOWN
+    read_only: bool = False
+    write_mode_overrides: Mapping[WriteModeKind, CapabilityState] = field(
+        default_factory=dict
+    )
+    route_overrides: Mapping[TransferRouteKind, CapabilityState] = field(
+        default_factory=dict
+    )
+    feature_overrides: Mapping[str, CapabilityState] = field(default_factory=dict)
+    staging_routes: tuple[StagingRoute, ...] = ()
+    federation_mappings: tuple[FederationMapping, ...] = ()
+    remote_facts_resolved: bool = False
+    remote_fact_source: str = 'static'
+
+    def __post_init__(self) -> None:
+        conn_id = _require_non_empty(self.conn_id, 'conn_id')
+        _reject_secret(conn_id, 'conn_id')
+        if self.instance_key is not None:
+            _reject_secret(self.instance_key, 'instance_key')
+        invalid_features = sorted(set(self.feature_overrides) - VALID_FEATURES)
+        if invalid_features:
+            raise ValueError(
+                f'Unknown capability feature(s): {", ".join(invalid_features)}'
+            )
+        object.__setattr__(self, 'conn_id', conn_id)
+        object.__setattr__(self, 'engine', EngineKind(self.engine))
+        object.__setattr__(self, 'relation_kind', RelationKind(self.relation_kind))
+        object.__setattr__(
+            self, 'provider_available', CapabilityState(self.provider_available)
+        )
+        object.__setattr__(
+            self,
+            'write_mode_overrides',
+            MappingProxyType({
+                WriteModeKind(kind): CapabilityState(state)
+                for kind, state in self.write_mode_overrides.items()
+            }),
+        )
+        object.__setattr__(
+            self,
+            'route_overrides',
+            MappingProxyType({
+                TransferRouteKind(route): CapabilityState(state)
+                for route, state in self.route_overrides.items()
+            }),
+        )
+        object.__setattr__(
+            self,
+            'feature_overrides',
+            MappingProxyType({
+                feature: CapabilityState(state)
+                for feature, state in self.feature_overrides.items()
+            }),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe, deterministic dictionary representation."""
+        return {
+            'conn_id': self.conn_id,
+            'engine': self.engine.value,
+            'connector_type': self.connector_type,
+            'relation_kind': self.relation_kind.value,
+            'instance_key': self.instance_key,
+            'region': self.region,
+            'provider_available': self.provider_available.value,
+            'read_only': self.read_only,
+            'write_mode_overrides': {
+                kind.value: state.value
+                for kind, state in sorted(
+                    self.write_mode_overrides.items(),
+                    key=lambda item: item[0].value,
+                )
+            },
+            'route_overrides': {
+                route.value: state.value
+                for route, state in sorted(
+                    self.route_overrides.items(),
+                    key=lambda item: item[0].value,
+                )
+            },
+            'feature_overrides': {
+                feature: self.feature_overrides[feature].value
+                for feature in sorted(self.feature_overrides)
+            },
+            'staging_routes': [route.to_dict() for route in self.staging_routes],
+            'federation_mappings': [
+                mapping.to_dict() for mapping in self.federation_mappings
+            ],
+            'remote_facts_resolved': self.remote_facts_resolved,
+            'remote_fact_source': self.remote_fact_source,
+        }
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EffectiveCapabilities:
+    """Combined engine and connector capabilities for one endpoint."""
+
+    engine: EngineCapabilities
+    connector: ConnectorCapabilities
+
+    @property
+    def conn_id(self) -> str:
+        """Return the connection ID."""
+        return self.connector.conn_id
+
+    @property
+    def engine_kind(self) -> EngineKind:
+        """Return the endpoint engine kind."""
+        return self.engine.engine
+
+    @property
+    def region(self) -> str | None:
+        """Return the configured region."""
+        return self.connector.region
+
+    @property
+    def normalized_region(self) -> str | None:
+        """Return the normalized region."""
+        return normalize_region(self.connector.region)
+
+    @property
+    def instance_key(self) -> str | None:
+        """Return the opaque instance identity key."""
+        return self.connector.instance_key
+
+    @property
+    def provider_available(self) -> CapabilityState:
+        """Return provider availability."""
+        return self.connector.provider_available
+
+    @property
+    def is_read_only(self) -> bool:
+        """Return True when writes to this endpoint are prohibited."""
+        return (
+            self.connector.read_only
+            or self.connector.relation_kind.value in _READ_ONLY_RELATIONS
+        )
+
+    @property
+    def remote_facts_resolved(self) -> bool:
+        """Return True when remote connection facts were resolved."""
+        return self.connector.remote_facts_resolved
+
+    def resolve_write_mode(
+        self, mode: WriteMode | LoadStrategy | WriteModeKind | str
+    ) -> CapabilityResolution:
+        """Resolve support for a write mode with provenance."""
+        kind = write_mode_kind(mode)
+        if self.is_read_only:
+            relation_read_only = (
+                self.connector.relation_kind.value in _READ_ONLY_RELATIONS
+            )
+            source: Literal['engine', 'connector', 'relation_kind', 'provider'] = (
+                'relation_kind' if relation_read_only else 'connector'
+            )
+            reason = (
+                f'Relation kind {self.connector.relation_kind.value!r} is read-only'
+                if relation_read_only
+                else 'Connection is read-only'
+            )
+            return CapabilityResolution(
+                state=CapabilityState.UNSUPPORTED, source=source, reason=reason
+            )
+        engine_state = self.engine.write_mode_state(kind)
+        if engine_state is CapabilityState.UNSUPPORTED:
+            return CapabilityResolution(
+                state=CapabilityState.UNSUPPORTED,
+                source='engine',
+                reason=(
+                    f'Engine {self.engine_kind.value!r} does not support '
+                    f'write mode {kind.value!r}'
+                ),
+            )
+        override = self.connector.write_mode_overrides.get(kind)
+        if override is not None:
+            return CapabilityResolution(
+                state=override,
+                source='connector',
+                reason=(
+                    f'Connector override for write mode {kind.value!r} is '
+                    f'{override.value!r}'
+                ),
+            )
+        return CapabilityResolution(
+            state=engine_state,
+            source='engine',
+            reason=(
+                f'Engine {self.engine_kind.value!r} write mode '
+                f'{kind.value!r} is {engine_state.value!r}'
+            ),
+        )
+
+    def resolve_route(self, route: TransferRouteKind) -> CapabilityResolution:
+        """Resolve support for a transfer route with provenance."""
+        kind = (
+            route if isinstance(route, TransferRouteKind) else TransferRouteKind(route)
+        )
+        engine_state = self.engine.route_state(kind)
+        if engine_state is CapabilityState.UNSUPPORTED:
+            return CapabilityResolution(
+                state=CapabilityState.UNSUPPORTED,
+                source='engine',
+                reason=(
+                    f'Engine {self.engine_kind.value!r} does not support '
+                    f'route {kind.value!r}'
+                ),
+            )
+        override = self.connector.route_overrides.get(kind)
+        if override is not None:
+            return CapabilityResolution(
+                state=override,
+                source='connector',
+                reason=(
+                    f'Connector override for route {kind.value!r} is {override.value!r}'
+                ),
+            )
+        return CapabilityResolution(
+            state=engine_state,
+            source='engine',
+            reason=(
+                f'Engine {self.engine_kind.value!r} route {kind.value!r} is '
+                f'{engine_state.value!r}'
+            ),
+        )
+
+    def resolve_feature(self, feature: str) -> CapabilityResolution:
+        """Resolve support for a named feature with provenance."""
+        engine_state = self.engine.feature_state(feature)
+        if engine_state is CapabilityState.UNSUPPORTED:
+            return CapabilityResolution(
+                state=CapabilityState.UNSUPPORTED,
+                source='engine',
+                reason=(
+                    f'Engine {self.engine_kind.value!r} does not support '
+                    f'feature {feature!r}'
+                ),
+            )
+        override = self.connector.feature_overrides.get(feature)
+        if override is not None:
+            return CapabilityResolution(
+                state=override,
+                source='connector',
+                reason=(
+                    f'Connector override for feature {feature!r} is {override.value!r}'
+                ),
+            )
+        return CapabilityResolution(
+            state=engine_state,
+            source='engine',
+            reason=(
+                f'Engine {self.engine_kind.value!r} feature {feature!r} is '
+                f'{engine_state.value!r}'
+            ),
+        )
+
+    def is_colocated_with(self, other: EffectiveCapabilities) -> bool:
+        """Return True when both endpoints share an engine instance."""
+        if self.engine_kind is EngineKind.UNKNOWN:
+            return False
+        if self.engine_kind is not other.engine_kind:
+            return False
+        if self.conn_id == other.conn_id:
+            return True
+        return self.instance_key is not None and self.instance_key == other.instance_key
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe, deterministic dictionary representation."""
+        return {
+            'conn_id': self.conn_id,
+            'engine_kind': self.engine_kind.value,
+            'region': self.region,
+            'normalized_region': self.normalized_region,
+            'instance_key': self.instance_key,
+            'provider_available': self.provider_available.value,
+            'is_read_only': self.is_read_only,
+            'remote_facts_resolved': self.remote_facts_resolved,
+            'engine': self.engine.to_dict(),
+            'connector': self.connector.to_dict(),
+        }
+
+
+_ALL_ROUTES: tuple[TransferRouteKind, ...] = tuple(TransferRouteKind)
+_BQ_SUPPORTED_WRITE_MODES: tuple[WriteModeKind, ...] = (
+    WriteModeKind.APPEND,
+    WriteModeKind.REPLACE,
+    WriteModeKind.REPLACE_TRUNCATE,
+    WriteModeKind.FAIL_IF_EXISTS,
+    WriteModeKind.MERGE,
+    WriteModeKind.DELETE_INSERT,
+    WriteModeKind.EXECUTE_DDL,
+)
+_BQ_UNSUPPORTED_WRITE_MODES: tuple[WriteModeKind, ...] = (
+    WriteModeKind.READER_SAFE_REPLACE,
+    WriteModeKind.PARTITION_SWAP,
+)
+
+_POSTGRES_CAPABILITIES = EngineCapabilities(
+    engine=EngineKind.POSTGRES,
+    required_extra='postgres',
+    required_modules=(
+        'airflow.providers.postgres.hooks.postgres',
+        'psycopg',
+    ),
+    write_modes={kind: CapabilityState.SUPPORTED for kind in WriteModeKind},
+    supported_routes={
+        TransferRouteKind.SAME_ENGINE_SQL: CapabilityState.SUPPORTED,
+        TransferRouteKind.FEDERATED_QUERY: CapabilityState.UNKNOWN,
+        TransferRouteKind.DIRECT_ARROW_STREAM: CapabilityState.SUPPORTED,
+        TransferRouteKind.STAGED_OBJECT_STORAGE: CapabilityState.SUPPORTED,
+        TransferRouteKind.BOUNDED_LOCAL_FALLBACK: CapabilityState.SUPPORTED,
+    },
+    supports_temp_tables=CapabilityState.SUPPORTED,
+    supports_session_temp_tables=CapabilityState.SUPPORTED,
+    supports_deferrable=CapabilityState.UNSUPPORTED,
+    supports_dry_run=CapabilityState.SUPPORTED,
+    supports_federation=CapabilityState.UNKNOWN,
+    supports_direct_arrow_read=CapabilityState.UNKNOWN,
+    supports_direct_arrow_write=CapabilityState.SUPPORTED,
+    supports_staging_export=CapabilityState.SUPPORTED,
+    supports_staging_import=CapabilityState.SUPPORTED,
+)
+
+_BIGQUERY_CAPABILITIES = EngineCapabilities(
+    engine=EngineKind.BIGQUERY,
+    required_extra='bigquery',
+    required_modules=(
+        'airflow.providers.google.cloud.hooks.bigquery',
+        'google.cloud.bigquery',
+    ),
+    write_modes={
+        **{kind: CapabilityState.SUPPORTED for kind in _BQ_SUPPORTED_WRITE_MODES},
+        **{kind: CapabilityState.UNSUPPORTED for kind in _BQ_UNSUPPORTED_WRITE_MODES},
+    },
+    supported_routes={route: CapabilityState.SUPPORTED for route in _ALL_ROUTES},
+    supports_temp_tables=CapabilityState.SUPPORTED,
+    supports_session_temp_tables=CapabilityState.UNSUPPORTED,
+    supports_deferrable=CapabilityState.SUPPORTED,
+    supports_dry_run=CapabilityState.SUPPORTED,
+    supports_federation=CapabilityState.SUPPORTED,
+    supports_direct_arrow_read=CapabilityState.SUPPORTED,
+    supports_direct_arrow_write=CapabilityState.UNKNOWN,
+    supports_staging_export=CapabilityState.SUPPORTED,
+    supports_staging_import=CapabilityState.SUPPORTED,
+)
+
+_ALLOYDB_CAPABILITIES = EngineCapabilities(
+    engine=EngineKind.ALLOYDB,
+    required_extra='postgres',
+    required_modules=(
+        'airflow.providers.postgres.hooks.postgres',
+        'psycopg',
+    ),
+    write_modes={kind: CapabilityState.SUPPORTED for kind in WriteModeKind},
+    supported_routes={route: CapabilityState.SUPPORTED for route in _ALL_ROUTES},
+    supports_temp_tables=CapabilityState.SUPPORTED,
+    supports_session_temp_tables=CapabilityState.SUPPORTED,
+    supports_deferrable=CapabilityState.UNSUPPORTED,
+    supports_dry_run=CapabilityState.SUPPORTED,
+    supports_federation=CapabilityState.SUPPORTED,
+    supports_direct_arrow_read=CapabilityState.UNKNOWN,
+    supports_direct_arrow_write=CapabilityState.SUPPORTED,
+    supports_staging_export=CapabilityState.SUPPORTED,
+    supports_staging_import=CapabilityState.SUPPORTED,
+    notes=(
+        'No file_fdw or native GCS external tables; use batch import/export '
+        'or bigquery_fdw/postgres_fdw.',
+    ),
+)
+
+_UNKNOWN_CAPABILITIES = EngineCapabilities(engine=EngineKind.UNKNOWN)
+
+DEFAULT_ENGINE_CAPABILITIES: Mapping[EngineKind, EngineCapabilities] = (
+    MappingProxyType({
+        EngineKind.POSTGRES: _POSTGRES_CAPABILITIES,
+        EngineKind.BIGQUERY: _BIGQUERY_CAPABILITIES,
+        EngineKind.ALLOYDB: _ALLOYDB_CAPABILITIES,
+        EngineKind.UNKNOWN: _UNKNOWN_CAPABILITIES,
+    })
+)
+
+
+def get_engine_capabilities(engine: EngineKind | str) -> EngineCapabilities:
+    """Return the built-in capability profile for an engine."""
+    kind = (
+        engine
+        if isinstance(engine, EngineKind)
+        else EngineKind(str(engine).strip().lower())
+    )
+    return DEFAULT_ENGINE_CAPABILITIES[kind]
+
+
+class RemoteFactResolver(Protocol):
+    """Opt-in resolver for remote connection facts."""
+
+    def resolve(self, connector: ConnectorCapabilities) -> ConnectorCapabilities:
+        """Return connector capabilities enriched with remote facts."""
+        ...
+
+
+class _ConnectionLike(Protocol):
+    conn_type: str | None
+    host: str | None
+    port: int | None
+    schema: str | None
+
+    @property
+    def extra_dejson(self) -> Mapping[str, object]: ...
+
+
+def _extra_str(extra: Mapping[str, object], *keys: str) -> str | None:
+    for key in keys:
+        value = extra.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _opaque_instance_key(
+    engine: EngineKind,
+    host: str | None,
+    port: int | None,
+    schema: str | None,
+    project: str | None,
+) -> str | None:
+    present = any(
+        item is not None and item != '' for item in (host, port, schema, project)
+    )
+    if not present:
+        return None
+    payload = json.dumps(
+        [engine.value, host, port, schema, project], separators=(',', ':')
+    )
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]
+
+
+def _apply_connection_facts(
+    connector: ConnectorCapabilities, conn: _ConnectionLike
+) -> ConnectorCapabilities:
+    conn_type = (conn.conn_type or '').strip().lower()
+    engine = connector.engine
+    if engine is EngineKind.UNKNOWN:
+        engine = _CONN_TYPE_ENGINES.get(conn_type, engine)
+    extra = conn.extra_dejson or {}
+    region = connector.region
+    if region is None:
+        region = normalize_region(_extra_str(extra, 'location', 'region'))
+    instance_key = connector.instance_key
+    if instance_key is None:
+        project = _extra_str(extra, 'project', 'project_id')
+        instance_key = _opaque_instance_key(
+            engine, conn.host, conn.port, conn.schema, project
+        )
+    connector_type = connector.connector_type
+    if connector_type is None and conn_type:
+        connector_type = conn_type
+    return replace(
+        connector,
+        engine=engine,
+        connector_type=connector_type,
+        region=region,
+        instance_key=instance_key,
+        remote_facts_resolved=True,
+        remote_fact_source='airflow_connection',
+    )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AirflowConnectionFactResolver:
+    """Resolve non-secret connection facts through Airflow's BaseHook."""
+
+    strict: bool = False
+
+    def _handle_failure(
+        self,
+        connector: ConnectorCapabilities,
+        message: str,
+        cause: BaseException,
+    ) -> ConnectorCapabilities:
+        if self.strict:
+            raise RuntimeError(
+                f'Failed to resolve connection {connector.conn_id!r}: '
+                f'{redact_secrets(message)}'
+            ) from cause
+        return replace(
+            connector,
+            remote_facts_resolved=False,
+            remote_fact_source='static',
+        )
+
+    def resolve(self, connector: ConnectorCapabilities) -> ConnectorCapabilities:
+        """Resolve connection facts lazily, without exposing secret fields."""
+        try:
+            from airflow.sdk.bases.hook import BaseHook  # noqa: PLC0415
+            from airflow.sdk.exceptions import AirflowException  # noqa: PLC0415
+        except ImportError as exc:
+            return self._handle_failure(connector, 'Airflow SDK is unavailable', exc)
+        try:
+            conn = BaseHook.get_connection(connector.conn_id)
+            return _apply_connection_facts(connector, conn)
+        except (
+            AirflowException,
+            RuntimeError,
+            OSError,
+            LookupError,
+            ValueError,
+        ) as exc:
+            return self._handle_failure(connector, str(exc), exc)
+
+
+def _module_available(module_name: str) -> bool:
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def check_provider_availability(
+    engine: EngineCapabilities,
+    *,
+    module_checker: Callable[[str], bool] | None = None,
+) -> CapabilityState:
+    """Check whether all provider modules required by an engine are importable."""
+    if engine.engine is EngineKind.UNKNOWN or not engine.required_modules:
+        return CapabilityState.UNKNOWN
+    checker = module_checker or _module_available
+    for module_name in engine.required_modules:
+        if not checker(module_name):
+            return CapabilityState.UNSUPPORTED
+    return CapabilityState.SUPPORTED
+
+
+def describe_connection(
+    connector: ConnectorCapabilities,
+    *,
+    check_provider: bool = True,
+    resolve_remote: bool = False,
+    resolver: RemoteFactResolver | None = None,
+    module_checker: Callable[[str], bool] | None = None,
+) -> EffectiveCapabilities:
+    """Build effective capabilities without remote lookups unless requested."""
+    resolved = connector
+    if resolve_remote:
+        active_resolver = resolver or AirflowConnectionFactResolver()
+        resolved = active_resolver.resolve(connector)
+    engine_capabilities = get_engine_capabilities(resolved.engine)
+    if check_provider and resolved.provider_available is CapabilityState.UNKNOWN:
+        provider_state = check_provider_availability(
+            engine_capabilities, module_checker=module_checker
+        )
+        resolved = replace(resolved, provider_available=provider_state)
+    return EffectiveCapabilities(engine=engine_capabilities, connector=resolved)
+
+
+def _engine_from_db_type(db_type: str | None) -> EngineKind:
+    if db_type == 'postgres':
+        return EngineKind.POSTGRES
+    if db_type == 'bigquery':
+        return EngineKind.BIGQUERY
+    return EngineKind.UNKNOWN
+
+
+def describe_table_capabilities(
+    table: Table,
+    *,
+    connector: ConnectorCapabilities | None = None,
+    check_provider: bool = True,
+    resolve_remote: bool = False,
+    resolver: RemoteFactResolver | None = None,
+    module_checker: Callable[[str], bool] | None = None,
+) -> EffectiveCapabilities:
+    """Describe capabilities from Table metadata without touching dialects."""
+    table_engine = _engine_from_db_type(table.db_type)
+    table_region = normalize_region(table.location)
+    if connector is None:
+        merged = ConnectorCapabilities(
+            conn_id=table.conn_id,
+            engine=table_engine,
+            relation_kind=(
+                RelationKind.TEMP_TABLE
+                if table.temporary
+                else RelationKind.MANAGED_TABLE
+            ),
+            region=table_region,
+        )
+    else:
+        if connector.conn_id != table.conn_id:
+            raise ValueError(
+                f'Connector {connector.conn_id!r} does not match table connection '
+                f'{table.conn_id!r}'
+            )
+        engine = (
+            table_engine if connector.engine is EngineKind.UNKNOWN else connector.engine
+        )
+        region = table_region if connector.region is None else connector.region
+        relation_kind = connector.relation_kind
+        if table.temporary and relation_kind is RelationKind.MANAGED_TABLE:
+            relation_kind = RelationKind.TEMP_TABLE
+        merged = replace(
+            connector,
+            conn_id=table.conn_id,
+            engine=engine,
+            region=region,
+            relation_kind=relation_kind,
+        )
+    return describe_connection(
+        merged,
+        check_provider=check_provider,
+        resolve_remote=resolve_remote,
+        resolver=resolver,
+        module_checker=module_checker,
+    )
+
+
+def resolve_remote_facts(
+    profile: EffectiveCapabilities,
+    *,
+    resolver: RemoteFactResolver | None = None,
+    check_provider: bool = True,
+    module_checker: Callable[[str], bool] | None = None,
+) -> EffectiveCapabilities:
+    """Opt-in wrapper that resolves remote facts for an existing profile."""
+    return describe_connection(
+        profile.connector,
+        check_provider=check_provider,
+        resolve_remote=True,
+        resolver=resolver,
+        module_checker=module_checker,
+    )
