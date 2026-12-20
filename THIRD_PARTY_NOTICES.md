@@ -20,11 +20,11 @@ separately by users.
 AirSQL is built with `uv_build` (metadata version 2.4). The published wheel and
 source distribution contain only first-party AirSQL code and metadata:
 
-- **Wheel**: `airsql/**/*.py` (28 files) plus `airsql-<version>.dist-info/`
+- **Wheel**: `airsql/**/*.py` (48 files) plus `airsql-<version>.dist-info/`
   (`METADATA`, `WHEEL`, `RECORD`, `entry_points.txt`, and `licenses/LICENSE` and
   `licenses/THIRD_PARTY_NOTICES.md`).
 - **Sdist**: `PKG-INFO`, `pyproject.toml`, `pyproject.toml.orig`, `README.md`,
-  `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `src/airsql/**/*.py` (28 files).
+  `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `src/airsql/**/*.py` (48 files).
 
 No vendored or adapted third-party Python code, no bundled fonts, no product
 binaries, and no Apache-2.0 `NOTICE`-bearing code are redistributed inside the
@@ -63,11 +63,13 @@ upstream license terms.
 
 ### 2.1 Bundled or Adapted Source Code
 
-**None.** `src/airsql/**` (28 files, 11,268 lines), `tests/**` (26 Python files,
-including 21 `test_*.py` test modules), `tools/og/**` (2 files), and `overrides/**` (5 templates extending Zensical's
+**None.** `src/airsql/**` (48 files, 49,634 lines), `tests/**` (56 Python files,
+including 50 `test_*.py` test modules), `tools/og/**` (2 files), and `overrides/**` (5 templates extending Zensical's
 Material theme `base.html`) contain no vendored, bundled, or adapted third-party
 source code or binaries. All third-party library usage is through published
-imports and APIs only. No root `NOTICE` file is currently required or distributed.
+imports and APIs only — SQLGlot is used strictly via published APIs behind AirSQL's
+internal `src/airsql/analysis/_adapter.py` adapter and is never vendored or copied.
+No root `NOTICE` file is currently required or distributed.
 
 ### 2.2 Bundled Third-Party Assets (Repository and Documentation Site Only)
 
@@ -123,6 +125,7 @@ dependencies become strictly opt-in extras.
 | `pandas` (alias of `dataframe`) | `pandas` | `>=3.0.1` | https://github.com/pandas-dev/pandas | BSD-3-Clause |
 | `pandas` (alias of `dataframe`) | `pyarrow` | `>=23.0.1` | https://github.com/apache/arrow | Apache-2.0 |
 | `openlineage` | `apache-airflow-providers-openlineage` | `>=2.10.0` | https://github.com/apache/airflow | Apache-2.0 |
+| `analysis` | `sqlglot` | `>=30.40.0` | https://github.com/tobymao/sqlglot | MIT |
 | `all` | `apache-airflow-providers-postgres` | `>=6.5.4` | https://github.com/apache/airflow | Apache-2.0 |
 | `all` | `psycopg[binary,pool]` | `>=3.3.0` | https://github.com/psycopg/psycopg | LGPL-3.0-only |
 | `all` | `sqlalchemy` | `>=2.0.0` | https://www.sqlalchemy.org | MIT |
@@ -131,6 +134,7 @@ dependencies become strictly opt-in extras.
 | `all` | `pandas` | `>=3.0.1` | https://github.com/pandas-dev/pandas | BSD-3-Clause |
 | `all` | `pyarrow` | `>=23.0.1` | https://github.com/apache/arrow | Apache-2.0 |
 | `all` | `apache-airflow-providers-openlineage` | `>=2.10.0` | https://github.com/apache/airflow | Apache-2.0 |
+| `all` | `sqlglot` | `>=30.40.0` | https://github.com/tobymao/sqlglot | MIT |
 
 Optional extras are user-selected and not installed by default (except during the
 `0.20.x` compatibility period described above, where their packages remain in the
@@ -149,6 +153,7 @@ distribution metadata for the exact release in use.
 | `[dependency-groups].dev` | `pymdown-extensions` | `>=14.0` | MIT |
 | `[dependency-groups].dev` | `pytest` | `>=9.2.0` | MIT |
 | `[dependency-groups].dev` | `ruff` | `>=0.17.7` | MIT |
+| `[dependency-groups].dev` | `sqlglot` | `>=30.40.0` | MIT |
 | `[dependency-groups].dev` | `testcontainers[postgres]` | `>=4.15.0` | Apache-2.0 |
 | `[dependency-groups].dev` | `ty` | `>=1.4.0` | MIT |
 | `[dependency-groups].dev` | `zensical` | `>=0.1.6` | MIT |

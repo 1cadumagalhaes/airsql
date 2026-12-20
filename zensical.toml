@@ -61,6 +61,7 @@ nav = [
   { "API Reference" = [
     "reference/index.md",
     { "Core" = "reference/core.md" },
+    { "Analysis" = "reference/analysis.md" },
     { "Decorators" = "reference/decorators.md" },
     { "Operators" = "reference/operators.md" },
     { "Sensors" = "reference/sensors.md" },
@@ -238,6 +239,7 @@ markdown_description = "AirSQL is a decorator-based SQL execution and transfer f
   { "examples/index.md" = "End-to-end Airflow 3 DAG examples combining @sql.* decorators, sensors, and transfers" },
   { "reference/index.md" = "API reference index for core classes, decorators, operators, sensors, and transfers" },
   { "reference/core.md" = "Table and File core configuration and connection utilities API reference" },
+  { "reference/analysis.md" = "Scoped SQL binding, physical table rewriting, and column-level lineage API reference (airsql.analysis)" },
   { "reference/decorators.md" = "SQLDecorators (@sql.*) API reference and decorator parameters" },
   { "reference/operators.md" = "BaseSQLOperator and SQL/DataFrame operator classes API reference" },
   { "reference/sensors.md" = "PostgresSqlSensor and BigQuerySqlSensor API reference" },

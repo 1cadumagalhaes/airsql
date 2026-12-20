@@ -10,6 +10,7 @@ This section contains auto-generated API documentation for all AirSQL components
 ## Modules
 
 - [Core Classes](core.md) - Table and File classes
+- [SQL Analysis](analysis.md) - Scoped SQL binding, physical table rewriting, and column lineage
 - [Decorators](decorators.md) - SQL decorator functions
 - [Operators](operators.md) - Main SQL operation classes
 - [Sensors](sensors.md) - SQL sensor classes

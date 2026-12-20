@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
     from airflow.sdk import Context
 
+    from airsql.analysis.types import SchemaCatalogInput
     from airsql.table import Table
 
 TRACKED_PACKAGES: tuple[str, ...] = (
@@ -52,6 +53,7 @@ TRACKED_PACKAGES: tuple[str, ...] = (
     'sqlalchemy',
     'psycopg',
     'db-dtypes',
+    'sqlglot',
 )
 
 DOCUMENTED_INCOMPATIBILITIES: tuple[dict[str, str], ...] = (
@@ -167,6 +169,7 @@ PROFILES: tuple[str, ...] = (
     'bigquery',
     'dataframe',
     'openlineage',
+    'analysis',
 )
 
 _CORE_REQUIRED: tuple[str, ...] = (
@@ -225,6 +228,15 @@ _PROFILE_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'xcom_serde_dataframe',
         ),
     ),
+    'analysis': (
+        _CORE_REQUIRED,
+        (
+            'upstream_kwargs_postgres',
+            'upstream_kwargs_google',
+            'xcom_serde_dataframe',
+            'openlineage_facets',
+        ),
+    ),
 }
 
 _EXTRAS_MODULES: dict[str, str] = {
@@ -236,6 +248,7 @@ _EXTRAS_MODULES: dict[str, str] = {
     'google': 'airflow.providers.google',
     'bigquery_client': 'google.cloud.bigquery',
     'openlineage': 'openlineage',
+    'sqlglot': 'sqlglot',
 }
 _ALL_EXTRAS_PRESENT: tuple[str, ...] = tuple(_EXTRAS_MODULES)
 _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -264,11 +277,12 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'pyarrow',
             'db_dtypes',
             'openlineage',
+            'sqlglot',
         ),
     ),
     'bigquery': (
         ('google', 'bigquery_client', 'db_dtypes'),
-        ('postgres', 'psycopg', 'openlineage'),
+        ('postgres', 'psycopg', 'openlineage', 'sqlglot'),
     ),
     'dataframe': (
         ('pandas', 'pyarrow'),
@@ -279,6 +293,7 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'bigquery_client',
             'db_dtypes',
             'openlineage',
+            'sqlglot',
         ),
     ),
     'openlineage': (
@@ -291,6 +306,20 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'postgres',
             'google',
             'bigquery_client',
+            'sqlglot',
+        ),
+    ),
+    'analysis': (
+        ('sqlglot',),
+        (
+            'psycopg',
+            'pandas',
+            'pyarrow',
+            'db_dtypes',
+            'postgres',
+            'google',
+            'bigquery_client',
+            'openlineage',
         ),
     ),
 }
@@ -2060,13 +2089,18 @@ def _verify_extras_contract() -> None:
     )
 
     _assert_condition(
-        set(CANONICAL_EXTRAS) == {'postgres', 'bigquery', 'dataframe', 'openlineage'},
+        set(CANONICAL_EXTRAS)
+        == {'postgres', 'bigquery', 'dataframe', 'openlineage', 'analysis'},
         f'CANONICAL_EXTRAS keys changed: {sorted(CANONICAL_EXTRAS)}',
     )
     _assert_condition(
         CANONICAL_EXTRAS['openlineage']
         == ('apache-airflow-providers-openlineage>=2.10.0',),
         f'openlineage floor changed: {CANONICAL_EXTRAS["openlineage"]}',
+    )
+    _assert_condition(
+        CANONICAL_EXTRAS['analysis'] == ('sqlglot>=30.40.0',),
+        f'analysis floor changed: {CANONICAL_EXTRAS["analysis"]}',
     )
     _assert_condition(
         EXTRA_ALIASES == {'google': 'bigquery', 'pandas': 'dataframe'},
@@ -2081,6 +2115,7 @@ def _verify_extras_contract() -> None:
             'dataframe',
             'pandas',
             'openlineage',
+            'analysis',
             'all',
         },
         f'OPTIONAL_EXTRAS keys changed: {sorted(OPTIONAL_EXTRAS)}',
@@ -2112,6 +2147,24 @@ def _verify_extras_contract() -> None:
     ):
         _assert_condition(
             token in str(error), f'MissingExtraError guidance missing {token!r}'
+        )
+    analysis_error = MissingExtraError(
+        package='sqlglot', extra='analysis', feature='SQL analysis'
+    )
+    _assert_condition(
+        isinstance(analysis_error, ImportError)
+        and analysis_error.package == 'sqlglot'
+        and analysis_error.extra == 'analysis',
+        'MissingExtraError attributes changed for analysis extra',
+    )
+    for token in (
+        'airsql[analysis]',
+        'uv add "airsql[analysis]"',
+        'pip install "airsql[analysis]"',
+    ):
+        _assert_condition(
+            token in str(analysis_error),
+            f'MissingExtraError guidance missing {token!r}',
         )
 
 
@@ -2208,6 +2261,130 @@ def _verify_absent_extra_entrypoints(profile: str) -> None:
             build_openlineage_facets([], []) is None,
             f'{profile}: build_openlineage_facets unexpectedly returned facets',
         )
+    if 'sqlglot' in absent:
+        from airsql.analysis import analyze_sql  # noqa: PLC0415
+
+        _expect_missing_extra(
+            lambda: analyze_sql('SELECT 1', dialect='postgres'),
+            'analysis',
+            f'{profile}: analyze_sql',
+        )
+
+
+def _assert_no_sqlglot_types(value: object) -> None:
+    stack: list[object] = [value]
+    while stack:
+        current = stack.pop()
+        module_name = type(current).__module__
+        _assert_condition(
+            not module_name.startswith('sqlglot'),
+            f'sqlglot type leaked into to_dict() payload: {type(current)!r}',
+        )
+        if isinstance(current, Mapping):
+            stack.extend(current.keys())
+            stack.extend(current.values())
+        elif isinstance(current, list | tuple | set):
+            stack.extend(current)
+
+
+def _verify_sqlglot_lazy_import() -> None:
+    script = (
+        'import sys, airsql; '
+        "assert 'sqlglot' not in sys.modules; "
+        'import airsql.analysis; '
+        "assert 'sqlglot' not in sys.modules; "
+        "sys.stdout.write('SQLGLOT_LAZY_OK')"
+    )
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, '-c', script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    _assert_condition(
+        result.returncode == 0 and 'SQLGLOT_LAZY_OK' in result.stdout,
+        'importing airsql or airsql.analysis eagerly loaded sqlglot: '
+        f'rc={result.returncode} stderr={result.stderr[-1000:]}',
+    )
+
+
+def _verify_sql_analysis_smoke() -> None:
+    from airsql.analysis import (  # noqa: PLC0415
+        analyze_sql,
+        extract_column_lineage,
+        rewrite_sql_tables,
+    )
+
+    query = (
+        'WITH orders AS ('
+        'SELECT * FROM public.orders'
+        ') '
+        'SELECT o.id, o.amount FROM orders AS o'
+    )
+    schema: SchemaCatalogInput = {'public.orders': ('id', 'amount')}
+    analysis = analyze_sql(query, dialect='postgres', schema=schema)
+    _assert_condition(
+        len(analysis.sources) == 1
+        and analysis.sources[0].identifier.schema == 'public'
+        and analysis.sources[0].identifier.name == 'orders',
+        f'unexpected bound sources: {analysis.sources!r}',
+    )
+    _assert_condition(
+        any(
+            cte.name == 'orders' and cte.shadows_physical_source
+            for cte in analysis.ctes
+        ),
+        f'CTE shadowing not detected: {analysis.ctes!r}',
+    )
+    _assert_condition(
+        not analysis.has_unresolved_stars,
+        f'unexpected unresolved star: {analysis.diagnostics!r}',
+    )
+    payload = analysis.to_dict()
+    json.dumps(payload)
+    _assert_no_sqlglot_types(payload)
+
+    rewritten = rewrite_sql_tables(
+        query, {'public.orders': 'analytics.orders'}, dialect='postgres'
+    )
+    _assert_condition(
+        'orders' in rewritten.preserved_ctes
+        and len(rewritten.rewrites) == 1
+        and 'analytics.orders' in rewritten.rewritten_sql.lower(),
+        f'unexpected rewrite result: {rewritten!r}',
+    )
+
+    edges = extract_column_lineage(query, dialect='postgres', schema=schema)
+    observed = {
+        (edge.output_column, edge.source.schema, edge.source.name, edge.source_column)
+        for edge in edges
+    }
+    expected = {
+        ('id', 'public', 'orders', 'id'),
+        ('amount', 'public', 'orders', 'amount'),
+    }
+    _assert_condition(
+        observed == expected,
+        f'unexpected column lineage edges: {sorted(observed)!r}',
+    )
+
+
+def _verify_default_sqlglot_boundary() -> None:
+    if _module_missing('pytest'):
+        _assert_condition(
+            _module_missing('sqlglot'),
+            'default: sqlglot leaked into clean wheel venv',
+        )
+        from airsql.analysis import analyze_sql  # noqa: PLC0415
+
+        _expect_missing_extra(
+            lambda: analyze_sql('SELECT 1', dialect='postgres'),
+            'analysis',
+            'default: analyze_sql',
+        )
+    else:
+        _verify_sql_analysis_smoke()
 
 
 def _check_optional_extras_boundaries(profile: str) -> str:
@@ -2215,7 +2392,12 @@ def _check_optional_extras_boundaries(profile: str) -> str:
     _verify_missing_extra_guidance(profile)
     _verify_boundary_modules(profile)
     _verify_absent_extra_entrypoints(profile)
+    _verify_sqlglot_lazy_import()
     present, absent = _BOUNDARY_EXPECTATIONS[profile]
+    if 'sqlglot' in present:
+        _verify_sql_analysis_smoke()
+    elif profile == 'default':
+        _verify_default_sqlglot_boundary()
     return (
         f'{profile}: {len(present)} module(s) present, '
         f'{len(absent)} module(s) absent; extras contract valid'

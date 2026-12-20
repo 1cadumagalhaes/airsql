@@ -41,6 +41,7 @@ CANONICAL_EXTRAS: dict[str, tuple[str, ...]] = {
         'pyarrow>=23.0.1',
     ),
     'openlineage': ('apache-airflow-providers-openlineage>=2.10.0',),
+    'analysis': ('sqlglot>=30.40.0',),
 }
 EXTRA_ALIASES: dict[str, str] = {
     'google': 'bigquery',
