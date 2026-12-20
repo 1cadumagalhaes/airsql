@@ -35,6 +35,7 @@ from airsql._recovery import (
     extract_task_identity,
 )
 from airsql.analysis._adapter import (
+    extract_parameters,
     identifier_needs_quoting,
     iter_scope_selected_sources,
     normalize_dialect,
@@ -150,6 +151,17 @@ def _table_to_dict(table: Table) -> dict[str, Any]:
 def _validate_positive_int(value: int, name: str) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f'{name} must be a positive integer, got {value!r}')
+
+
+def _validate_non_negative_int(value: int, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f'{name} must be a non-negative integer, got {value!r}')
+
+
+def _optional_int(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return int(value)
+    return None
 
 
 def _log_warning(log: object, message: str) -> None:
@@ -591,6 +603,14 @@ def _render_where_clause(predicates: tuple[str, ...]) -> str:
     return f' WHERE {joined}'
 
 
+def _predicate_has_parameters(pred_sql: str, dialect: AnalysisDialect) -> bool:
+    try:
+        node, rt = parse_predicate_expression(pred_sql, dialect=dialect)
+        return bool(extract_parameters(node, dialect=dialect, rt=rt))
+    except SQLParseError:
+        return True
+
+
 def build_remote_extract_sql(
     binding_plan: SourceBindingPlan,
     source_table: Table,
@@ -606,7 +626,7 @@ def build_remote_extract_sql(
         source_table: Physical remote source table.
         optimization_plans: Per-occurrence optimization plans from pushdown.
         source_dialect: SQL dialect of the remote source.
-        row_limit: Optional positive row limit; wraps query with
+        row_limit: Optional non-negative row limit; wraps query with
             ``LIMIT row_limit + 1`` to detect overflow before publish.
 
     Returns:
@@ -614,7 +634,7 @@ def build_remote_extract_sql(
     """
     normalized_dialect = normalize_dialect(source_dialect)
     if row_limit is not None:
-        _validate_positive_int(row_limit, 'row_limit')
+        _validate_non_negative_int(row_limit, 'row_limit')
     src_id = TableIdentifier.from_table(source_table, dialect=normalized_dialect)
     table_sql = _format_table_sql(src_id, normalized_dialect)
     matching = _matching_optimization_plans(
@@ -631,7 +651,13 @@ def build_remote_extract_sql(
     else:
         predicate_keys = {tuple(sorted(opt.pushed_predicates)) for opt in matching}
         can_prune = all(_opt_is_prunable(opt) for opt in matching)
-        if len(predicate_keys) == 1:
+        has_parameterized_predicate = any(
+            _predicate_has_parameters(pred, normalized_dialect)
+            for opt in matching
+            for pred in opt.pushed_predicates
+            if pred
+        )
+        if len(predicate_keys) == 1 and not has_parameterized_predicate:
             pushed_predicates = tuple(
                 dict.fromkeys(p for p in matching[0].pushed_predicates if p)
             )
@@ -1242,24 +1268,16 @@ def _resolve_source_dialect(
 def _inspect_bq_table_stats(
     exec_backend: Any,  # noqa: ANN401
     staging_table: Table,
-) -> tuple[int, int | None]:
+) -> tuple[int | None, int | None]:
     try:
         cl, tid, _ = exec_backend._ctx(staging_table)
         tbl = cl.get_table(tid)
         num_rows = getattr(tbl, 'num_rows', None)
         num_bytes = getattr(tbl, 'num_bytes', None)
-        rows = (
-            int(num_rows)
-            if isinstance(num_rows, int) and not isinstance(num_rows, bool)
-            else 0
-        )
-        bytes_val = (
-            int(num_bytes)
-            if isinstance(num_bytes, int) and not isinstance(num_bytes, bool)
-            else None
-        )
+        rows = _optional_int(num_rows)
+        bytes_val = _optional_int(num_bytes)
     except Exception:  # noqa: BLE001
-        return 0, None
+        return None, None
     return rows, bytes_val
 
 
@@ -1301,45 +1319,68 @@ def _enforce_staged_runtime_limits(
     binding: SourceBindingPlan,
     policy: PlannerPolicy,
     plan: SQLExecutionPlan,
-    rows_staged: int,
+    rows_staged: int | None,
     bytes_staged: int | None,
     row_limit: int | None,
 ) -> None:
-    if row_limit is not None and rows_staged > row_limit:
-        raise CrossEnginePlanError(
-            redact_secrets(
-                f'staging_row_limit_exceeded: Source {binding.binding_name!r} staged '
-                f'{rows_staged} rows exceeding limit {row_limit}'
-            ),
-            plan=plan,
-        )
-    if (
-        policy.max_staged_bytes is not None
-        and bytes_staged is not None
-        and bytes_staged > policy.max_staged_bytes
-    ):
-        raise CrossEnginePlanError(
-            redact_secrets(
-                f'staging_byte_limit_exceeded: Source {binding.binding_name!r} staged '
-                f'{bytes_staged} bytes exceeding max_staged_bytes limit '
-                f'{policy.max_staged_bytes}'
-            ),
-            plan=plan,
-        )
+    if row_limit is not None:
+        if rows_staged is None:
+            raise CrossEnginePlanError(
+                redact_secrets(
+                    f'staging_row_limit_exceeded: Could not verify staged row count '
+                    f'for source {binding.binding_name!r} against limit {row_limit}'
+                ),
+                plan=plan,
+            )
+        if rows_staged > row_limit:
+            raise CrossEnginePlanError(
+                redact_secrets(
+                    f'staging_row_limit_exceeded: Source {binding.binding_name!r} '
+                    f'staged {rows_staged} rows exceeding limit {row_limit}'
+                ),
+                plan=plan,
+            )
+    if policy.max_staged_bytes is not None:
+        if bytes_staged is None:
+            raise CrossEnginePlanError(
+                redact_secrets(
+                    f'staging_byte_limit_exceeded: Could not verify staged byte count '
+                    f'for source {binding.binding_name!r} against max_staged_bytes '
+                    f'limit {policy.max_staged_bytes}'
+                ),
+                plan=plan,
+            )
+        if bytes_staged > policy.max_staged_bytes:
+            raise CrossEnginePlanError(
+                redact_secrets(
+                    f'staging_byte_limit_exceeded: Source {binding.binding_name!r} '
+                    f'staged {bytes_staged} bytes exceeding max_staged_bytes limit '
+                    f'{policy.max_staged_bytes}'
+                ),
+                plan=plan,
+            )
     if (
         binding.selected_route is TransferRouteKind.BOUNDED_LOCAL_FALLBACK
         and policy.bounded_local.max_bytes is not None
-        and bytes_staged is not None
-        and bytes_staged > policy.bounded_local.max_bytes
     ):
-        raise CrossEnginePlanError(
-            redact_secrets(
-                f'local_execution_limit_exceeded: Source {binding.binding_name!r} '
-                f'staged {bytes_staged} bytes exceeding bounded_local max_bytes limit '
-                f'{policy.bounded_local.max_bytes}'
-            ),
-            plan=plan,
-        )
+        if bytes_staged is None:
+            raise CrossEnginePlanError(
+                redact_secrets(
+                    f'local_execution_limit_exceeded: Could not verify staged byte '
+                    f'count for source {binding.binding_name!r} against '
+                    f'bounded_local max_bytes limit {policy.bounded_local.max_bytes}'
+                ),
+                plan=plan,
+            )
+        if bytes_staged > policy.bounded_local.max_bytes:
+            raise CrossEnginePlanError(
+                redact_secrets(
+                    f'local_execution_limit_exceeded: Source {binding.binding_name!r} '
+                    f'staged {bytes_staged} bytes exceeding bounded_local max_bytes '
+                    f'limit {policy.bounded_local.max_bytes}'
+                ),
+                plan=plan,
+            )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1375,7 +1416,7 @@ def _stage_via_pg_to_bq_operator(
     staging_table: Table,
     extract_sql: str,
     staging_route: StagingRoute,
-) -> tuple[int, int | None]:
+) -> tuple[int | None, int | None]:
     from airsql.transfers.postgres_bigquery import (  # noqa: PLC0415
         PostgresToBigQueryOperator,
     )
@@ -1416,7 +1457,7 @@ def _stage_via_bq_to_pg_operator(
     extract_sql: str,
     staging_route: StagingRoute | None,
     strategy: ExecutionStrategyKind,
-) -> tuple[int, int | None]:
+) -> tuple[int | None, int | None]:
     from airsql.transfers.bigquery_postgres import (  # noqa: PLC0415
         BigQueryToPostgresOperator,
     )
@@ -1462,10 +1503,10 @@ def _stage_via_bq_to_pg_operator(
     last_summary = getattr(op, 'last_summary', None)
     if last_summary is not None:
         return (
-            int(getattr(last_summary, 'rows_loaded', 0) or 0),
-            getattr(last_summary, 'bytes_processed', None),
+            _optional_int(getattr(last_summary, 'rows_loaded', None)),
+            _optional_int(getattr(last_summary, 'bytes_processed', None)),
         )
-    return 0, None
+    return None, None
 
 
 def _stage_via_object_storage(
@@ -1475,7 +1516,7 @@ def _stage_via_object_storage(
     staging_table: Table,
     extract_sql: str,
     staging_route: StagingRoute,
-) -> tuple[int, int | None]:
+) -> tuple[int | None, int | None]:
     from airsql._file_io import (  # noqa: PLC0415
         ExportOptions,
         LoadOptions,
@@ -1518,7 +1559,10 @@ def _stage_via_object_storage(
         ),
         log=ctx.log,
     )
-    return load_res.summary.rows_loaded, load_res.summary.bytes_processed
+    return (
+        _optional_int(getattr(load_res.summary, 'rows_loaded', None)),
+        _optional_int(getattr(load_res.summary, 'bytes_processed', None)),
+    )
 
 
 def _stage_remote_source(
@@ -1604,8 +1648,8 @@ def _stage_remote_source(
             options=CrossConnWriteOptions(batch_size=ctx.batch_size),
             log=ctx.log,
         )
-        rows_staged = stage_summary.rows_loaded
-        bytes_staged = stage_summary.bytes_processed
+        rows_staged = _optional_int(getattr(stage_summary, 'rows_loaded', None))
+        bytes_staged = _optional_int(getattr(stage_summary, 'bytes_processed', None))
     if getattr(ctx.exec_backend, 'dialect', None) == 'bigquery':
         _set_bq_staging_expiration(ctx.exec_backend, staging_table, ctx.log)
     _enforce_staged_runtime_limits(
@@ -1634,7 +1678,7 @@ def _stage_remote_source(
         selected_route=selected_route,
         selected_strategy=strategy,
         staging_route=staging_route,
-        rows_staged=rows_staged,
+        rows_staged=rows_staged or 0,
         bytes_staged=bytes_staged,
     )
 
@@ -1739,6 +1783,10 @@ def _require_exec_conn_id(plan: SQLExecutionPlan) -> str:
 def _check_existing_checkpoint(
     store: TaskStateCheckpointStore,
     plan: SQLExecutionPlan,
+    *,
+    destination: Table | None,
+    mode: modes.WriteMode | None,
+    durable: bool,
 ) -> tuple[bool, int, int]:
     """Return ``(recovered, generation, rows_loaded)`` for an existing checkpoint."""
     checkpoint = store.load(_PHASE_KEY) if store.is_active else None
@@ -1753,6 +1801,28 @@ def _check_existing_checkpoint(
             checkpoint.generation,
             int(checkpoint.metadata.get('rows_loaded') or 0),
         )
+    if checkpoint.phase == 'submitted':
+        safe_retry = (
+            destination is None
+            or (
+                plan.destination is not None
+                and plan.destination.placement is PlacementKind.IN_PLACE
+                and plan.execution_engine is EngineKind.BIGQUERY
+                and durable
+            )
+            or isinstance(mode, (modes.Replace, modes.Merge, modes.DeleteInsert))
+        )
+        if not safe_retry:
+            raise CrossEnginePlanError(
+                redact_secrets(
+                    f'Prior attempt {checkpoint.job_id!r} already submitted a '
+                    'non-idempotent publication for plan fingerprint '
+                    f'{plan.fingerprint.versioned_digest}; refusing automatic '
+                    'retry to prevent duplicate publication. Reconcile the '
+                    'destination manually before retrying.'
+                ),
+                plan=plan,
+            )
     generation = (
         checkpoint.generation + 1
         if checkpoint.phase == 'failed'
@@ -1774,6 +1844,8 @@ class _MaterializeRequest:
     publish_options: _PublishOptions
     task_id: str
     t0: float
+    checkpoint_cb: Callable[[RecoveryPhase], None] | None = None
+    on_published: Callable[[], None] | None = None
 
 
 def _stage_and_publish(
@@ -1832,6 +1904,8 @@ def _stage_and_publish(
         execution_dialect=req.plan.execution_dialect,
     )
     if req.destination is not None:
+        if req.checkpoint_cb is not None:
+            req.checkpoint_cb('submitted')
         summary = _publish_destination(
             plan=req.plan,
             execution_sql=execution_sql,
@@ -1840,6 +1914,8 @@ def _stage_and_publish(
             get_backend=req.get_backend,
             options=req.publish_options,
         )
+        if req.on_published is not None:
+            req.on_published()
     else:
         total_rows = sum(spec.rows_staged for spec in staged_specs)
         summary = modes.OperationSummary(
@@ -1853,6 +1929,81 @@ def _stage_and_publish(
             dry_run=False,
         )
     return execution_sql, staged_specs, summary
+
+
+def _run_with_checkpoints(
+    req: _MaterializeRequest,
+    *,
+    store: TaskStateCheckpointStore,
+    generation: int,
+) -> tuple[str, list[StagedSourceSpec], modes.OperationSummary, tuple[str, ...]]:
+    published = False
+    active_log = req.publish_options.log
+
+    def _checkpoint_phase(phase: RecoveryPhase) -> None:
+        _save_checkpoint(
+            store, req.identity, req.plan, phase=phase, generation=generation
+        )
+
+    def _mark_published() -> None:
+        nonlocal published
+        published = True
+
+    cleaned: tuple[str, ...] = ()
+    try:
+        execution_sql, staged_specs, summary = _stage_and_publish(
+            _MaterializeRequest(
+                plan=req.plan,
+                sources=req.sources,
+                destination=req.destination,
+                policy=req.policy,
+                get_backend=req.get_backend,
+                identity=req.identity,
+                registry=req.registry,
+                staging_prefix=req.staging_prefix,
+                publish_options=req.publish_options,
+                task_id=req.task_id,
+                t0=req.t0,
+                checkpoint_cb=_checkpoint_phase,
+                on_published=_mark_published,
+            )
+        )
+        _save_checkpoint(
+            store,
+            req.identity,
+            req.plan,
+            phase='completed',
+            generation=generation,
+            metadata={
+                'rows_loaded': summary.rows_loaded,
+                'staged_count': len(staged_specs),
+            },
+        )
+    except Exception:
+        if published:
+            _log_warning(
+                active_log,
+                'Destination publication already succeeded, but completion '
+                'checkpoint persistence failed; leaving checkpoint intact to '
+                'avoid duplicate publication.',
+            )
+        else:
+            try:
+                _save_checkpoint(
+                    store,
+                    req.identity,
+                    req.plan,
+                    phase='failed',
+                    generation=generation,
+                )
+            except Exception as ckpt_exc:  # noqa: BLE001
+                _log_warning(
+                    active_log, f'Failed to persist failure checkpoint: {ckpt_exc}'
+                )
+        raise
+    finally:
+        cleaned = req.registry.cleanup_all(active_log)
+    return execution_sql, staged_specs, summary, cleaned
 
 
 def _resolve_planning_inputs(
@@ -2015,7 +2166,9 @@ def execute_cross_engine_materialization(  # noqa: PLR0913
     )
     identity = extract_task_identity(context, fallback_task_id=task_id)
     store = TaskStateCheckpointStore(context, durable=durable)
-    recovered, generation, recovered_rows = _check_existing_checkpoint(store, plan)
+    recovered, generation, recovered_rows = _check_existing_checkpoint(
+        store, plan, destination=destination, mode=mode, durable=durable
+    )
     if recovered or dry_run:
         return CrossEngineExecutionResult(
             plan=plan,
@@ -2051,46 +2204,23 @@ def execute_cross_engine_materialization(  # noqa: PLR0913
         durable=durable,
         log=active_log,
     )
-    cleaned: tuple[str, ...] = ()
-    try:
-        execution_sql, staged_specs, summary = _stage_and_publish(
-            _MaterializeRequest(
-                plan=plan,
-                sources=sources,
-                destination=destination,
-                policy=policy,
-                get_backend=get_backend,
-                identity=identity,
-                registry=registry,
-                staging_prefix=staging_prefix,
-                publish_options=publish_options,
-                task_id=task_id,
-                t0=t0,
-            )
-        )
-        _save_checkpoint(
-            store,
-            identity,
-            plan,
-            phase='completed',
-            generation=generation,
-            metadata={
-                'rows_loaded': summary.rows_loaded,
-                'staged_count': len(staged_specs),
-            },
-        )
-    except Exception:
-        try:
-            _save_checkpoint(
-                store, identity, plan, phase='failed', generation=generation
-            )
-        except Exception as ckpt_exc:  # noqa: BLE001
-            _log_warning(
-                active_log, f'Failed to persist failure checkpoint: {ckpt_exc}'
-            )
-        raise
-    finally:
-        cleaned = registry.cleanup_all(active_log)
+    execution_sql, staged_specs, summary, cleaned = _run_with_checkpoints(
+        _MaterializeRequest(
+            plan=plan,
+            sources=sources,
+            destination=destination,
+            policy=policy,
+            get_backend=get_backend,
+            identity=identity,
+            registry=registry,
+            staging_prefix=staging_prefix,
+            publish_options=publish_options,
+            task_id=task_id,
+            t0=t0,
+        ),
+        store=store,
+        generation=generation,
+    )
     return CrossEngineExecutionResult(
         plan=plan,
         execution_sql=execution_sql,
