@@ -1295,6 +1295,153 @@ class TestPostgresBackend:
             pass
         assert events == []
 
+    @pytest.mark.parametrize(
+        ('sql', 'expected_core', 'src_cols'),
+        [
+            ('SELECT 1 AS id', 'SELECT 1 AS id', ['id']),
+            ('SELECT 1 AS id;', 'SELECT 1 AS id', ['id']),
+            ('SELECT 1 AS id;\n   ', 'SELECT 1 AS id', ['id']),
+            ('SELECT 1 AS id; -- trailing comment', 'SELECT 1 AS id', ['id']),
+            (
+                "SELECT 1 AS id, ';' AS s;\n   ",
+                "SELECT 1 AS id, ';' AS s",
+                ['id', 's'],
+            ),
+        ],
+    )
+    def test_sql_to_table_normalizes_trailing_trivia_for_append_and_merge(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        sql: str,
+        expected_core: str,
+        src_cols: list[str],
+    ) -> None:
+        def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+            _ = params
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('id', 'bigint'), ('s', 'text')]}
+            if sql_text.startswith('SELECT * FROM ('):
+                return {'description': [SimpleNamespace(name=c) for c in src_cols]}
+            return {'rowcount': 2}
+
+        conn = FakePGConn(query_handler=_handler)
+        bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', conn)
+        )
+        target = Table(conn_id='postgres_conn', table_name='public.dst')
+
+        bk.execute_sql_to_table(sql, target, modes.Append())
+        probe = next(q for q, _ in conn.executed if q.startswith('SELECT * FROM ('))
+        insert = next(q for q, _ in conn.executed if q.startswith('INSERT INTO'))
+        assert probe == (
+            f'SELECT * FROM ({expected_core}) AS _src WHERE false'  # noqa: S608
+        )
+        named = ', '.join(f'"{c}"' for c in src_cols)
+        assert insert == (
+            f'INSERT INTO "public"."dst" ({named}) SELECT {named} '  # noqa: S608
+            f'FROM ({expected_core}) AS _src'
+        )
+        assert '-- trailing comment' not in probe
+        assert '-- trailing comment' not in insert
+        if ';' not in expected_core:
+            assert ';' not in probe
+            assert ';' not in insert
+
+        conn.executed.clear()
+        bk.execute_sql_to_table(sql, target, modes.Merge(conflict_columns=('id',)))
+        merge_probe = next(
+            q for q, _ in conn.executed if q.startswith('SELECT * FROM (')
+        )
+        merge_stmt = next(q for q, _ in conn.executed if q.startswith('WITH _src AS'))
+        assert merge_probe == (
+            f'SELECT * FROM ({expected_core}) AS _src WHERE false'  # noqa: S608
+        )
+        assert merge_stmt.startswith(f'WITH _src AS ({expected_core}) INSERT INTO ')
+        assert '-- trailing comment' not in merge_stmt
+        if ';' not in expected_core:
+            assert ';' not in merge_probe
+            assert ';' not in merge_stmt
+
+    @pytest.mark.parametrize(
+        ('sql', 'expected_core'),
+        [
+            ('SELECT 1 AS id;', 'SELECT 1 AS id'),
+            ('SELECT 1 AS id;\n   ', 'SELECT 1 AS id'),
+            ('SELECT 1 AS id; -- trailing comment', 'SELECT 1 AS id'),
+            ("SELECT ';' AS s;\n   ", "SELECT ';' AS s"),
+        ],
+    )
+    def test_sql_to_table_dry_run_explains_normalized_single_statement(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        sql: str,
+        expected_core: str,
+    ) -> None:
+        conn = FakePGConn()
+        bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', conn)
+        )
+        target = Table(conn_id='postgres_conn', table_name='public.dst')
+
+        summary = bk.execute_sql_to_table(sql, target, modes.Append(), dry_run=True)
+
+        assert summary.dry_run is True
+        assert conn.executed == [
+            ('SET LOCAL TRANSACTION READ ONLY', None),
+            (f'EXPLAIN {expected_core}', None),
+        ]
+
+    @pytest.mark.parametrize(
+        'bad_sql',
+        [
+            'SELECT 1; DROP TABLE public.dst',
+            'SELECT 1;;',
+            '; SELECT 1',
+        ],
+    )
+    def test_sql_to_table_rejects_multi_statement_in_write_path(
+        self, monkeypatch: pytest.MonkeyPatch, bad_sql: str
+    ) -> None:
+        conn = FakePGConn()
+        bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', conn)
+        )
+        target = Table(conn_id='postgres_conn', table_name='public.dst')
+
+        with pytest.raises(ValueError, match='Multi-statement SQL'):
+            bk.execute_sql_to_table(bad_sql, target, modes.Append(), dry_run=False)
+
+        assert conn.executed == []
+
+    @pytest.mark.parametrize(
+        ('sql', 'expected'),
+        [
+            ('CREATE TABLE t (id INT);', 'CREATE TABLE t (id INT)'),
+            ('CREATE TABLE t (id INT);\n   ', 'CREATE TABLE t (id INT)'),
+            (
+                'ALTER TABLE t ADD COLUMN b INT; CREATE VIEW v AS SELECT 1;\n',
+                'ALTER TABLE t ADD COLUMN b INT; CREATE VIEW v AS SELECT 1',
+            ),
+        ],
+    )
+    def test_execute_ddl_normalizes_trailing_semicolon_and_keeps_multi_stmt(
+        self, monkeypatch: pytest.MonkeyPatch, sql: str, expected: str
+    ) -> None:
+        conn = FakePGConn()
+        bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', conn)
+        )
+
+        bk.execute_ddl(sql)
+
+        assert conn.executed == [(expected, None)]
+
 
 class TestBigQueryBackend:
     """Verify BigQueryBackend WriteModes, empty update_columns guard, UUID temp tables, and dry_run."""
