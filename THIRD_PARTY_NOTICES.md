@@ -63,8 +63,8 @@ upstream license terms.
 
 ### 2.1 Bundled or Adapted Source Code
 
-**None.** `src/airsql/**` (28 files, 10,983 lines), `tests/**` (25 Python files,
-including 20 `test_*.py` test modules), `tools/og/**` (2 files), and `overrides/**` (5 templates extending Zensical's
+**None.** `src/airsql/**` (28 files, 11,268 lines), `tests/**` (26 Python files,
+including 21 `test_*.py` test modules), `tools/og/**` (2 files), and `overrides/**` (5 templates extending Zensical's
 Material theme `base.html`) contain no vendored, bundled, or adapted third-party
 source code or binaries. All third-party library usage is through published
 imports and APIs only. No root `NOTICE` file is currently required or distributed.

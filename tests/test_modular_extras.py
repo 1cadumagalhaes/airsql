@@ -1,0 +1,1209 @@
+"""Modular extras, clean-wheel installs, offline resolution, and lazy-import tests.
+
+These tests exercise the modular packaging contract end to end: the extras
+registry, the built wheel ``METADATA``, offline dependency resolution, real
+isolated ``uv venv`` installs of the built wheel, and ``MissingExtraError``
+guidance when an optional package is genuinely absent at runtime.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+import zipfile
+from email.parser import Parser
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from airsql._extras import (
+    CANONICAL_EXTRAS,
+    CORE_DEPENDENCIES,
+    EXTRA_ALIASES,
+    OPTIONAL_EXTRAS,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from email.message import Message
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PYTHON = sys.executable
+UV = shutil.which('uv')
+TIMEOUT = 900
+RESULT_SENTINEL = '__AIRSQL_PROBE_RESULT__'
+
+_POSTGRES_PACKAGES = frozenset({'apache-airflow-providers-postgres', 'psycopg'})
+_POSTGRES_REQUIRED = _POSTGRES_PACKAGES | {'sqlalchemy'}
+_BIGQUERY_PACKAGES = frozenset({
+    'apache-airflow-providers-google',
+    'db-dtypes',
+    'google-cloud-bigquery',
+})
+_DATAFRAME_PACKAGES = frozenset({'pandas', 'pyarrow'})
+_OPENLINEAGE_PACKAGES = frozenset({'apache-airflow-providers-openlineage'})
+_COMPATIBILITY_DEFAULTS = (
+    _POSTGRES_REQUIRED | _BIGQUERY_PACKAGES | _DATAFRAME_PACKAGES
+) - {'google-cloud-bigquery'}
+_REQUIREMENT_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
+
+
+def _squash(text: str) -> str:
+    """Remove all whitespace so requirement and marker comparisons are stable."""
+    return re.sub(r'\s+', '', text)
+
+
+def _requirement_name(requirement: str) -> str:
+    """Return the normalized distribution name of a PEP 508 requirement."""
+    match = _REQUIREMENT_NAME_RE.match(requirement.strip())
+    assert match is not None, requirement
+    return match.group(0).lower().replace('_', '-')
+
+
+def _names(requirements: Sequence[str]) -> set[str]:
+    return {_requirement_name(requirement) for requirement in requirements}
+
+
+def _uv(args: Sequence[str], *, input_text: str | None = None) -> str:
+    """Run a uv command and return stdout, failing loudly with bounded output."""
+    assert UV is not None, 'uv executable not found on PATH'
+    result = subprocess.run(  # noqa: S603
+        [UV, *args],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        input=input_text,
+        timeout=TIMEOUT,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f'uv {" ".join(args)} failed with {result.returncode}:\n'
+        f'{result.stdout[-2500:]}\n{result.stderr[-4000:]}'
+    )
+    return result.stdout
+
+
+def _probe(python: Path, script: str) -> dict[str, Any]:
+    """Run a probe script in an isolated interpreter and return its JSON result."""
+    result = subprocess.run(  # noqa: S603
+        [str(python), '-c', script],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f'probe failed in {python} with {result.returncode}:\n'
+        f'{result.stdout[-2500:]}\n{result.stderr[-6000:]}'
+    )
+    for line in reversed(result.stdout.splitlines()):
+        if line.startswith(RESULT_SENTINEL):
+            return json.loads(line[len(RESULT_SENTINEL) :])
+    raise AssertionError(f'probe produced no result sentinel:\n{result.stdout[-2500:]}')
+
+
+def _venv_python(venv_dir: Path) -> Path:
+    candidates = (
+        venv_dir / 'bin' / 'python',
+        venv_dir / 'Scripts' / 'python.exe',
+    )
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    raise AssertionError(f'no interpreter found in {venv_dir}')
+
+
+def _create_venv(base_dir: Path, name: str) -> Path:
+    venv_dir = base_dir / name
+    _uv(['venv', '--python', PYTHON, str(venv_dir)])
+    return _venv_python(venv_dir)
+
+
+def _install(
+    venv_python: Path,
+    requirements: Sequence[str],
+    *,
+    wheel: Path | None = None,
+    no_deps: bool = True,
+) -> None:
+    base = ['pip', 'install', '--python', str(venv_python), '--offline']
+    if wheel is not None:
+        _uv([*base, *(['--no-deps'] if no_deps else []), str(wheel)])
+    if requirements:
+        _uv([*base, *requirements])
+
+
+@pytest.fixture(scope='module')
+def project_metadata() -> dict[str, Any]:
+    with (REPO_ROOT / 'pyproject.toml').open('rb') as handle:
+        return tomllib.load(handle)['project']
+
+
+@pytest.fixture(scope='module')
+def wheel(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    out_dir = tmp_path_factory.mktemp('wheel')
+    _uv(['build', '--wheel', '--out-dir', str(out_dir)])
+    wheels = sorted(out_dir.glob('airsql-*.whl'))
+    assert len(wheels) == 1, wheels
+    return wheels[0]
+
+
+@pytest.fixture(scope='module')
+def wheel_metadata(wheel: Path) -> Message:
+    with zipfile.ZipFile(wheel) as archive:
+        metadata_files = [
+            name for name in archive.namelist() if name.endswith('.dist-info/METADATA')
+        ]
+        assert len(metadata_files) == 1, metadata_files
+        return Parser().parsestr(archive.read(metadata_files[0]).decode('utf-8'))
+
+
+@pytest.fixture(scope='module')
+def venv_core(wheel: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    venv_python = _create_venv(tmp_path_factory.mktemp('venv-core'), 'core')
+    _install(venv_python, CORE_DEPENDENCIES, wheel=wheel)
+    return venv_python
+
+
+@pytest.fixture(scope='module')
+def venv_postgres(wheel: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    venv_python = _create_venv(tmp_path_factory.mktemp('venv-pg'), 'postgres')
+    _install(
+        venv_python,
+        [*CORE_DEPENDENCIES, *OPTIONAL_EXTRAS['postgres']],
+        wheel=wheel,
+    )
+    return venv_python
+
+
+@pytest.fixture(scope='module')
+def venv_postgres_dataframe(
+    wheel: Path, tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    """Separate postgres+dataframe venv so the single-provider venv stays clean."""
+    venv_python = _create_venv(tmp_path_factory.mktemp('venv-pg-df'), 'postgres')
+    _install(
+        venv_python,
+        [
+            *CORE_DEPENDENCIES,
+            *OPTIONAL_EXTRAS['postgres'],
+            *OPTIONAL_EXTRAS['dataframe'],
+        ],
+        wheel=wheel,
+    )
+    return venv_python
+
+
+@pytest.fixture(scope='module')
+def venv_bigquery(wheel: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    venv_python = _create_venv(tmp_path_factory.mktemp('venv-bq'), 'bigquery')
+    _install(
+        venv_python,
+        [*CORE_DEPENDENCIES, *OPTIONAL_EXTRAS['bigquery']],
+        wheel=wheel,
+    )
+    return venv_python
+
+
+@pytest.fixture(scope='module')
+def venv_default(wheel: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    venv_python = _create_venv(tmp_path_factory.mktemp('venv-default'), 'default')
+    _install(venv_python, (), wheel=wheel, no_deps=False)
+    return venv_python
+
+
+class TestExtrasRegistry:
+    """Verify the extras registry and pyproject.toml stay in lockstep."""
+
+    def test_core_dependencies_are_minimal(self) -> None:
+        assert _names(CORE_DEPENDENCIES) == {
+            'apache-airflow-providers-common-sql',
+            'pydantic',
+            'minijinja',
+        }
+        for placeholder in ('duckdb', 'polars', 'ingestr', 'dbt-fusion', 'dbt_fusion'):
+            assert placeholder not in _names(CORE_DEPENDENCIES), placeholder
+
+    def test_pyproject_dependencies_match_core_plus_compatibility_defaults(
+        self, project_metadata: Mapping[str, Any]
+    ) -> None:
+        dependencies = list(project_metadata['dependencies'])
+        for requirement in CORE_DEPENDENCIES:
+            assert requirement in dependencies, requirement
+        declared = _names(dependencies)
+        assert _names(CORE_DEPENDENCIES) <= declared
+        assert declared >= _COMPATIBILITY_DEFAULTS
+        expected = _names([*CORE_DEPENDENCIES, *OPTIONAL_EXTRAS['all']])
+        expected -= _names(OPTIONAL_EXTRAS['openlineage'])
+        assert declared == expected
+
+    def test_pyproject_optional_dependencies_match_registry(
+        self, project_metadata: Mapping[str, Any]
+    ) -> None:
+        declared = {
+            extra: list(requirements)
+            for extra, requirements in project_metadata['optional-dependencies'].items()
+        }
+        expected = {
+            extra: list(requirements) for extra, requirements in OPTIONAL_EXTRAS.items()
+        }
+        assert declared == expected
+
+    def test_extra_aliases_and_union_are_consistent(self) -> None:
+        assert EXTRA_ALIASES == {'google': 'bigquery', 'pandas': 'dataframe'}
+        assert OPTIONAL_EXTRAS['google'] == OPTIONAL_EXTRAS['bigquery']
+        assert OPTIONAL_EXTRAS['pandas'] == OPTIONAL_EXTRAS['dataframe']
+        deduplicated = tuple(
+            dict.fromkeys(
+                dependency
+                for requirements in CANONICAL_EXTRAS.values()
+                for dependency in requirements
+            )
+        )
+        assert OPTIONAL_EXTRAS['all'] == deduplicated
+        assert set(OPTIONAL_EXTRAS) == {
+            'postgres',
+            'bigquery',
+            'google',
+            'dataframe',
+            'pandas',
+            'openlineage',
+            'all',
+        }
+
+
+class TestWheelMetadata:
+    """Verify the built wheel advertises every extra and requirement."""
+
+    def test_provides_extra_matches_registry(self, wheel_metadata: Message) -> None:
+        declared = set(wheel_metadata.get_all('Provides-Extra') or [])
+        assert declared == set(OPTIONAL_EXTRAS)
+
+    def test_requires_dist_covers_core_and_every_extra(
+        self, wheel_metadata: Message
+    ) -> None:
+        parsed: set[tuple[str, str]] = set()
+        for raw in wheel_metadata.get_all('Requires-Dist') or []:
+            spec, _, marker = raw.partition(';')
+            normalized_marker = _squash(marker).replace('"', "'").lower()
+            parsed.add((_squash(spec), normalized_marker))
+
+        for requirement in CORE_DEPENDENCIES:
+            assert (_squash(requirement), '') in parsed, requirement
+        for extra, extra_requirements in OPTIONAL_EXTRAS.items():
+            for requirement in extra_requirements:
+                key = (_squash(requirement), f"extra=='{extra}'")
+                assert key in parsed, f'{requirement} missing for {extra}'
+        known_markers = {f"extra=='{extra}'" for extra in OPTIONAL_EXTRAS}
+        assert {marker for _, marker in parsed if marker} <= known_markers
+
+
+class TestOfflineDependencyResolution:
+    """Verify optional extras resolve in isolation without network access."""
+
+    @staticmethod
+    def _resolve(extras: Sequence[str]) -> set[str]:
+        requirements = list(CORE_DEPENDENCIES)
+        for extra in extras:
+            requirements.extend(OPTIONAL_EXTRAS[extra])
+        # ``--python`` keeps the resolver on this interpreter's metadata; without it
+        # uv needs cross-version data that the offline cache does not carry.
+        stdout = _uv(
+            [
+                'pip',
+                'compile',
+                '--offline',
+                '--python',
+                PYTHON,
+                '--no-header',
+                '--no-annotate',
+                '-',
+            ],
+            input_text='\n'.join(requirements),
+        )
+        names: set[str] = set()
+        for line in stdout.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith('#'):
+                continue
+            names.add(_requirement_name(stripped))
+        return names
+
+    @pytest.mark.parametrize(
+        ('extras', 'present', 'absent'),
+        [
+            pytest.param(
+                (),
+                frozenset(),
+                _POSTGRES_PACKAGES
+                | _BIGQUERY_PACKAGES
+                | _DATAFRAME_PACKAGES
+                | _OPENLINEAGE_PACKAGES,
+                id='core',
+            ),
+            pytest.param(
+                ('postgres',),
+                _POSTGRES_REQUIRED,
+                _BIGQUERY_PACKAGES | _DATAFRAME_PACKAGES | _OPENLINEAGE_PACKAGES,
+                id='core+postgres',
+            ),
+            pytest.param(
+                ('dataframe',),
+                _DATAFRAME_PACKAGES,
+                _POSTGRES_PACKAGES | _BIGQUERY_PACKAGES | _OPENLINEAGE_PACKAGES,
+                id='core+dataframe',
+            ),
+            pytest.param(
+                ('postgres', 'dataframe'),
+                frozenset({
+                    'apache-airflow-providers-postgres',
+                    'psycopg',
+                    'pandas',
+                    'pyarrow',
+                }),
+                _BIGQUERY_PACKAGES | _OPENLINEAGE_PACKAGES,
+                id='core+postgres+dataframe',
+            ),
+            pytest.param(
+                ('bigquery',),
+                frozenset({
+                    'apache-airflow-providers-google',
+                    'google-cloud-bigquery',
+                    'db-dtypes',
+                }),
+                _POSTGRES_PACKAGES | _OPENLINEAGE_PACKAGES,
+                id='core+bigquery',
+            ),
+        ],
+    )
+    def test_extras_resolve_offline_without_pulling_siblings(
+        self,
+        extras: Sequence[str],
+        present: frozenset[str],
+        absent: frozenset[str],
+    ) -> None:
+        resolved = self._resolve(extras)
+        missing = present - resolved
+        leaked = absent & resolved
+        assert not missing, f'missing from {list(extras)} resolution: {sorted(missing)}'
+        assert not leaked, f'leaked into {list(extras)} resolution: {sorted(leaked)}'
+
+
+class TestCleanWheelCoreInstall:
+    """Verify a core-only wheel install imports everything and guides users."""
+
+    def test_core_install_lazy_imports_and_missing_extra_guidance(
+        self, venv_core: Path
+    ) -> None:
+        payload = _probe(venv_core, _CORE_PROBE)
+        assert payload['absent'] == list(_CORE_PROBE_ABSENT)
+        assert payload['modules'] == list(_CORE_PROBE_MODULES)
+        assert payload['tasks'] == list(_CORE_PROBE_TASKS)
+        assert payload['definitions'] == list(_CORE_PROBE_DEFINITIONS)
+        assert payload['errors'] == [list(entry) for entry in _CORE_PROBE_ERRORS]
+
+
+class TestSingleProviderInstalls:
+    """Verify per-provider wheel installs keep sibling providers absent."""
+
+    def test_postgres_extra_install(self, venv_postgres: Path) -> None:
+        payload = _probe(venv_postgres, _POSTGRES_PROBE)
+        assert payload == {
+            'records': [{'id': 1, 'v': 2}],
+            'errors': [
+                ['read_dataframe', 'dataframe'],
+                ['resolve_backend bq', 'bigquery'],
+            ],
+        }
+
+    def test_postgres_and_dataframe_extra_install(
+        self, venv_postgres_dataframe: Path
+    ) -> None:
+        payload = _probe(venv_postgres_dataframe, _POSTGRES_DATAFRAME_PROBE)
+        assert payload == {
+            'columns': ['id', 'v'],
+            'rows_loaded': 2,
+            'rows_extracted': 2,
+        }
+
+    def test_bigquery_extra_install(self, venv_bigquery: Path) -> None:
+        payload = _probe(venv_bigquery, _BIGQUERY_PROBE)
+        assert payload == {
+            'backend': 'BigQueryBackend',
+            'errors': [['resolve_backend pg', 'postgres']],
+        }
+
+    def test_default_install_keeps_compatibility_dependencies(
+        self, venv_default: Path
+    ) -> None:
+        payload = _probe(venv_default, _DEFAULT_PROBE)
+        assert payload == dict.fromkeys(_DEFAULT_PROBE_MODULES, True)
+
+
+class TestLazyImportBlockers:
+    """Verify runtime absence of a single optional package yields guidance."""
+
+    def test_read_dataframe_requires_pandas(self) -> None:
+        payload = _probe(Path(PYTHON), _BLOCKED_PANDAS_PROBE)
+        assert payload['extra'] == 'dataframe'
+        assert payload['package'] == 'pandas'
+        assert 'airsql[dataframe]' in payload['message']
+
+    def test_read_dataframe_requires_db_dtypes(self) -> None:
+        payload = _probe(Path(PYTHON), _BLOCKED_DB_DTYPES_PROBE)
+        assert payload['extra'] == 'bigquery'
+        assert payload['package'] == 'db-dtypes'
+        assert 'db-dtypes' in payload['message']
+
+
+_CORE_PROBE_ABSENT = (
+    'psycopg',
+    'pandas',
+    'pyarrow',
+    'db_dtypes',
+    'airflow.providers.postgres',
+    'airflow.providers.google',
+    'google.cloud.bigquery',
+    'openlineage',
+)
+_CORE_PROBE_MODULES = (
+    'airsql',
+    'airsql.operators',
+    'airsql.decorators',
+    'airsql.definition',
+    'airsql.sensors',
+    'airsql.sensors.postgres',
+    'airsql.sensors.bigquery',
+    'airsql.transfers',
+    'airsql.transfers._common',
+    'airsql.transfers._pg_copy',
+    'airsql.transfers.bigquery_ops',
+    'airsql.transfers.bigquery_postgres',
+    'airsql.transfers.gcs_postgres',
+    'airsql.transfers.postgres_bigquery',
+    'airsql.transfers.postgres_gcs',
+    'airsql.transfers.multi',
+    'airsql.utils',
+    'airsql.backends',
+    'airsql.backends.postgres',
+    'airsql.backends.bigquery',
+)
+_CORE_PROBE_TASKS = (
+    'q',
+    'm',
+    'd',
+    'r',
+    's',
+    'c',
+    'query_op',
+    'pg_s',
+    'bq_s',
+    'bq_exists',
+    'bq_copy',
+    'bq_load',
+    'gcs_pg',
+    'pg_gcs',
+    'bq_pg',
+    'pg_bq',
+    'multi',
+)
+_CORE_PROBE_DEFINITIONS = (
+    '_SQLQueryDecoratedOperator',
+    '_SQLMergeDecoratedOperator',
+    '_SQLDataFrameDecoratedOperator',
+    '_SQLRecordsDecoratedOperator',
+    '_SQLScalarDecoratedOperator',
+    '_SQLCheckDecoratedOperator',
+    'SQLQueryOperator',
+)
+_CORE_PROBE_ERRORS = (
+    (
+        'resolve_backend pg',
+        'postgres',
+        'apache-airflow-providers-postgres',
+    ),
+    ('resolve_backend bq', 'bigquery', 'apache-airflow-providers-google'),
+    (
+        'PostgresSqlSensor._get_hook',
+        'postgres',
+        'apache-airflow-providers-postgres',
+    ),
+    ('BigQuerySqlSensor._get_hook', 'bigquery', 'apache-airflow-providers-google'),
+    (
+        'BigQueryTableExistenceSensor.poke',
+        'bigquery',
+        'apache-airflow-providers-google',
+    ),
+    ('DataFrameLoadOperator._resolve_dataframe', 'dataframe', 'pandas'),
+    ('normalize_dataframe_dtypes', 'dataframe', 'pandas'),
+    (
+        'BigQueryCopyTableOperator.execute',
+        'bigquery',
+        'apache-airflow-providers-google',
+    ),
+    ('GCSToPostgresOperator.execute', 'postgres', 'apache-airflow-providers-postgres'),
+)
+_DEFAULT_PROBE_MODULES = (
+    'airflow.providers.postgres',
+    'airflow.providers.google',
+    'psycopg',
+    'pandas',
+    'pyarrow',
+    'db_dtypes',
+    'sqlalchemy',
+)
+
+_CORE_PROBE = """
+import importlib
+import importlib.util
+import json
+from datetime import UTC, datetime
+
+ABSENT = (
+    'psycopg',
+    'pandas',
+    'pyarrow',
+    'db_dtypes',
+    'airflow.providers.postgres',
+    'airflow.providers.google',
+    'google.cloud.bigquery',
+    'openlineage',
+)
+MODULES = (
+    'airsql',
+    'airsql.operators',
+    'airsql.decorators',
+    'airsql.definition',
+    'airsql.sensors',
+    'airsql.sensors.postgres',
+    'airsql.sensors.bigquery',
+    'airsql.transfers',
+    'airsql.transfers._common',
+    'airsql.transfers._pg_copy',
+    'airsql.transfers.bigquery_ops',
+    'airsql.transfers.bigquery_postgres',
+    'airsql.transfers.gcs_postgres',
+    'airsql.transfers.postgres_bigquery',
+    'airsql.transfers.postgres_gcs',
+    'airsql.transfers.multi',
+    'airsql.utils',
+    'airsql.backends',
+    'airsql.backends.postgres',
+    'airsql.backends.bigquery',
+)
+
+for name in ABSENT:
+    assert importlib.util.find_spec(name) is None, name
+
+for name in MODULES:
+    importlib.import_module(name)
+
+from airflow.sdk import DAG
+from airflow.sdk.bases.hook import BaseHook
+
+from airsql._extras import MissingExtraError
+from airsql._lineage import build_openlineage_facets
+from airsql.backends import normalize_dataframe_dtypes, resolve_backend
+from airsql.decorators import sql
+from airsql.operators import DataFrameLoadOperator, SQLQueryOperator
+from airsql.sensors.bigquery import BigQuerySqlSensor, BigQueryTableExistenceSensor
+from airsql.sensors.postgres import PostgresSqlSensor
+from airsql.table import Table
+from airsql.transfers import (
+    BigQueryCopyTableOperator,
+    BigQueryLoadRecordsOperator,
+    BigQueryToPostgresOperator,
+    GCSToPostgresOperator,
+    MultiTransferOperator,
+    PostgresToBigQueryOperator,
+    PostgresToGCSOperator,
+)
+from airsql.utils import DataValidator
+
+dst = Table(conn_id='pg_conn', table_name='public.dst', db_type='postgres')
+src = Table(conn_id='pg_conn', table_name='public.src', db_type='postgres')
+
+
+def _op(arg):
+    return arg.operator
+
+
+definitions = []
+with DAG('modular_extras_probe', schedule=None, start_date=datetime(2026, 1, 1, tzinfo=UTC)):
+
+    @sql.query(output_table=dst, source_conn='pg_conn', source_table=src)
+    def q() -> str:
+        return 'SELECT 1 AS id'
+
+    @sql.merge(output_table=dst, conflict_columns=['id'], source_conn='pg_conn')
+    def m() -> str:
+        return 'SELECT 1 AS id'
+
+    @sql.dataframe(source_conn='pg_conn')
+    def d() -> str:
+        return 'SELECT 1'
+
+    @sql.records(source_conn='pg_conn')
+    def r() -> str:
+        return 'SELECT 1'
+
+    @sql.scalar(source_conn='pg_conn')
+    def s() -> str:
+        return 'SELECT 1'
+
+    @sql.check(conn_id='pg_conn')
+    def c() -> str:
+        return 'SELECT 1'
+
+    decorated = [_op(f()) for f in (q, m, d, r, s, c)]
+    query_op = SQLQueryOperator(
+        task_id='query_op',
+        sql='SELECT 1',
+        output_table=dst,
+        source_conn='pg_conn',
+    )
+    tasks = [
+        *decorated,
+        query_op,
+        PostgresSqlSensor(task_id='pg_s', conn_id='pg_conn', sql='SELECT 1'),
+        BigQuerySqlSensor(task_id='bq_s', conn_id='bq_conn', sql='SELECT 1'),
+        BigQueryTableExistenceSensor(task_id='bq_exists', table='proj.ds.tbl'),
+        BigQueryCopyTableOperator(
+            task_id='bq_copy',
+            source_tables='proj.ds.a',
+            destination_table='proj.ds.b',
+        ),
+        BigQueryLoadRecordsOperator(
+            task_id='bq_load',
+            destination_table='proj.ds.b',
+            records=[{'id': 1}],
+        ),
+        GCSToPostgresOperator(
+            task_id='gcs_pg',
+            target_table_name='public.dst',
+            bucket_name='bkt',
+            object_name='o.parquet',
+            postgres_conn_id='pg_conn',
+        ),
+        PostgresToGCSOperator(
+            task_id='pg_gcs',
+            postgres_conn_id='pg_conn',
+            sql='SELECT 1',
+            bucket_name='bkt',
+            object_name='o.csv',
+        ),
+        BigQueryToPostgresOperator(
+            task_id='bq_pg',
+            source_project_dataset_table='proj.ds.dst',
+            postgres_conn_id='pg_conn',
+            destination_table='public.dst',
+            gcs_bucket='bkt',
+        ),
+        PostgresToBigQueryOperator(
+            task_id='pg_bq',
+            postgres_conn_id='pg_conn',
+            sql='SELECT 1',
+            destination_project_dataset_table='proj.ds.dst',
+            gcs_bucket='bkt',
+        ),
+        MultiTransferOperator(
+            task_id='multi',
+            transfers=[
+                {
+                    'direction': 'gcs_to_postgres',
+                    'target_table_name': 'public.dst',
+                    'bucket_name': 'bkt',
+                    'object_name': 'o.parquet',
+                    'postgres_conn_id': 'pg_conn',
+                }
+            ],
+        ),
+    ]
+
+for op in [*decorated, query_op]:
+    definition = op.definition.to_dict()
+    assert isinstance(definition, dict) and definition, type(op).__name__
+    assert op.inspect_static() is not None, type(op).__name__
+    definitions.append(type(op).__name__)
+
+assert build_openlineage_facets([], []) is None
+
+
+class Rows:
+    columns = ('id', 'name')
+
+    def __len__(self):
+        return 2
+
+
+assert DataValidator.validate_row_count(Rows(), min_rows=1).is_valid
+assert DataValidator.validate_columns(Rows(), ['id']).is_valid
+assert not DataValidator.validate_columns(Rows(), ['missing']).is_valid
+
+
+class _Conn:
+    def __init__(self, conn_type):
+        self.conn_type = conn_type
+
+
+def _patch_conn(conn_type):
+    def _get_connection(cls, conn_id):
+        return _Conn(conn_type)
+
+    BaseHook.get_connection = classmethod(_get_connection)
+
+
+captured = []
+
+
+def _capture(label, expected, fn):
+    try:
+        fn()
+    except MissingExtraError as exc:
+        assert isinstance(exc, ImportError), label
+        assert exc.extra == expected, (label, exc.extra)
+        text = str(exc)
+        for token in (
+            f'airsql[{expected}]',
+            f'uv add "airsql[{expected}]"',
+            f'pip install "airsql[{expected}]"',
+        ):
+            assert token in text, (label, token, text)
+        captured.append([label, exc.extra, exc.package])
+    else:
+        raise AssertionError(f'{label} did not raise MissingExtraError')
+
+
+_patch_conn('postgres')
+_capture('resolve_backend pg', 'postgres', lambda: resolve_backend('pg'))
+_patch_conn('google_cloud_platform')
+_capture('resolve_backend bq', 'bigquery', lambda: resolve_backend('bq'))
+_capture(
+    'PostgresSqlSensor._get_hook',
+    'postgres',
+    lambda: PostgresSqlSensor(
+        task_id='pg_s_hook', conn_id='pg_conn', sql='SELECT 1'
+    )._get_hook(),
+)
+_capture(
+    'BigQuerySqlSensor._get_hook',
+    'bigquery',
+    lambda: BigQuerySqlSensor(
+        task_id='bq_s_hook', conn_id='bq_conn', sql='SELECT 1'
+    )._get_hook(),
+)
+_capture(
+    'BigQueryTableExistenceSensor.poke',
+    'bigquery',
+    lambda: BigQueryTableExistenceSensor(
+        task_id='bq_ext_poke', table='proj.ds.tbl'
+    ).poke({}),
+)
+_capture(
+    'DataFrameLoadOperator._resolve_dataframe',
+    'dataframe',
+    lambda: DataFrameLoadOperator(
+        task_id='df_load', dataframe=object(), output_table=dst
+    )._resolve_dataframe({}),
+)
+_capture(
+    'normalize_dataframe_dtypes',
+    'dataframe',
+    lambda: normalize_dataframe_dtypes(object()),
+)
+_capture(
+    'BigQueryCopyTableOperator.execute',
+    'bigquery',
+    lambda: BigQueryCopyTableOperator(
+        task_id='bq_copy_exec',
+        source_tables='proj.ds.a',
+        destination_table='proj.ds.b',
+    ).execute({}),
+)
+_capture(
+    'GCSToPostgresOperator.execute',
+    'postgres',
+    lambda: GCSToPostgresOperator(
+        task_id='gcs_pg_exec',
+        target_table_name='public.dst',
+        bucket_name='bkt',
+        object_name='o.parquet',
+        postgres_conn_id='pg_conn',
+    ).execute({}),
+)
+
+print(
+    '__AIRSQL_PROBE_RESULT__'
+    + json.dumps(
+        {
+            'absent': list(ABSENT),
+            'modules': list(MODULES),
+            'tasks': [task.task_id for task in tasks],
+            'definitions': definitions,
+            'errors': captured,
+        }
+    )
+)
+"""
+
+_FAKE_POSTGRES_BACKEND = """
+from types import SimpleNamespace
+
+from psycopg.sql import Composable
+
+
+class _Copy:
+    def __init__(self):
+        self.written = bytearray()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return None
+
+    def write(self, data):
+        self.written.extend(data)
+
+
+class _Cursor:
+    def __init__(self, conn):
+        self.conn = conn
+        self.description = None
+        self.rowcount = 0
+        self._rows = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return None
+
+    def execute(self, stmt, params=None):
+        text = stmt.as_string(None) if isinstance(stmt, Composable) else str(stmt)
+        self.conn.executed.append(text)
+        if 'information_schema.tables' in text:
+            self._rows = [(False,)]
+            self.description = None
+        elif 'information_schema.columns' in text:
+            self._rows = [('id', 'bigint'), ('v', 'text')]
+            self.description = None
+        else:
+            self._rows = [(1, 2)]
+            self.description = [SimpleNamespace(name='id'), SimpleNamespace(name='v')]
+        self.rowcount = len(self._rows)
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def copy(self, stmt):
+        text = stmt.as_string(None) if isinstance(stmt, Composable) else str(stmt)
+        self.conn.copy_statements.append(text)
+        self.rowcount = 2
+        return _Copy()
+
+
+class _Conn:
+    def __init__(self):
+        self.executed = []
+        self.copy_statements = []
+        self.commits = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return None
+
+    def cursor(self):
+        return _Cursor(self)
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        return None
+
+    def close(self):
+        return None
+
+
+class _Hook:
+    def __init__(self):
+        self.conn = _Conn()
+
+    def get_conn(self):
+        return self.conn
+
+
+class _ConnType:
+    def __init__(self, conn_type):
+        self.conn_type = conn_type
+
+
+def _patch_conn(conn_type):
+    from airflow.sdk.bases.hook import BaseHook
+
+    BaseHook.get_connection = classmethod(lambda cls, conn_id: _ConnType(conn_type))
+
+
+def _capture(label, expected, fn):
+    from airsql._extras import MissingExtraError
+
+    try:
+        fn()
+    except MissingExtraError as exc:
+        assert exc.extra == expected, (label, exc.extra)
+        assert f'airsql[{expected}]' in str(exc), (label, str(exc))
+        captured.append([label, exc.extra])
+    else:
+        raise AssertionError(f'{label} did not raise MissingExtraError')
+
+
+captured = []
+hook = _Hook()
+"""
+
+_POSTGRES_PROBE = (
+    _FAKE_POSTGRES_BACKEND  # noqa: S608 - static probe text, not user input
+    + """
+import importlib.util
+import json
+
+from airsql.backends import resolve_backend
+from airsql.backends.postgres import PostgresBackend
+
+for name in (
+    'psycopg',
+    'airflow.providers.postgres.hooks.postgres',
+):
+    assert importlib.util.find_spec(name) is not None, name
+for name in ('pandas', 'pyarrow', 'airflow.providers.google', 'google.cloud.bigquery'):
+    assert importlib.util.find_spec(name) is None, name
+
+PostgresBackend._get_hook = lambda self: hook
+_patch_conn('postgres')
+backend = resolve_backend('pg')
+assert type(backend).__name__ == 'PostgresBackend', type(backend)
+assert backend.dialect == 'postgres'
+
+records = backend.read_records('SELECT id, v FROM public.dst')
+assert records == [{'id': 1, 'v': 2}], records
+assert backend.read_scalar('SELECT id, v FROM public.dst') == 1
+_capture('read_dataframe', 'dataframe', lambda: backend.read_dataframe('SELECT 1'))
+_patch_conn('google_cloud_platform')
+_capture('resolve_backend bq', 'bigquery', lambda: resolve_backend('bq'))
+
+print(
+    '__AIRSQL_PROBE_RESULT__'
+    + json.dumps({'records': records, 'errors': captured})
+)
+"""
+)
+
+_POSTGRES_DATAFRAME_PROBE = (
+    _FAKE_POSTGRES_BACKEND  # noqa: S608 - static probe text, not user input
+    + """
+import importlib.util
+import json
+
+import pandas as pd
+
+from airsql import modes
+from airsql.backends import resolve_backend
+from airsql.backends.postgres import PostgresBackend
+from airsql.table import Table
+
+for name in ('pandas', 'pyarrow', 'psycopg', 'airflow.providers.postgres'):
+    assert importlib.util.find_spec(name) is not None, name
+for name in ('airflow.providers.google', 'google.cloud.bigquery'):
+    assert importlib.util.find_spec(name) is None, name
+
+PostgresBackend._get_hook = lambda self: hook
+_patch_conn('postgres')
+backend = resolve_backend('pg')
+assert type(backend).__name__ == 'PostgresBackend', type(backend)
+
+frame = backend.read_dataframe('SELECT id, v FROM public.dst')
+assert isinstance(frame, pd.DataFrame), type(frame)
+assert list(frame.columns) == ['id', 'v'], list(frame.columns)
+assert len(frame) == 1, len(frame)
+
+target = Table(conn_id='pg_conn', table_name='public.dst', db_type='postgres')
+summary = backend.write_dataframe(
+    pd.DataFrame({'id': [1, 2], 'v': ['a', 'b']}), target, modes.Append()
+)
+assert summary.rows_loaded == 2, summary
+assert summary.rows_extracted == 2, summary
+assert len(hook.conn.copy_statements) == 1, hook.conn.copy_statements
+assert 'COPY' in hook.conn.copy_statements[0], hook.conn.copy_statements
+assert any(
+    sql.startswith('CREATE TABLE') for sql in hook.conn.executed
+), hook.conn.executed
+
+print(
+    '__AIRSQL_PROBE_RESULT__'
+    + json.dumps(
+        {
+            'columns': list(frame.columns),
+            'rows_loaded': summary.rows_loaded,
+            'rows_extracted': summary.rows_extracted,
+        }
+    )
+)
+"""
+)
+
+_BIGQUERY_PROBE = """
+import importlib.util
+import json
+
+from airflow.sdk.bases.hook import BaseHook
+
+from airsql._extras import MissingExtraError
+from airsql.backends import resolve_backend
+
+for name in (
+    'airflow.providers.google.cloud.hooks.bigquery',
+    'google.cloud.bigquery',
+):
+    assert importlib.util.find_spec(name) is not None, name
+for name in ('airflow.providers.postgres', 'psycopg'):
+    assert importlib.util.find_spec(name) is None, name
+
+
+class _ConnType:
+    def __init__(self, conn_type):
+        self.conn_type = conn_type
+
+
+def _patch_conn(conn_type):
+    BaseHook.get_connection = classmethod(lambda cls, conn_id: _ConnType(conn_type))
+
+
+errors = []
+_patch_conn('google_cloud_platform')
+backend = resolve_backend('bq')
+assert type(backend).__name__ == 'BigQueryBackend', type(backend)
+assert backend.dialect == 'bigquery'
+
+_patch_conn('postgres')
+try:
+    resolve_backend('pg')
+except MissingExtraError as exc:
+    assert exc.extra == 'postgres', exc.extra
+    assert 'airsql[postgres]' in str(exc), str(exc)
+    errors.append(['resolve_backend pg', exc.extra])
+else:
+    raise AssertionError('resolve_backend pg did not raise MissingExtraError')
+
+print(
+    '__AIRSQL_PROBE_RESULT__'
+    + json.dumps({'backend': type(backend).__name__, 'errors': errors})
+)
+"""
+
+_DEFAULT_PROBE = """
+import importlib.util
+import json
+
+MODULES = (
+    'airflow.providers.postgres',
+    'airflow.providers.google',
+    'psycopg',
+    'pandas',
+    'pyarrow',
+    'db_dtypes',
+    'sqlalchemy',
+)
+found = {name: importlib.util.find_spec(name) is not None for name in MODULES}
+assert all(found.values()), found
+print('__AIRSQL_PROBE_RESULT__' + json.dumps(found))
+"""
+
+_BLOCKED_PANDAS_PROBE = """
+import json
+import sys
+
+BLOCKED = ('pandas',)
+
+
+class _Blocker:
+    def find_spec(self, fullname, path=None, target=None):
+        if any(fullname == name or fullname.startswith(name + '.') for name in BLOCKED):
+            raise ModuleNotFoundError(f'blocked for test: {fullname}', name=fullname)
+        return None
+
+
+sys.meta_path.insert(0, _Blocker())
+for name in list(sys.modules):
+    if any(name == blocked or name.startswith(blocked + '.') for blocked in BLOCKED):
+        del sys.modules[name]
+
+from airsql._extras import MissingExtraError
+from airsql.backends.bigquery import BigQueryBackend
+
+assert 'pandas' not in sys.modules, 'pandas imported while importing airsql'
+backend = BigQueryBackend('bq_conn')
+try:
+    backend.read_dataframe('SELECT 1')
+except MissingExtraError as exc:
+    assert exc.extra == 'dataframe', exc.extra
+    assert 'airsql[dataframe]' in str(exc), str(exc)
+    payload = {'extra': exc.extra, 'package': exc.package, 'message': str(exc)}
+else:
+    raise AssertionError('read_dataframe did not raise MissingExtraError')
+assert 'pandas' not in sys.modules
+print('__AIRSQL_PROBE_RESULT__' + json.dumps(payload))
+"""
+
+_BLOCKED_DB_DTYPES_PROBE = """
+import json
+import sys
+
+BLOCKED = ('db_dtypes',)
+
+
+class _Blocker:
+    def find_spec(self, fullname, path=None, target=None):
+        if any(fullname == name or fullname.startswith(name + '.') for name in BLOCKED):
+            raise ModuleNotFoundError(f'blocked for test: {fullname}', name=fullname)
+        return None
+
+
+sys.meta_path.insert(0, _Blocker())
+for name in list(sys.modules):
+    if any(name == blocked or name.startswith(blocked + '.') for blocked in BLOCKED):
+        del sys.modules[name]
+
+import pandas  # noqa: F401
+import pyarrow  # noqa: F401
+
+from airsql._extras import MissingExtraError
+from airsql.backends.bigquery import BigQueryBackend
+
+for name in list(sys.modules):
+    if any(name == blocked or name.startswith(blocked + '.') for blocked in BLOCKED):
+        del sys.modules[name]
+
+assert 'db_dtypes' not in sys.modules
+backend = BigQueryBackend('bq_conn')
+try:
+    backend.read_dataframe('SELECT 1')
+except MissingExtraError as exc:
+    assert exc.extra == 'bigquery', exc.extra
+    assert 'db-dtypes' in str(exc), str(exc)
+    payload = {'extra': exc.extra, 'package': exc.package, 'message': str(exc)}
+else:
+    raise AssertionError('read_dataframe did not raise MissingExtraError')
+print('__AIRSQL_PROBE_RESULT__' + json.dumps(payload))
+"""
