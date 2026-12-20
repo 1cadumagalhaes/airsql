@@ -99,21 +99,23 @@ def _skip_literal(sql: str, i: int) -> int | None:
     return None
 
 
-def _validate_single_statement(sql: str) -> None:
-    i, n, seen_semi = 0, len(sql), False
+def _validate_single_statement(sql: str) -> str:
+    i, n, semi_pos, last_code_end = 0, len(sql), -1, 0
     while i < n:
         nxt = _skip_trivia(sql, i)
         if nxt is not None:
             i = nxt
             continue
-        if seen_semi:
-            raise ValueError('Multi-statement SQL is not allowed in dry_run')
+        if semi_pos != -1:
+            raise ValueError('Multi-statement SQL is not allowed')
         if sql[i] == ';':
-            seen_semi = True
+            semi_pos = i
             i += 1
             continue
         lit = _skip_literal(sql, i)
         i = lit if lit is not None else i + 1
+        last_code_end = i
+    return sql[:last_code_end].strip()
 
 
 def _lit(q: str) -> LiteralString:
@@ -401,8 +403,9 @@ class PostgresBackend:
     ) -> modes.OperationSummary:
         t0, rows = time.monotonic(), 0
         if not dry_run:
+            normalized = sql.strip().rstrip(';').rstrip()
             with self._cur(commit=True) as cur:
-                cur.execute(_lit(sql), dict(params) if params else None)
+                cur.execute(_lit(normalized), dict(params) if params else None)
                 rc = cur.rowcount
                 rows = (
                     rc
@@ -457,10 +460,10 @@ class PostgresBackend:
             type(mode).__name__.lower(),
         )
         if dry_run:
-            _validate_single_statement(sql)
+            normalized = _validate_single_statement(sql)
             with self._rollback_cur() as cur:
                 cur.execute('SET LOCAL TRANSACTION READ ONLY')
-                cur.execute(SQL('EXPLAIN {}').format(SQL(_lit(sql))), qp)
+                cur.execute(SQL('EXPLAIN {}').format(SQL(_lit(normalized))), qp)
                 return _sum(op, t0, 'sql', dry=True)
         created_in_tx = False
         with self._cur(commit=True) as cur:
@@ -552,7 +555,8 @@ class PostgresBackend:
         mode: modes.WriteMode,
         qp: dict[str, Any] | None,
     ) -> tuple[int, bool]:
-        tid, raw = _ident(target), SQL(_lit(sql))
+        normalized = _validate_single_statement(sql)
+        tid, raw = _ident(target), SQL(_lit(normalized))
         if isinstance(mode, modes.Merge):
             cur.execute(SQL('SELECT * FROM ({}) AS _src WHERE false').format(raw), qp)
             cols = [d.name for d in (cur.description or ())]

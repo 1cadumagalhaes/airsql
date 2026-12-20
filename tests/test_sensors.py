@@ -10,7 +10,7 @@ from airflow.providers.common.sql.sensors.sql import SqlSensor
 from airflow.providers.google.cloud.hooks import bigquery as bq_hook_mod
 from airflow.providers.google.cloud.triggers.bigquery import BigQueryInsertJobTrigger
 from airflow.providers.standard.triggers.temporal import TimeDeltaTrigger
-from airflow.sdk import timezone
+from airflow.sdk import DAG, timezone
 from airflow.sdk.exceptions import (
     AirflowException,
     AirflowSensorTimeout,
@@ -112,6 +112,21 @@ def _ti_ctx(ti: Any, key: str = 'ti') -> Context:
     return cast('Context', {key: ti})
 
 
+def _forbid_deferrable_kwarg(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Simulate common-sql 2.0.1 SqlSensor.__init__, which rejects deferrable."""
+    original_init = SqlSensor.__init__
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def _legacy_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        seen_kwargs.append(dict(kwargs))
+        if 'deferrable' in kwargs:
+            raise TypeError("unexpected keyword argument 'deferrable'")
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlSensor, '__init__', _legacy_init)
+    return seen_kwargs
+
+
 class _DeferrableBQJob(FakeBQJob):
     """FakeBQJob carrying job_id, project, location, and result() call capture."""
 
@@ -143,6 +158,7 @@ class _DeferrableBQClient(FakeBQClient):
         super().__init__(project=project)
         self.jobs: dict[str, _DeferrableBQJob] = {}
         self.get_job_calls: list[tuple[str, str | None, str | None]] = []
+        self.query_projects: list[str | None] = []
 
     def query(
         self,
@@ -151,11 +167,11 @@ class _DeferrableBQClient(FakeBQClient):
         location: str | None = None,
         project: str | None = None,
     ) -> _DeferrableBQJob:
-        _ = project
+        self.query_projects.append(project)
         self.queries.append((sql, job_config, location))
         job = _DeferrableBQJob(
             job_id='bq-async-job-1',
-            project=self.project,
+            project=project or self.project,
             location=location or 'us-central1',
             rows=self.default_rows,
         )
@@ -435,6 +451,205 @@ class TestBigQuerySqlSensor:
         )
         assert sensor.execute({}) == 'ok'
         assert called == ['bq_sync']
+
+    def test_deferrable_not_forwarded_to_legacy_sql_sensor_init(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen_kwargs = _forbid_deferrable_kwarg(monkeypatch)
+
+        omitted = BigQuerySqlSensor(
+            task_id='bq_legacy_omitted',
+            conn_id='bigquery_conn',
+            sql='SELECT 1',
+        )
+        explicit_false = BigQuerySqlSensor(
+            task_id='bq_legacy_false',
+            conn_id='bigquery_conn',
+            sql='SELECT 1',
+            deferrable=False,
+        )
+        explicit_true = BigQuerySqlSensor(
+            task_id='bq_legacy_true',
+            conn_id='bigquery_conn',
+            sql='SELECT 1',
+            deferrable=True,
+        )
+
+        assert [
+            omitted.deferrable,
+            explicit_false.deferrable,
+            explicit_true.deferrable,
+        ] == [False, False, True]
+        assert len(seen_kwargs) == 3
+        assert all('deferrable' not in kwargs for kwargs in seen_kwargs)
+
+    def test_dag_parsing_preserves_sensor_deferrable_modes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _build_dag(dag_id: str) -> DAG:
+            dag = DAG(
+                dag_id=dag_id,
+                schedule=None,
+                start_date=datetime(2026, 1, 15, tzinfo=timezone.utc),
+            )
+            BigQuerySqlSensor(
+                task_id='bq_omitted',
+                dag=dag,
+                conn_id='bigquery_conn',
+                sql='SELECT 1',
+                location='southamerica-east1',
+                timeout=90,
+            )
+            BigQuerySqlSensor(
+                task_id='bq_false',
+                dag=dag,
+                conn_id='bigquery_conn',
+                sql='SELECT 1',
+                location='southamerica-east1',
+                timeout=90,
+                deferrable=False,
+            )
+            BigQuerySqlSensor(
+                task_id='bq_true',
+                dag=dag,
+                conn_id='bigquery_conn',
+                sql='SELECT 1',
+                location='southamerica-east1',
+                timeout=90,
+                deferrable=True,
+            )
+            return dag
+
+        normal_dag = _build_dag('bq_sensor_deferrable_dag_normal')
+        assert len(normal_dag.tasks) == 3
+        assert [cast('BigQuerySqlSensor', t).deferrable for t in normal_dag.tasks] == [
+            False,
+            False,
+            True,
+        ]
+
+        _forbid_deferrable_kwarg(monkeypatch)
+        legacy_dag = _build_dag('bq_sensor_deferrable_dag_legacy')
+        assert len(legacy_dag.tasks) == 3
+        assert [cast('BigQuerySqlSensor', t).deferrable for t in legacy_dag.tasks] == [
+            False,
+            False,
+            True,
+        ]
+
+    @pytest.mark.parametrize(
+        ('extra_kwargs', 'expected_deferrable'),
+        [({}, False), ({'deferrable': False}, False)],
+    )
+    def test_synchronous_execute_and_poke_use_project_and_non_default_region(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        extra_kwargs: dict[str, Any],
+        expected_deferrable: bool,
+    ) -> None:
+        client = _DeferrableBQClient(project='prod-analytics')
+        client.default_rows = [(1,)]
+        hook = FakeBigQueryHook(
+            gcp_conn_id='bigquery_conn',
+            project_id='prod-analytics',
+            location='us-central1',
+            client=client,
+        )
+        sensor = BigQuerySqlSensor(
+            task_id='bq_sync_geo',
+            conn_id='bigquery_conn',
+            sql='SELECT 1',
+            location='southamerica-east1',
+            **extra_kwargs,
+        )
+        monkeypatch.setattr(sensor, '_get_hook', lambda: hook)
+        assert sensor.deferrable is expected_deferrable
+
+        assert sensor.execute({}) is None
+        assert client.query_projects == ['prod-analytics']
+        assert client.queries[-1][2] == 'southamerica-east1'
+
+        assert sensor.poke({}) is True
+        assert client.query_projects == ['prod-analytics', 'prod-analytics']
+        assert client.queries[-1][2] == 'southamerica-east1'
+
+    def test_deferrable_trigger_and_resume_use_project_and_non_default_region(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        base_now = datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc)
+        clock = {'now': base_now}
+        monkeypatch.setattr(timezone, 'utcnow', lambda: clock['now'])
+
+        client = _DeferrableBQClient(project='prod-analytics')
+        client.default_rows = [(1,)]
+        hook = FakeBigQueryHook(
+            gcp_conn_id='bigquery_conn',
+            project_id='prod-analytics',
+            location='us-central1',
+            client=client,
+        )
+        sensor = BigQuerySqlSensor(
+            task_id='bq_defer_geo',
+            conn_id='bigquery_conn',
+            sql='SELECT COUNT(*) FROM ds.tbl',
+            location='southamerica-east1',
+            timeout=150,
+            deferrable=True,
+        )
+        monkeypatch.setattr(sensor, '_get_hook', lambda: hook)
+
+        ti = _FakeTI(task_id='bq_defer_geo')
+        with pytest.raises(TaskDeferred) as exc_info:
+            sensor.execute(_ti_ctx(ti))
+
+        exc = exc_info.value
+        assert exc.method_name == 'execute_complete'
+        assert exc.timeout == timedelta(seconds=150)
+        assert isinstance(exc.trigger, BigQueryInsertJobTrigger)
+        assert exc.trigger.conn_id == 'bigquery_conn'
+        assert exc.trigger.job_id == 'bq-async-job-1'
+        assert exc.trigger.project_id == 'prod-analytics'
+        assert exc.trigger.location == 'southamerica-east1'
+        assert client.query_projects == ['prod-analytics']
+        assert client.queries[-1][2] == 'southamerica-east1'
+
+        assert (
+            sensor.execute_complete(
+                _ti_ctx(ti),
+                {
+                    'status': 'success',
+                    'job_id': 'bq-async-job-1',
+                    'project_id': 'prod-analytics',
+                    'location': 'southamerica-east1',
+                },
+            )
+            is True
+        )
+        assert client.get_job_calls[-1] == (
+            'bq-async-job-1',
+            'prod-analytics',
+            'southamerica-east1',
+        )
+
+        assert (
+            sensor.execute_complete(
+                _ti_ctx(ti),
+                {'status': 'success', 'job_id': 'bq-async-job-1'},
+            )
+            is True
+        )
+        assert client.get_job_calls[-1] == (
+            'bq-async-job-1',
+            'prod-analytics',
+            'southamerica-east1',
+        )
+
+        clock['now'] = base_now + timedelta(seconds=151)
+        with pytest.raises(AirflowSensorTimeout, match='timed out'):
+            sensor.execute_complete(
+                _ti_ctx(ti),
+                {'status': 'success', 'job_id': 'bq-async-job-1'},
+            )
 
     def test_execute_complete_uses_timedelta_backoff_and_skips_on_exhaustion(
         self, monkeypatch: pytest.MonkeyPatch

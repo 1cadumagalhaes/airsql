@@ -312,6 +312,173 @@ class TestServerSideSQLDecorators:
         assert rows == [(1, 'open', 10), (2, 'settled', 25), (3, 'new', 30)]
 
 
+class TestTrailingSemicolons:
+    """Issue #51: trailing semicolons/comments normalized before SQL wrapping."""
+
+    @pytest.mark.parametrize(
+        ('suffix', 'tag_expr', 'expected_tag'),
+        [
+            (';', "'first'", 'first'),
+            (';\n   ', "'first'", 'first'),
+            (';\n   ', "';'", ';'),
+        ],
+    )
+    def test_query_merge_dry_run_and_multi_statement_rejection(
+        self,
+        pg_engine: Engine,
+        pg_reset: Callable[[], None],
+        suffix: str,
+        tag_expr: str,
+        expected_tag: str,
+    ) -> None:
+        pg_reset()
+        with pg_engine.begin() as conn:
+            conn.execute(
+                text("""
+                CREATE TABLE public.semi_src (
+                    id INTEGER PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    amount INTEGER NOT NULL
+                );
+                INSERT INTO public.semi_src VALUES
+                    (1, 'open', 10),
+                    (2, 'closed', 20),
+                    (3, 'new', 30);
+                CREATE TABLE public.semi_dst (
+                    id INTEGER PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    amount INTEGER NOT NULL,
+                    tag TEXT NOT NULL
+                );
+                INSERT INTO public.semi_dst VALUES (1, 'open', 10, 'seed');
+                CREATE TABLE public.semi_sentinel (
+                    id INTEGER PRIMARY KEY,
+                    val TEXT NOT NULL
+                );
+                INSERT INTO public.semi_sentinel VALUES (1, 'keep');
+            """)
+            )
+
+        dst = Table(conn_id='postgres_default', table_name='public.semi_dst')
+
+        # Appends into an existing table with source column order differing from
+        # the target, so a positional INSERT would fail type checks.
+        append_sql = (
+            f'SELECT status, id, amount, {tag_expr} AS tag '  # noqa: S608
+            f'FROM public.semi_src WHERE id = 2{suffix}'
+        )
+
+        @sql.query(output_table=dst, source_conn='postgres_default')
+        def append_row() -> str:
+            return append_sql
+
+        append_row().execute({})
+        with pg_engine.connect() as conn:
+            rows = conn.execute(
+                text('SELECT id, status, amount, tag FROM public.semi_dst ORDER BY id')
+            ).fetchall()
+        assert rows == [
+            (1, 'open', 10, 'seed'),
+            (2, 'closed', 20, expected_tag),
+        ]
+
+        merge_sql = (
+            f"SELECT 2 AS id, 'settled' AS status, 25 AS amount, {tag_expr} AS tag "
+            'UNION ALL '
+            "SELECT 3 AS id, 'fresh' AS status, 30 AS amount, 'merged' AS tag"
+            f'{suffix}'
+        )
+
+        @sql.merge(
+            output_table=dst,
+            conflict_columns=['id'],
+            source_conn='postgres_default',
+        )
+        def merge_rows() -> str:
+            return merge_sql
+
+        merge_rows().execute({})
+        with pg_engine.connect() as conn:
+            rows = conn.execute(
+                text('SELECT id, status, amount, tag FROM public.semi_dst ORDER BY id')
+            ).fetchall()
+        assert rows == [
+            (1, 'open', 10, 'seed'),
+            (2, 'settled', 25, expected_tag),
+            (3, 'fresh', 30, 'merged'),
+        ]
+
+        # dry_run through @sql.query and backend must create/mutate nothing.
+        dry_target = Table(conn_id='postgres_default', table_name='public.semi_dry')
+        dry_sql = (
+            f"SELECT 99 AS id, 'dry' AS status, 0 AS amount, 'dry' AS tag "  # noqa: S608
+            f'FROM public.semi_src LIMIT 1{suffix}'
+        )
+
+        @sql.query(
+            output_table=dry_target,
+            source_conn='postgres_default',
+            dry_run=True,
+        )
+        def dry_query() -> str:
+            return dry_sql
+
+        dry_query().execute({})
+
+        backend = PostgresBackend('postgres_default')
+        summary = backend.execute_sql_to_table(
+            dry_sql, dry_target, modes.Append(), dry_run=True
+        )
+        assert summary.dry_run is True
+
+        @sql.query(
+            output_table=dst,
+            source_conn='postgres_default',
+            dry_run=True,
+        )
+        def dry_existing() -> str:
+            return dry_sql
+
+        dry_existing().execute({})
+        with pg_engine.connect() as conn:
+            dry_exists = conn.execute(
+                text("SELECT to_regclass('public.semi_dry') IS NOT NULL")
+            ).scalar_one()
+            rows = conn.execute(
+                text('SELECT id, status, amount, tag FROM public.semi_dst ORDER BY id')
+            ).fetchall()
+        assert dry_exists is False
+        assert rows == [
+            (1, 'open', 10, 'seed'),
+            (2, 'settled', 25, expected_tag),
+            (3, 'fresh', 30, 'merged'),
+        ]
+
+        # Multi-statement SQL is rejected before running; no target/sentinel changes.
+        for bad_sql in (
+            'SELECT 1 AS id; DROP TABLE public.semi_sentinel',
+            'SELECT 1 AS id;;',
+            '; SELECT 1 AS id',
+        ):
+            with pytest.raises(ValueError, match='Multi-statement SQL'):
+                backend.execute_sql_to_table(
+                    bad_sql, dst, modes.Replace(truncate=True), dry_run=False
+                )
+        with pg_engine.connect() as conn:
+            sentinel = conn.execute(
+                text('SELECT id, val FROM public.semi_sentinel ORDER BY id')
+            ).fetchall()
+            rows = conn.execute(
+                text('SELECT id, status, amount, tag FROM public.semi_dst ORDER BY id')
+            ).fetchall()
+        assert sentinel == [(1, 'keep')]
+        assert rows == [
+            (1, 'open', 10, 'seed'),
+            (2, 'settled', 25, expected_tag),
+            (3, 'fresh', 30, 'merged'),
+        ]
+
+
 class TestDataFrameOperatorsAndBackend:
     """DataFrameLoadOperator, DataFrameMergeOperator, and PostgresBackend rowcounts."""
 
