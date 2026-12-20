@@ -6,6 +6,7 @@ import ast
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -30,7 +31,6 @@ import airsql._file_io as file_io
 import airsql.operators as ops_mod
 from airsql import Table, sql
 from airsql._file_io import (
-    EXPORT_REF_KIND,
     ExportOptions,
     LoadOptions,
     build_export_ref,
@@ -834,16 +834,19 @@ class TestDecoratorLifecycleAndMetadata:
 
         assert get_sql_definition(exp_fn).operation == 'export'
         assert get_sql_definition(load_fn).operation == 'load'
-        for target in (
-            called_exp,
-            called_load,
-            exp_fn,
-            load_fn,
-            mapped_exp,
-            mapped_load,
+        for target, expected_op in (
+            (called_exp, 'export'),
+            (called_load, 'load'),
+            (exp_fn, 'export'),
+            (load_fn, 'load'),
+            (mapped_exp, 'export'),
+            (mapped_load, 'load'),
         ):
             insp = inspect_static(target)
-            assert json.loads(json.dumps(insp.to_dict())) is not None
+            insp_dict = json.loads(json.dumps(insp.to_dict()))
+            assert insp_dict['operation'] == expected_op
+            assert insp_dict['provider_kind'] == 'callable'
+            assert insp_dict['sql_status'] == 'unresolved'
 
     def test_openlineage_inlets_and_outlets_clean_and_no_cwd_leak(self) -> None:
         with DAG(dag_id='lineage_dag', schedule=None, catchup=False):
@@ -1734,6 +1737,88 @@ class TestLoadSemanticsAndRetries:
         assert len(fail_cl.deleted_tables) == 1
         assert fail_cl.deleted_tables[0][1] is True
 
+    def test_bigquery_empty_result_load_matrix(self, tmp_path: Path) -> None:
+        empty_tbl = pa.table({
+            'id': pa.array([], type=pa.int64()),
+            'name': pa.array([], type=pa.string()),
+        })
+        empty_path = _write_parquet_file(tmp_path / 'empty_bq.parquet', empty_tbl)
+
+        cl_replace_existing = _FakeBQClient()
+        res_rep = load_parquet_to_table(
+            cast('Any', _FakeBQBackend(cl_replace_existing, exists=True)),
+            _DST_BQ,
+            empty_path,
+            options=LoadOptions(if_exists='replace'),
+        )
+        assert res_rep.summary.rows_loaded == 0
+        assert len(cl_replace_existing.file_loads) == 1
+        assert (
+            cl_replace_existing.file_loads[0][2].write_disposition == 'WRITE_TRUNCATE'
+        )
+
+        cl_append_existing = _FakeBQClient()
+        res_app = load_parquet_to_table(
+            cast('Any', _FakeBQBackend(cl_append_existing, exists=True)),
+            _DST_BQ,
+            empty_path,
+            options=LoadOptions(if_exists='append'),
+        )
+        assert res_app.summary.rows_loaded == 0
+        assert cl_append_existing.file_loads == []
+        assert cl_append_existing.uri_loads == []
+
+        cl_skip_missing = _FakeBQClient()
+        res_skip = load_parquet_to_table(
+            cast('Any', _FakeBQBackend(cl_skip_missing, exists=False)),
+            _DST_BQ,
+            empty_path,
+            options=LoadOptions(if_exists='append', create_if_empty=False),
+        )
+        assert res_skip.summary.rows_loaded == 0
+        assert cl_skip_missing.file_loads == []
+        assert cl_skip_missing.uri_loads == []
+
+        cl_create_missing = _FakeBQClient()
+        load_parquet_to_table(
+            cast('Any', _FakeBQBackend(cl_create_missing, exists=False)),
+            _DST_BQ,
+            empty_path,
+            options=LoadOptions(if_exists='append', create_if_empty=True),
+        )
+        assert len(cl_create_missing.file_loads) == 1
+        assert cl_create_missing.file_loads[0][2].write_disposition == 'WRITE_APPEND'
+        assert (
+            cl_create_missing.file_loads[0][2].create_disposition == 'CREATE_IF_NEEDED'
+        )
+
+        cl_fail = _FakeBQClient()
+        with pytest.raises(ValueError, match='already exists'):
+            load_parquet_to_table(
+                cast('Any', _FakeBQBackend(cl_fail, exists=True)),
+                _DST_BQ,
+                empty_path,
+                options=LoadOptions(if_exists='fail'),
+            )
+        assert cl_fail.file_loads == []
+
+    def test_bigquery_custom_attached_gcs_falls_back_to_file_load(self) -> None:
+        gcs_fs = _attach_gcs('gcs_custom')
+        buf = io.BytesIO()
+        pq.write_table(pa.table({'id': [1, 2, 3]}), buf)
+        with gcs_fs._open('bkt/custom.parquet', 'wb') as handle:
+            handle.write(buf.getvalue())
+
+        cl = _FakeBQClient()
+        load_parquet_to_table(
+            cast('Any', _FakeBQBackend(cl, exists=True)),
+            _DST_BQ,
+            ObjectStoragePath('gs://bkt/custom.parquet'),
+            options=LoadOptions(if_exists='append', storage_conn_id='gcs_custom'),
+        )
+        assert cl.uri_loads == []
+        assert len(cl.file_loads) == 1
+
     def test_mid_export_failure_cleans_owned_shards_and_closes_generator(
         self, tmp_path: Path
     ) -> None:
@@ -2117,23 +2202,36 @@ assert payload['row_count'] == 10, payload
 captured = json.loads(Path(os.environ['AIRSQL_LOAD_CAPTURED']).read_text(encoding='utf-8'))
 assert len(captured) == 10, len(captured)
 
-# Verify NULL row across every column
-assert captured[2] == ['', '', '', '', '', ''], captured[2]
+expected_rows = [
+    ('1', 'secret-row-alpha', '12345678901234567890123.123456789', datetime(2026, 1, 15, 10, 0, 0, tzinfo=UTC), datetime(2026, 1, 15, 10, 0, 0, tzinfo=UTC), datetime(2026, 1, 15, 8, 30, 0)),
+    ('2', 'secret-row-bravo', '-98765432109876543210987.987654321', datetime(2026, 6, 20, 23, 45, 12, tzinfo=UTC), datetime(2026, 6, 20, 23, 45, 12, tzinfo=UTC), datetime(2026, 6, 20, 21, 0, 0)),
+    None,
+    ('4', 'secret-row-delta', '0.000000001', datetime(2026, 2, 1, 0, 0, 0, tzinfo=UTC), datetime(2026, 2, 1, 0, 0, 0, tzinfo=UTC), datetime(2026, 2, 1, 0, 0, 1)),
+    ('5', 'secret-row-echo', '-0.000000001', datetime(2026, 3, 10, 5, 15, 30, tzinfo=UTC), datetime(2026, 3, 10, 5, 15, 30, tzinfo=UTC), datetime(2026, 3, 10, 5, 15, 30)),
+    ('6', 'secret-row-foxtrot', '42.500000000', datetime(2026, 4, 1, 12, 0, 0, tzinfo=UTC), datetime(2026, 4, 1, 12, 0, 0, tzinfo=UTC), datetime(2026, 4, 1, 12, 0, 0)),
+    ('7', 'secret-row-golf', '10000000000000000000000.000000001', datetime(2026, 5, 5, 18, 20, 40, tzinfo=UTC), datetime(2026, 5, 5, 18, 20, 40, tzinfo=UTC), datetime(2026, 5, 5, 18, 20, 40)),
+    ('8', 'secret-row-hotel', '-1.234567890', datetime(2026, 7, 7, 7, 7, 7, tzinfo=UTC), datetime(2026, 7, 7, 7, 7, 7, tzinfo=UTC), datetime(2026, 7, 7, 7, 7, 7)),
+    ('9', 'secret-row-india', '0.000000000', datetime(2026, 8, 8, 8, 8, 8, tzinfo=UTC), datetime(2026, 8, 8, 8, 8, 8, tzinfo=UTC), datetime(2026, 8, 8, 8, 8, 8)),
+    ('10', 'secret-row-juliet', '99999999999999999999999.999999999', datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC), datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC), datetime(2026, 12, 31, 23, 59, 59)),
+]
 
-# Verify exact Decimal strings (no float drift)
-assert Decimal(captured[0][2]) == Decimal('12345678901234567890123.123456789')
-assert Decimal(captured[1][2]) == Decimal('-98765432109876543210987.987654321')
-assert Decimal(captured[9][2]) == Decimal('99999999999999999999999.999999999')
-
-# Verify UTC instant equality for both UTC and Sao Paulo TIMESTAMPTZ values
-assert datetime.fromisoformat(captured[0][3]).astimezone(UTC) == datetime(2026, 1, 15, 10, 0, 0, tzinfo=UTC)
-assert datetime.fromisoformat(captured[0][4]).astimezone(UTC) == datetime(2026, 1, 15, 10, 0, 0, tzinfo=UTC)
-assert datetime.fromisoformat(captured[1][4]).astimezone(UTC) == datetime(2026, 6, 20, 23, 45, 12, tzinfo=UTC)
-
-# Verify naive TIMESTAMP preserved without tz offset
-naive_val = datetime.fromisoformat(captured[0][5])
-assert naive_val.tzinfo is None
-assert naive_val == datetime(2026, 1, 15, 8, 30, 0)
+for idx, (row_vals, exp) in enumerate(zip(captured, expected_rows, strict=True)):
+    if exp is None:
+        assert row_vals == ['', '', '', '', '', ''], (idx, row_vals)
+        continue
+    exp_id, exp_label, exp_dec, exp_utc, exp_sp_utc, exp_naive = exp
+    assert row_vals[0] == exp_id, (idx, row_vals[0], exp_id)
+    assert row_vals[1] == exp_label, (idx, row_vals[1], exp_label)
+    exp_decimal = Decimal(exp_dec)
+    actual_decimal = Decimal(row_vals[2])
+    assert row_vals[2] == str(exp_decimal), (idx, row_vals[2], str(exp_decimal))
+    assert actual_decimal == exp_decimal, (idx, row_vals[2], exp_dec)
+    assert actual_decimal.as_tuple().exponent == exp_decimal.as_tuple().exponent, (idx, row_vals[2], exp_dec)
+    assert datetime.fromisoformat(row_vals[3]).astimezone(UTC) == exp_utc, (idx, row_vals[3], exp_utc)
+    assert datetime.fromisoformat(row_vals[4]).astimezone(UTC) == exp_sp_utc, (idx, row_vals[4], exp_sp_utc)
+    naive_val = datetime.fromisoformat(row_vals[5])
+    assert naive_val.tzinfo is None, (idx, row_vals[5])
+    assert naive_val == exp_naive, (idx, naive_val, exp_naive)
 
 print('ROUNDTRIP_SUMMARY_JSON:' + json.dumps({
     'xcom_bytes': raw_bytes,
@@ -2174,4 +2272,55 @@ class TestRealAirflowDefaultXComRoundTrip:
         assert summary['xcom_bytes'] < 1024
         assert summary['shard_count'] == 3
         assert summary['row_count'] == 10
-        assert EXPORT_REF_KIND == 'airsql.parquet_export'
+
+
+_PYTHON_BLOCK_RE = re.compile(r'```python\n(.*?)```', re.DOTALL)
+
+
+def _execute_docs_dag_block(doc_path: Path, dag_fn_name: str) -> DAG:
+    text = doc_path.read_text(encoding='utf-8')
+    block = next(
+        (
+            m.group(1)
+            for m in _PYTHON_BLOCK_RE.finditer(text)
+            if f'def {dag_fn_name}()' in m.group(1)
+        ),
+        None,
+    )
+    assert block is not None, f'Missing {dag_fn_name} code block in {doc_path}'
+    cleaned = block.rstrip()
+    call = f'{dag_fn_name}()'
+    assert cleaned.endswith(call), f'{doc_path} block does not end with {call}'
+    source = cleaned[: -len(call)] + f'_parsed_dag = {call}\n'
+    namespace: dict[str, object] = {'__name__': f'docs_example_{dag_fn_name}'}
+    exec(compile(source, f'<{doc_path.name}>', 'exec'), namespace)  # noqa: S102
+    dag = namespace['_parsed_dag']
+    assert isinstance(dag, DAG)
+    return dag
+
+
+class TestDocsExamples:
+    """Executable docs DAG examples parse and serialize without connections."""
+
+    @pytest.mark.parametrize(
+        'rel_path',
+        [
+            'docs/examples/index.md',
+            'docs/pt/examples/index.md',
+        ],
+    )
+    def test_parquet_file_pipeline_example_parses_and_serializes(
+        self, rel_path: str
+    ) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        doc_path = repo_root / rel_path
+        dag = _execute_docs_dag_block(doc_path, 'parquet_file_pipeline')
+        expected_tasks = {'export_orders', 'load_orders', 'load_manual_archive'}
+        assert set(dag.task_ids) == expected_tasks
+        assert 'export_orders' in dag.get_task('load_orders').upstream_task_ids
+        assert dag.get_task('load_manual_archive').upstream_task_ids == set()
+
+        blob = DagSerialization.to_dict(dag)
+        assert isinstance(blob, dict)
+        restored = DagSerialization.from_dict(blob)
+        assert set(restored.task_dict) == expected_tasks

@@ -121,6 +121,22 @@ Todos os decorators SQL `@sql.*` são baseados em TaskFlow: chamar uma função 
       show_source: false
       members: false
 
+## sql.export
+
+::: airsql.decorators.SQLDecorators.export
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## sql.load
+
+::: airsql.decorators.SQLDecorators.load
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
 ## sql.check
 
 ::: airsql.decorators.SQLDecorators.check

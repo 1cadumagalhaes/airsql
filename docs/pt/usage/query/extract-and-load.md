@@ -179,6 +179,161 @@ def my_dag():
 my_dag()
 ```
 
+## Pipelines Baseados em Arquivos (`@sql.export` e `@sql.load`)
+
+Use `@sql.export` e `@sql.load` para mover grandes resultados de consultas SQL entre tasks separadas do Airflow via arquivos Parquet, sem passar linhas pelo XCom ou manter DataFrames inteiros em memória.
+
+### Quando Usar `@sql.export` + `@sql.load`
+
+| Padrão | Melhor Para | Perfil de Memória e XCom |
+|--------|-------------|--------------------------|
+| `@sql.export` + `@sql.load` | Pipelines grandes entre bancos ou múltiplas tasks em `file://`, `gs://`, `s3://`, `abfs://` ou `memory://` | Memória limitada a O(`batch_size`) em streaming; **zero linhas no XCom** (compatível com o backend XCom padrão do Airflow) |
+| `@sql.extract_and_load` | Cópia simples SQL→tabela em uma única task quando você não precisa separar retries de extração e carga | Uma única task executando extração e carga via DataFrame pandas |
+| `@sql.dataframe` | Conjuntos pequenos ou médios que exigem transformação em Python/pandas antes da carga | Materializa o DataFrame completo em memória e trafega pelo XCom |
+
+### Exemplo Rápido
+
+```python
+from airflow.sdk import ObjectStoragePath
+from airsql import Table, sql
+
+orders_src = Table(conn_id='postgres_conn', table_name='public.orders')
+orders_dst = Table(conn_id='bigquery_default', table_name='my-project.analytics.orders')
+
+
+@sql.export(
+    path=ObjectStoragePath('s3://analytics-staging/orders/{{ ds }}/orders.parquet'),
+    source_conn='postgres_conn',
+    source_table=orders_src,
+    storage_conn_id='aws_default',
+    batch_size=50_000,
+    max_rows_per_file=250_000,
+)
+def export_orders():
+    return """
+    SELECT order_id, status, total_amount, updated_at
+    FROM public.orders
+    WHERE updated_at >= '{{ ds }}'
+      AND updated_at < '{{ tomorrow_ds }}'
+    """
+
+
+@sql.load(output_table=orders_dst, if_exists='replace')
+def load_orders(export_ref):
+    return export_ref
+```
+
+### Parâmetros de `@sql.export`
+
+| Parâmetro | Tipo | Padrão | Descrição |
+|-----------|------|--------|-----------|
+| `path` | `StoragePathLike` | Obrigatório | URI de destino, padrão glob/sharded, caminho local ou `ObjectStoragePath`. Aceita templates Jinja. |
+| `source_conn` | `str \| None` | `None` | ID de conexão do banco de origem (inferido de um único `source_table` quando omitido). |
+| `sql_file` | `str \| None` | `None` | Caminho para um arquivo `.sql` (com ou sem extensão). |
+| `source_table` | `Table \| Sequence[Table] \| None` | `None` | Tabela(s) de origem opcional(is) para inlets de lineage e inferência padrão de `source_conn`. |
+| `storage_conn_id` | `str \| None` | `None` | ID de conexão do Airflow para autenticação em object storage remoto (apenas keyword). |
+| `batch_size` | `int` | `50_000` | Número de linhas buscadas por lote em streaming (apenas keyword). |
+| `max_rows_per_file` | `int \| None` | `None` | Limite opcional de linhas por shard Parquet (apenas keyword). |
+| `shard_size_mb` | `float \| None` | `None` | Limite aproximado opcional de tamanho por shard Parquet em MiB (apenas keyword). |
+| `compression` | `str \| None` | `'snappy'` | Codec Parquet: `'snappy'`, `'zstd'`, `'gzip'`, `'brotli'`, `'lz4'`, `'none'` ou `None` (apenas keyword). |
+| `dry_run` | `bool` | `False` | Valida os metadados da consulta sem gravar objetos Parquet (apenas keyword). |
+| `**template_vars` | `object` | — | Variáveis Jinja, kwargs do operador Airflow (`task_id`, `retries`, `outlets`) ou opções de execução (`query_params`, `location`). |
+
+### Parâmetros de `@sql.load`
+
+| Parâmetro | Tipo | Padrão | Descrição |
+|-----------|------|--------|-----------|
+| `output_table` | `Table` | Obrigatório | `Table` de destino no PostgreSQL ou BigQuery. |
+| `path` | `Any` | `None` | Origem Parquet (dict de referência de export, `ObjectStoragePath`, URI, glob, sequência de caminhos ou `XComArg`). Quando passado explicitamente no decorator, o corpo da função decorada **não** é invocado (consistente com `sql_file=`). |
+| `if_exists` | `str` | `'append'` | Modo de escrita: `'append'`, `'replace'`, `'truncate'` ou `'fail'` (apenas keyword). |
+| `storage_conn_id` | `str \| None` | `None` | ID de conexão do Airflow para autenticação em object storage remoto (apenas keyword). |
+| `batch_size` | `int` | `50_000` | Linhas transmitidas por lote de escrita (apenas keyword). |
+| `create_if_missing` | `bool` | `True` | Cria `output_table` quando ela não existe (apenas keyword). |
+| `create_if_empty` | `bool` | `True` | Cria `output_table` mesmo quando os arquivos Parquet têm zero linhas (apenas keyword). |
+| `evolve_schema` | `bool` | `False` | Permite evolução aditiva de esquema ao carregar em tabela existente (apenas keyword). |
+| `timestamp_column` | `str \| None` | `None` | Coluna opcional preenchida com o timestamp UTC atual da carga (apenas keyword). |
+| `dry_run` | `bool` | `False` | Valida opções e referência de origem sem ler arquivos ou gravar linhas (apenas keyword). |
+| `**extra_kwargs` | `object` | — | Kwargs do operador Airflow (`task_id`, `retries`, `pool`, `inlets`, `outlets`), opções de execução (`location`, `lock_timeout`, `statement_timeout`, `job_timeout_ms`, `priority`, `maximum_bytes_billed`) ou variáveis de template. |
+
+### Referência de Caminho no XCom e Representação Multi-Shard
+
+`@sql.export` retorna um dicionário compacto em JSON nativo, compatível com o backend XCom padrão do Airflow (~200–350 bytes, tamanho O(1) independentemente da quantidade de linhas ou shards):
+
+```json
+{
+  "kind": "airsql.parquet_export",
+  "version": 1,
+  "format": "parquet",
+  "path": "s3://analytics-staging/orders/2026-01-15/orders-a1b2c3d4e5f6-*.parquet",
+  "sharded": true,
+  "shard_count": 3,
+  "row_count": 620000,
+  "empty": false,
+  "storage_conn_id": "aws_default",
+  "dry_run": false
+}
+```
+
+- `path` é sempre uma URI limpa, sem prefixo `conn_id@` embutido; `storage_conn_id` é transportado separadamente.
+- **Modo arquivo único**: grava diretamente na URI de destino quando nem `max_rows_per_file` nem `shard_size_mb` são definidos e `path` não termina com `'/'` nem contém `'*'`.
+- **Modo sharded**: ativado por `max_rows_per_file`, `shard_size_mb`, prefixo de diretório terminado em `'/'` ou template glob com `'*'`:
+  - Cada tentativa gera um nonce único (`<tag>`), gravando `<stem>-<tag>-00000.parquet`, `<stem>-<tag>-00001.parquet`, … (ou `part-<tag>-00000.parquet` para prefixo `'/'`, ou substituindo `'*'` por `<tag>-00000`).
+  - A referência retornada contém o padrão glob da tentativa (`<stem>-<tag>-*.parquet`), preservando a ordem lexicográfica de escrita.
+  - Na carga, `@sql.load` expande o glob e valida que a quantidade de arquivos encontrados é exatamente igual a `shard_count` antes de tocar na tabela de destino.
+- **Entradas explícitas aceitas por `@sql.load`**: dict de referência de `@sql.export`, `ObjectStoragePath`, string de URI, `pathlib.Path`, string glob ou sequência não vazia de caminhos. Caminhos que terminam com `'/'` (apenas diretório) são rejeitados — informe um arquivo concreto ou um glob `/*.parquet`.
+
+### Semântica de `if_exists` (`append`, `replace`, `truncate`, `fail`)
+
+| Modo | PostgreSQL (transação atômica via Arrow→CSV `COPY FROM STDIN`) | BigQuery |
+|------|----------------------------------------------------------------|----------|
+| `append` | Valida compatibilidade (ou evolui esquema com `evolve_schema=True`), cria a tabela se permitido e anexa linhas via `COPY`. | `WRITE_APPEND` (adiciona `ALLOW_FIELD_ADDITION` quando `evolve_schema=True`). |
+| `replace` | Executa `DROP TABLE IF EXISTS` e `CREATE TABLE`, carregando as linhas na mesma transação. | `WRITE_TRUNCATE` (substitui dados e esquema a partir do Parquet). |
+| `truncate` | Valida compatibilidade **antes** de executar `TRUNCATE TABLE` e recarrega as linhas na mesma transação. | `WRITE_TRUNCATE`. |
+| `fail` | Lança `ValueError` se o destino existir; caso contrário, cria e carrega. | Lança `ValueError` se o destino existir; caso contrário, usa `WRITE_EMPTY`. |
+
+Caminhos de execução no BigQuery:
+
+- **Caminho rápido nativo no GCS**: quando todos os shards são `gs://`/`gcs://` sem filesystem customizado anexado e `timestamp_column` é `None`, o AirSQL chama `load_table_from_uri` diretamente.
+- **Shard único em streaming**: um único shard fora do GCS (ou GCS com filesystem customizado anexado ou `timestamp_column`) usa `load_table_from_file`.
+- **Multi-shard não-GCS atômico**: múltiplos shards são carregados em uma tabela temporária de staging (`<dst>_airsql_stg_<hex>`), com evolução opcional do esquema de destino, `copy_table` atômico para o destino e limpeza da tabela de staging em bloco `finally`.
+
+### Matriz de Comportamento para Resultados Vazios
+
+Com 0 linhas, `@sql.export` sempre grava **1 arquivo Parquet válido preservando o esquema**, com `empty=True`, `row_count=0` e `shard_count=1`.
+
+Quando `@sql.load` recebe uma entrada Parquet com 0 linhas:
+
+| `if_exists` | Tabela Existente | Tabela Ausente (`create_if_empty=True`, `create_if_missing=True`) | Tabela Ausente (`create_if_empty=False`, `create_if_missing=True`) | Tabela Ausente (`create_if_missing=False`) |
+|-------------|------------------|-------------------------------------------------------------------|--------------------------------------------------------------------|--------------------------------------------|
+| `append` | No-op (mantém as linhas existentes) | Cria tabela vazia (PG: `CREATE TABLE`; BQ: load job) | Ignora criação/carga (retorna 0) | PG: lança `ValueError`; BQ: ignora se `create_if_empty=False`, senão `CREATE_NEVER` falha o job |
+| `replace` | **Substitui** a tabela preenchida por 0 linhas (PG: drop+recreate; BQ: `WRITE_TRUNCATE`) | Cria tabela vazia | PG: drop se existir / ignora criação; BQ: ignora o job | PG: drop se existir / cria se `create_if_empty=True`; BQ: ignora se `create_if_empty=False`, senão `CREATE_NEVER` |
+| `truncate` | **Trunca** a tabela preenchida para 0 linhas (PG: `TRUNCATE TABLE`; BQ: `WRITE_TRUNCATE`) | Cria tabela vazia | Ignora criação/carga (retorna 0) | PG: lança `ValueError`; BQ: ignora se `create_if_empty=False`, senão `CREATE_NEVER` |
+| `fail` | Lança `ValueError` | Cria tabela vazia | Ignora criação/carga (retorna 0) | PG: lança `ValueError`; BQ: ignora se `create_if_empty=False`, senão `CREATE_NEVER` |
+
+Uma referência de export em modo `dry_run=True` é rejeitada por `@sql.load` sem `dry_run=True`, evitando tentar carregar arquivos inexistentes.
+
+### Fidelidade de Esquema e Tipos
+
+- **Nulos**: preserva `NULL` em todos os tipos de coluna.
+- **Decimais exatos**: usa Arrow `decimal128` / `decimal256` (nunca converte para float). Para colunas `NUMERIC` sem precisão definida no PostgreSQL, a escala é fixada a partir do primeiro lote com escala mínima `9`; se um lote posterior exceder a precisão/escala, o export lança `ValueError` recomendando `CAST(... AS NUMERIC(p, s))` na consulta.
+- **Tipos temporais**: preserva `TIMESTAMPTZ` / `TIMESTAMP` com fuso horário em UTC, `TIMESTAMP` / `DATETIME` ingênuos sem offset de fuso, `DATE` e `TIME`.
+- **Binários, JSON e arrays**: preserva `BYTEA`, `JSON` / `JSONB` (atenção: no PostgreSQL, `if_exists='replace'` cria uma nova coluna `TEXT` para JSON; para manter `JSONB`, use uma tabela existente com `truncate` ou `append`) e arrays `REPEATED` do BigQuery.
+- **Evolução de esquema e segurança**: `evolve_schema=True` executa `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` no PostgreSQL e ativa `ALLOW_FIELD_ADDITION` no BigQuery (para `append`). No PostgreSQL, incompatibilidades de tipo são validadas e rejeitadas **antes** de `TRUNCATE TABLE`.
+
+### Comportamento de Retries
+
+- **`@sql.export`**: em falhas no meio da exportação, o AirSQL remove todos os shards pertencentes à tentativa via tokens de posse, preservando arquivos não relacionados preexistentes. Retries em modo sharded geram um novo nonce por tentativa, de modo que shards órfãos de tentativas anteriores nunca são misturados ao resultado. Retries de arquivo único sobrescrevem de forma limpa.
+- **`@sql.load`**:
+  - `replace` e `truncate` são idempotentes entre retries (rollback de transação única no PostgreSQL; load atômico ou staging + `copy_table` no BigQuery).
+  - `append` faz rollback de falhas parciais antes do commit, mas retries após commit de `append` **não são deduplicados**. Prefira `replace`/`truncate` ou um `@sql.merge` posterior se você precisar de idempotência estrita em retries.
+  - `fail` rejeita deterministicamente novos retries após o commit da tabela de destino.
+
+### Esquemas de Storage e Extras
+
+- Instale `airsql[dataframe]` (`pyarrow`) para leitura e escrita Parquet.
+- Caminhos locais `file://` funcionam sem dependências adicionais de nuvem.
+- Esquemas de nuvem (`gs://`, `s3://`, `abfs://`) são resolvidos de forma preguiçosa (*lazy*) pelos providers de `ObjectStoragePath` do Airflow, sem importar SDKs de nuvem durante o parsing da DAG.
+
 ## Operações Relacionadas
 
 - [`@sql.extract_and_merge`](extract-and-merge.md) - Extrair e fazer merge/upsert
