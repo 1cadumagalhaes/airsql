@@ -1937,13 +1937,17 @@ def _run_with_checkpoints(
     store: TaskStateCheckpointStore,
     generation: int,
 ) -> tuple[str, list[StagedSourceSpec], modes.OperationSummary, tuple[str, ...]]:
+    submitted = False
     published = False
     active_log = req.publish_options.log
 
     def _checkpoint_phase(phase: RecoveryPhase) -> None:
+        nonlocal submitted
         _save_checkpoint(
             store, req.identity, req.plan, phase=phase, generation=generation
         )
+        if phase == 'submitted':
+            submitted = True
 
     def _mark_published() -> None:
         nonlocal published
@@ -1986,6 +1990,13 @@ def _run_with_checkpoints(
                 'Destination publication already succeeded, but completion '
                 'checkpoint persistence failed; leaving checkpoint intact to '
                 'avoid duplicate publication.',
+            )
+        elif submitted:
+            _log_warning(
+                active_log,
+                'Publication was already attempted and may have committed; '
+                'preserving submitted checkpoint without marking failed to '
+                'prevent duplicate publication.',
             )
         else:
             try:
