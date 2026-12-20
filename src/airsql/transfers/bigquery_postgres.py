@@ -13,7 +13,10 @@ from airsql import enums
 from airsql._extras import require_attr, require_module
 from airsql._lineage import build_openlineage_facets
 from airsql.transfers import _common as cmn
-from airsql.transfers.gcs_postgres import GCSToPostgresOperator
+from airsql.transfers.gcs_postgres import (
+    GCSToPostgresOperator,
+    _validate_replace_options,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
@@ -23,6 +26,8 @@ if TYPE_CHECKING:
         BigQueryInsertJobOperator,
     )
     from airflow.sdk import Context
+
+    from airsql import modes
 else:
     BigQueryInsertJobOperator: Any = None
 
@@ -169,6 +174,12 @@ def _validate_init_params(
     partition_column: str | None,
     delete_where: str | None,
     maximum_bytes_billed: int | None,
+    replace_mode: modes.ReplaceMode | None,
+    replace_writer_lock: modes.WriterLockMode | None,
+    allow_empty_snapshot: bool | None,
+    create_if_empty: bool,
+    create_if_missing: bool,
+    evolve_schema: bool,
 ) -> None:
     cmn.validate_source(source_project_dataset_table, sql_query, where)
     if fmt not in enums.BigQueryExportFormat.values():
@@ -180,6 +191,15 @@ def _validate_init_params(
         isinstance(maximum_bytes_billed, bool) or maximum_bytes_billed <= 0
     ):
         raise ValueError('maximum_bytes_billed must be a positive integer')
+    _validate_replace_options(
+        replace_mode,
+        replace_writer_lock,
+        allow_empty_snapshot,
+        replace=replace,
+        create_if_missing=create_if_missing,
+        create_if_empty=create_if_empty,
+        evolve_schema=evolve_schema,
+    )
 
 
 class BigQueryToPostgresOperator(BaseOperator):
@@ -222,6 +242,9 @@ class BigQueryToPostgresOperator(BaseOperator):
         batch_size: int | None = 50_000,
         maximum_bytes_billed: int | None = None,
         location: str | None = None,
+        replace_mode: modes.ReplaceMode | None = None,
+        replace_writer_lock: modes.WriterLockMode | None = None,
+        allow_empty_snapshot: bool | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         super().__init__(**kwargs)
@@ -236,6 +259,12 @@ class BigQueryToPostgresOperator(BaseOperator):
             partition_column=partition_column,
             delete_where=delete_where,
             maximum_bytes_billed=maximum_bytes_billed,
+            replace_mode=replace_mode,
+            replace_writer_lock=replace_writer_lock,
+            allow_empty_snapshot=allow_empty_snapshot,
+            create_if_empty=create_if_empty,
+            create_if_missing=create_if_missing,
+            evolve_schema=evolve_schema,
         )
         self.source_project_dataset_table = source_project_dataset_table
         self.source_table: str = source_project_dataset_table or ''
@@ -256,6 +285,9 @@ class BigQueryToPostgresOperator(BaseOperator):
             list(conflict_columns) if conflict_columns else None
         )
         self.replace = replace
+        self.replace_mode = replace_mode
+        self.replace_writer_lock = replace_writer_lock
+        self.allow_empty_snapshot = allow_empty_snapshot
         self.delete_where = delete_where
         self.create_if_empty = create_if_empty
         self.create_if_missing = create_if_missing
@@ -322,6 +354,9 @@ class BigQueryToPostgresOperator(BaseOperator):
             'gcp_conn_id': self.gcp_conn_id,
             'conflict_columns': self.conflict_columns,
             'replace': self.replace,
+            'replace_mode': self.replace_mode,
+            'replace_writer_lock': self.replace_writer_lock,
+            'allow_empty_snapshot': self.allow_empty_snapshot,
             'delete_where': self.delete_where,
             'partition_column': self.partition_column,
             'grant_table_privileges': self.grant_table_privileges,

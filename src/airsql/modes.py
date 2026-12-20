@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from airsql.enums import PostgresExportFormat
 
@@ -74,6 +74,27 @@ class LoadReplace:
     pass
 
 
+type ReplaceMode = Literal['truncate', 'reader_safe']
+type WriterLockMode = Literal['serialize', 'fail_fast']
+
+
+class ConcurrentSnapshotReplaceError(RuntimeError):
+    """Raised when fail_fast writer locking finds an active snapshot replace."""
+
+
+@dataclass(frozen=True, slots=True)
+class LoadReaderSafeReplace:
+    writer_lock: WriterLockMode = 'serialize'
+    allow_empty_snapshot: bool = True
+
+    def __post_init__(self) -> None:
+        if self.writer_lock not in {'serialize', 'fail_fast'}:
+            raise ValueError(
+                f'Invalid writer_lock {self.writer_lock!r}; '
+                "expected 'serialize' or 'fail_fast'"
+            )
+
+
 @dataclass(frozen=True, slots=True)
 class LoadUpsert:
     conflict_columns: tuple[str, ...]
@@ -93,7 +114,12 @@ class LoadDeleteInsert:
 
 
 type LoadStrategy = (
-    LoadAppend | LoadReplace | LoadUpsert | LoadPartitionSwap | LoadDeleteInsert
+    LoadAppend
+    | LoadReplace
+    | LoadReaderSafeReplace
+    | LoadUpsert
+    | LoadPartitionSwap
+    | LoadDeleteInsert
 )
 
 

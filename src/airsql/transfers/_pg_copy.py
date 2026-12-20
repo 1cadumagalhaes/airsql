@@ -77,10 +77,13 @@ _TS_TYPES = frozenset({
     'TIMESTAMP WITHOUT TIME ZONE',
 })
 _MIME = {'csv': 'text/csv', 'jsonl': 'application/x-ndjson'}
+_SNAPSHOT_LOCK_NS = 0x4153514C
+_SNAPSHOT_RELKINDS = frozenset({'r', 'p'})
 _PART_TRANS = str.maketrans({' ': '_', '-': '', ':': '', '+': '', '.': ''})
 _OP: dict[type[modes.LoadStrategy], str] = {
     modes.LoadAppend: 'append',
     modes.LoadReplace: 'replace',
+    modes.LoadReaderSafeReplace: 'reader_safe_replace',
     modes.LoadDeleteInsert: 'delete_insert',
     modes.LoadUpsert: 'upsert',
     modes.LoadPartitionSwap: 'partition_swap',
@@ -100,6 +103,7 @@ _PART_BOUND_RE = re.compile(
 )
 _DESTRUCTIVE_STRATEGIES = (
     modes.LoadReplace,
+    modes.LoadReaderSafeReplace,
     modes.LoadDeleteInsert,
     modes.LoadUpsert,
     modes.LoadPartitionSwap,
@@ -1264,6 +1268,10 @@ def _prepare_dest(ld: _Load, pg_cols: _Map) -> Identifier:
                 ld.tgt,
             )
             return stg
+        case modes.LoadReaderSafeReplace():
+            raise ValueError(
+                'LoadReaderSafeReplace destination must be prepared with dcols'
+            )
         case _:
             assert_never(ld.st)
 
@@ -1287,6 +1295,96 @@ def _finalize(ld: _Load, dest: Identifier, pg_cols: _Map, dcols: _Seq) -> None:
         _upsert_merge(ld, dest, dcols or list(pg_cols), ld.st)
     elif isinstance(ld.st, modes.LoadPartitionSwap):
         _swap_parts(ld, dest, ld.st, pg_cols)
+    if ld.grant:
+        _exec(ld.cur, 'GRANT ALL PRIVILEGES ON {} TO PUBLIC', ld.tgt)
+
+
+def _resolve_target_oid(cur: _Cur, s: str, t: str) -> int:
+    cur.execute(
+        'SELECT c.oid, c.relkind FROM pg_class c '
+        'JOIN pg_namespace n ON n.oid = c.relnamespace '
+        'WHERE n.nspname = %s AND c.relname = %s',
+        (s, t),
+    )
+    row = cur.fetchone()
+    if not row:
+        raise ValueError(f'Table {s}.{t} missing.')
+    if str(row[1]) not in _SNAPSHOT_RELKINDS:
+        raise ValueError(
+            f'Target {s}.{t} must be a regular or partitioned table '
+            f'(got relkind={row[1]!r})'
+        )
+    return int(row[0])
+
+
+def _acquire_snapshot_writer_lock(
+    cur: _Cur, s: str, t: str, st: modes.LoadReaderSafeReplace
+) -> None:
+    oid = _resolve_target_oid(cur, s, t)
+    lock_key = (_SNAPSHOT_LOCK_NS << 32) | (oid & 0xFFFFFFFF)
+    if st.writer_lock == 'serialize':
+        cur.execute('SELECT pg_advisory_xact_lock(%s)', (lock_key,))
+        return
+    cur.execute('SELECT pg_try_advisory_xact_lock(%s)', (lock_key,))
+    row = cur.fetchone()
+    if not (row and row[0]):
+        raise modes.ConcurrentSnapshotReplaceError(
+            f'Concurrent snapshot replace already running on {s}.{t}'
+        )
+
+
+def _prepare_snap_dest(ld: _Load, dcols: _Seq) -> Identifier:
+    if not dcols:
+        raise ValueError(f'No incoming columns match target table {ld.s}.{ld.t}')
+    stg = _pg_sql().Identifier(_temp_name('_snap', ld.t))
+    cs = _pg_sql().SQL(', ').join(_pg_sql().Identifier(c) for c in dcols)
+    _exec(
+        ld.cur,
+        'CREATE TEMP TABLE {} ON COMMIT DROP AS SELECT {} FROM {} WITH NO DATA',
+        stg,
+        cs,
+        ld.tgt,
+    )
+    return stg
+
+
+def _snapshot_replace_swap(
+    ld: _Load, stg: Identifier, dcols: _Seq, staged_rows: int
+) -> int:
+    cs = _pg_sql().SQL(', ').join(_pg_sql().Identifier(c) for c in dcols)
+    _exec(ld.cur, 'DELETE FROM {}', ld.tgt)
+    _exec(ld.cur, 'INSERT INTO {} ({}) SELECT {} FROM {}', ld.tgt, cs, cs, stg)
+    inserted = _rc(ld.cur, staged_rows)
+    if staged_rows > 0 and inserted == 0:
+        raise ValueError(
+            'Preflight detected data rows, but 0 rows were inserted into target; '
+            'aborting reader-safe replace'
+        )
+    return inserted
+
+
+def _load_empty_snapshot(
+    ld: _Load,
+    inc: pa.Schema,
+    st: modes.LoadReaderSafeReplace,
+    fmt: str,
+    source_schema: _Map | None,
+) -> None:
+    if not st.allow_empty_snapshot:
+        raise ValueError('Empty snapshot rejected because allow_empty_snapshot=False')
+    pg_cols = _ensure_table(ld, inc)
+    eff_inc = (
+        _with_source_columns(inc, source_schema)
+        if (len(inc) == 0 and fmt == 'jsonl' and source_schema)
+        else inc
+    )
+    if len(eff_inc) == 0:
+        raise ValueError(
+            'Empty snapshot has no schema; cannot validate reader-safe replace'
+        )
+    _validate_load_schema(eff_inc, pg_cols, st, ld.s, ld.t)
+    _acquire_snapshot_writer_lock(ld.cur, ld.s, ld.t, st)
+    _exec(ld.cur, 'DELETE FROM {}', ld.tgt)
     if ld.grant:
         _exec(ld.cur, 'GRANT ALL PRIVILEGES ON {} TO PUBLIC', ld.tgt)
 
@@ -1322,6 +1420,78 @@ def _detect_load_format(object_name: str | _Seq) -> str:
     return next(iter(fmts))
 
 
+def _load_rows(
+    cur: _Cur,
+    ld: _Load,
+    inc: pa.Schema,
+    non_empty: list[tuple[str, pa.Schema]],
+    gcs: GCSHook,
+    bucket_name: str,
+    fmt: str,
+    batch_size: int,
+) -> tuple[int, int, int]:
+    st = ld.st
+    pg_cols = _ensure_table(ld, inc)
+    _validate_shards(inc, non_empty, pg_cols, st, ld.s, ld.t)
+    if isinstance(st, modes.LoadReaderSafeReplace):
+        _acquire_snapshot_writer_lock(cur, ld.s, ld.t, st)
+    dcols = [f.name for f in inc if f.name in pg_cols]
+    dest = (
+        _prepare_snap_dest(ld, dcols)
+        if isinstance(st, modes.LoadReaderSafeReplace)
+        else _prepare_dest(ld, pg_cols)
+    )
+    rows, nb = 0, 0
+    for obj, _ in non_empty:
+        _, r, b = _stream_obj(
+            cur,
+            dest,
+            (gcs, bucket_name, obj, fmt, False),
+            pg_cols,
+            batch_size,
+            target_schema=inc,
+        )
+        rows, nb = rows + r, nb + b
+    if rows == 0 and isinstance(st, _DESTRUCTIVE_STRATEGIES):
+        raise ValueError(
+            'Preflight detected data rows, but 0 rows were copied; '
+            'aborting destructive load'
+        )
+    if isinstance(st, modes.LoadReaderSafeReplace):
+        inserted = _snapshot_replace_swap(ld, dest, dcols, rows)
+        if ld.grant:
+            _exec(cur, 'GRANT ALL PRIVILEGES ON {} TO PUBLIC', ld.tgt)
+        return rows, inserted, nb
+    _finalize(ld, dest, pg_cols, dcols)
+    return rows, rows, nb
+
+
+def _rows_summary(
+    st: _Strat,
+    op: str,
+    fmt: str,
+    t0: float,
+    rows: int,
+    inserted: int,
+    mb: float | None,
+    nb: int,
+) -> _Sum:
+    if isinstance(st, modes.LoadReaderSafeReplace):
+        return modes.OperationSummary(
+            op,
+            rows,
+            inserted,
+            max(0, rows - inserted),
+            time.monotonic() - t0,
+            mb,
+            fmt,
+            (),
+            (),
+            bytes_processed=nb,
+        )
+    return _sm(op, fmt, t0, rows, nb, mb)
+
+
 def load_gcs_to_postgres(
     pg_hook: PostgresHook | str,
     gcs_hook: GCSHook | str,
@@ -1336,8 +1506,15 @@ def load_gcs_to_postgres(
     statement_timeout: int | str | None = None,
     dry_run: bool = False,
     log: cmn.LoggerLike | None = None,
+    source_schema: _Map | None = None,
 ) -> _Sum:
     """Stream Parquet, CSV, or JSONL files from GCS into PostgreSQL via COPY."""
+    if isinstance(strategy, modes.LoadReaderSafeReplace) and isinstance(
+        table_creation, modes.CreateTable
+    ):
+        raise ValueError(  # noqa: TRY004
+            'LoadReaderSafeReplace does not allow target DDL (CreateTable)'
+        )
     lg: cmn.LoggerLike = log or _logger
     t0, op, fmt = (
         time.monotonic(),
@@ -1363,30 +1540,16 @@ def load_gcs_to_postgres(
         _timeouts(cur, lock_timeout, statement_timeout)
         ld = _Load(cur, s, t, tgt, st, tc, lto, gp)
         if not has_rows:
-            _load_empty(ld, inc)
+            if isinstance(st, modes.LoadReaderSafeReplace):
+                _load_empty_snapshot(ld, inc, st, fmt, source_schema)
+            else:
+                _load_empty(ld, inc)
             lg.info('Source GCS objects are empty; 0 rows loaded.')
             return _sm(op, fmt, t0, mb=mb)
-        pg_cols, rows, nb = _ensure_table(ld, inc), 0, 0
-        _validate_shards(inc, non_empty, pg_cols, st, s, t)
-        dest = _prepare_dest(ld, pg_cols)
-        for obj, _ in non_empty:
-            _, r, b = _stream_obj(
-                cur,
-                dest,
-                (gcs, bucket_name, obj, fmt, False),
-                pg_cols,
-                batch_size,
-                target_schema=inc,
-            )
-            rows, nb = rows + r, nb + b
-        if rows == 0 and isinstance(st, _DESTRUCTIVE_STRATEGIES):
-            raise ValueError(
-                'Preflight detected data rows, but 0 rows were copied; '
-                'aborting destructive load'
-            )
-        dcols = [f.name for f in inc if f.name in pg_cols]
-        _finalize(ld, dest, pg_cols, dcols)
-    summary = _sm(op, fmt, t0, rows, nb, mb)
+        rows, inserted, nb = _load_rows(
+            cur, ld, inc, non_empty, gcs, bucket_name, fmt, batch_size
+        )
+    summary = _rows_summary(strategy, op, fmt, t0, rows, inserted, mb, nb)
     lg.info(summary.to_log_summary())
     return summary
 

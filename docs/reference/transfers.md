@@ -61,6 +61,22 @@ description: "API reference for the transfer operators across BigQuery, PostgreS
       show_source: false
       members: false
 
+## LoadReaderSafeReplace
+
+::: airsql.modes.LoadReaderSafeReplace
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## ConcurrentSnapshotReplaceError
+
+::: airsql.modes.ConcurrentSnapshotReplaceError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
 ## lookback_where
 
 ::: airsql.transfers._common.lookback_where

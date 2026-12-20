@@ -35,7 +35,10 @@ transfer = BigQueryToPostgresOperator(
 | `gcs_temp_path` | `str` | Não | Caminho no GCS para staging; se omitido, gera caminho isolado por tentativa (`temp/bq_to_postgres/{dag_id}/{task_id}/{run_id}/map_{map_index}/try_{try_number}/run_{nonce}/data.{ext}`) |
 | `export_format` | `str` | Não | Formato: `parquet`, `csv`, `jsonl` (padrão: `parquet`) |
 | `conflict_columns` | `Sequence[str]` | Não | Colunas para resolução de conflito em upsert |
-| `replace` | `bool` | Não | Substituir conteúdo da tabela (padrão: `True`) |
+| `replace` | `bool` | Não | Substituir conteúdo da tabela (padrão: `True`; usa `TRUNCATE` legado quando `replace_mode` é `None`/`'truncate'`) |
+| `replace_mode` | `Literal['truncate', 'reader_safe'] \| None` | Não | Modo de substituição (padrão: `None` → `'truncate'` quando `replace=True`). Use `'reader_safe'` para substituição completa sem `AccessExclusiveLock` nem DDL no destino |
+| `replace_writer_lock` | `Literal['serialize', 'fail_fast'] \| None` | Não | Estratégia de lock consultivo para escritores concorrentes (padrão: `None` → `'serialize'` quando `replace_mode='reader_safe'`). Requer `replace=True` e `replace_mode='reader_safe'` |
+| `allow_empty_snapshot` | `bool \| None` | Não | Permite que um snapshot vazio válido apague as linhas do destino (padrão: `None` → `True` quando `replace_mode='reader_safe'`). Requer `replace=True` e `replace_mode='reader_safe'` |
 | `delete_where` | `str` | Não | Predicado `WHERE` para exclusão antes da inserção |
 | `partition_column` | `str` | Não | Coluna de partição para troca atômica de partições |
 | `update_where` | `str` | Não | Predicado opcional no `DO UPDATE ... WHERE` durante upserts |
@@ -101,6 +104,47 @@ transfer = BigQueryToPostgresOperator(
     replace=True,
 )
 ```
+
+### Substituição Completa Segura para Leitores (`reader_safe`)
+
+Como o padrão de `BigQueryToPostgresOperator` já é `replace=True`, você pode ativar o modo seguro para leitores informando apenas `replace_mode='reader_safe'`:
+
+```python
+transfer = BigQueryToPostgresOperator(
+    task_id='daily_snapshot_reader_safe',
+    source_project_dataset_table='my-project.analytics.users_snapshot',
+    destination_table='warehouse.users',
+    postgres_conn_id='postgres_default',
+    gcs_bucket='temp-bucket',
+    replace_mode='reader_safe',
+    replace_writer_lock='serialize',
+    allow_empty_snapshot=True,
+    check_source_exists=False,  # necessário se um snapshot vazio válido deve zerar o destino
+)
+```
+
+O `BigQueryToPostgresOperator` encaminha `source_schema` automaticamente para o `GCSToPostgresOperator`, permitindo validar arquivos JSONL vazios (0 bytes) quando o schema da origem é compatível com o destino.
+
+#### Combinações Legadas e Tabela de Migração
+
+| Flags atuais | Comportamento | Migração |
+|--------------|---------------|----------|
+| Omitir `replace` (padrão `True`) ou `replace=True, replace_mode='truncate'` | `LoadReplace()` (`TRUNCATE`, `AccessExclusiveLock`, inalterado) | Adicione `replace_mode='reader_safe'` para evitar bloquear leitores |
+| `replace_mode='reader_safe'` (com `replace=True` implícito ou explícito) | `LoadReaderSafeReplace` (sem `AccessExclusiveLock`, sem DDL no destino) | Já no modo seguro para leitores |
+| `replace=False, replace_mode='reader_safe'` | `ValueError` | Mantenha `replace=True` ou remova `replace_mode` |
+| `replace_writer_lock` ou `allow_empty_snapshot` sem `replace_mode='reader_safe'` | `ValueError` | Defina `replace_mode='reader_safe'` ou remova esses argumentos |
+| `replace_mode='reader_safe'` + `check_source_exists=True` (padrão) com origem vazia | O sensor de existência falha ou aguarda antes da exportação | Use `check_source_exists=False` quando snapshots vazios válidos do BigQuery devem substituir o destino por `0` linhas |
+| `replace_mode='reader_safe'` + `conflict_columns` / `delete_where` / `partition_column` | `ValueError` (mutuamente exclusivos) | Use apenas um modo de escrita por tarefa |
+| `replace_mode='reader_safe'` + `create_if_missing` / `create_if_empty` / `evolve_schema` | `ValueError` (DDL no destino proibido) | Crie ou evolua a tabela previamente fora do modo `reader_safe` |
+
+Para a semântica completa de **Foreign Keys** (incluindo o aviso de `ON DELETE CASCADE`), **triggers**, **sequences**, **locks de escritor** (`serialize` vs `fail_fast`), **matriz de snapshot vazio vs entrada ausente/inválida** e **tabelas particionadas**, consulte [GCS para PostgreSQL](gcs-to-postgres.md).
+
+Resumo do benchmark em PostgreSQL 16 (tabela de 20.000 linhas com PK + índice secundário e leitor concorrente contínuo, detalhado em [GCS para PostgreSQL](gcs-to-postgres.md)):
+
+- `AccessExclusiveLock`: **`0,0 ms`** (`reader_safe`) vs **`497,3 ms`** (`TRUNCATE` legado)
+- Latência máxima do leitor: **`24,6 ms`** (`reader_safe`) vs **`498,9 ms`** (`TRUNCATE` legado)
+- *Dead tuples* criadas: **`20.000`** (`reader_safe`) vs **`0`** (`TRUNCATE` legado)
+- WAL gerado: **`5,95 MiB`** (`reader_safe`) vs **`3,86 MiB`** (`TRUNCATE` legado)
 
 ### Formato CSV
 
