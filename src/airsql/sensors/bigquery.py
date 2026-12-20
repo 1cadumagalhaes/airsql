@@ -69,9 +69,9 @@ class BigQuerySqlSensor(RetryingSqlSensor):
         super().__init__(
             poke_retries=poke_retries,
             retries=retries,
-            deferrable=deferrable,
             **kwargs,
         )
+        self.deferrable = deferrable
         self.location = location
         self.maximum_bytes_billed = maximum_bytes_billed
         self._deadline: datetime | None = None
