@@ -796,6 +796,10 @@ _CORE_PROBE_MODULES = (
     'airsql.backends',
     'airsql.backends.postgres',
     'airsql.backends.bigquery',
+    'airsql.planner',
+    'airsql.planner.dialect',
+    'airsql.planner.pushdown',
+    'airsql.planner.cross_engine',
 )
 _CORE_PROBE_TASKS = (
     'q',
@@ -852,6 +856,9 @@ _CORE_PROBE_ERRORS = (
     ),
     ('GCSToPostgresOperator.execute', 'postgres', 'apache-airflow-providers-postgres'),
     ('airsql.analysis.analyze_sql', 'analysis', 'sqlglot'),
+    ('airsql.planner.dialect.guard_dialect_translation', 'analysis', 'sqlglot'),
+    ('airsql.planner.pushdown.optimize_query_pushdown', 'analysis', 'sqlglot'),
+    ('airsql.planner.cross_engine.plan_cross_engine_sql', 'analysis', 'sqlglot'),
 )
 _DEFAULT_PROBE_MODULES = (
     'airflow.providers.postgres',
@@ -902,6 +909,10 @@ MODULES = (
     'airsql.backends',
     'airsql.backends.postgres',
     'airsql.backends.bigquery',
+    'airsql.planner',
+    'airsql.planner.dialect',
+    'airsql.planner.pushdown',
+    'airsql.planner.cross_engine',
 )
 
 for name in ABSENT:
@@ -919,6 +930,9 @@ from airsql.analysis import analyze_sql
 from airsql.backends import normalize_dataframe_dtypes, resolve_backend
 from airsql.decorators import sql
 from airsql.operators import DataFrameLoadOperator, SQLQueryOperator
+from airsql.planner.cross_engine import CrossEnginePlanRequest, plan_cross_engine_sql
+from airsql.planner.dialect import guard_dialect_translation
+from airsql.planner.pushdown import optimize_query_pushdown
 from airsql.sensors.bigquery import BigQuerySqlSensor, BigQueryTableExistenceSensor
 from airsql.sensors.postgres import PostgresSqlSensor
 from airsql.table import Table
@@ -1053,6 +1067,14 @@ assert DataValidator.validate_row_count(Rows(), min_rows=1).is_valid
 assert DataValidator.validate_columns(Rows(), ['id']).is_valid
 assert not DataValidator.validate_columns(Rows(), ['missing']).is_valid
 
+native_guard = guard_dialect_translation(
+    'SELECT 1/2',
+    authored_dialect='postgres',
+    execution_dialect='postgres',
+)
+assert native_guard.preserved_verbatim is True, native_guard
+assert native_guard.sql == 'SELECT 1/2', native_guard
+
 
 class _Conn:
     def __init__(self, conn_type):
@@ -1148,6 +1170,34 @@ _capture(
     'airsql.analysis.analyze_sql',
     'analysis',
     lambda: analyze_sql('SELECT 1', dialect='postgres'),
+)
+_capture(
+    'airsql.planner.dialect.guard_dialect_translation',
+    'analysis',
+    lambda: guard_dialect_translation(
+        'SELECT 1/2',
+        authored_dialect='postgres',
+        execution_dialect='bigquery',
+    ),
+)
+_capture(
+    'airsql.planner.pushdown.optimize_query_pushdown',
+    'analysis',
+    lambda: optimize_query_pushdown(
+        'SELECT id FROM raw.orders',
+        dialect='postgres',
+    ),
+)
+_capture(
+    'airsql.planner.cross_engine.plan_cross_engine_sql',
+    'analysis',
+    lambda: plan_cross_engine_sql(
+        CrossEnginePlanRequest(
+            sql='SELECT id FROM public.src',
+            sources={'public.src': src},
+            execution_engine='postgres',
+        )
+    ),
 )
 
 print(
