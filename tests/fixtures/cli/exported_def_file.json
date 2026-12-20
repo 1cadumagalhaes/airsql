@@ -1,0 +1,60 @@
+{
+  "operation": "query",
+  "provider": {
+    "kind": "file",
+    "file_path": "orders_pg.sql",
+    "base_path": null
+  },
+  "source_conn": "pg",
+  "inputs": [
+    {
+      "name": "public.orders",
+      "table": {
+        "conn_id": "pg",
+        "table_name": "public.orders",
+        "project": null,
+        "location": null,
+        "db_type": "postgres",
+        "temporary": false,
+        "temp_schema": null,
+        "temporary_mode": "schema"
+      }
+    },
+    {
+      "name": "public.users",
+      "table": {
+        "conn_id": "pg",
+        "table_name": "public.users",
+        "project": null,
+        "location": null,
+        "db_type": "postgres",
+        "temporary": false,
+        "temp_schema": null,
+        "temporary_mode": "schema"
+      }
+    }
+  ],
+  "output": {
+    "conn_id": "pg",
+    "table_name": "public.orders_summary",
+    "project": null,
+    "location": null,
+    "db_type": "postgres",
+    "temporary": false,
+    "temp_schema": null,
+    "temporary_mode": "schema"
+  },
+  "write_mode": {
+    "type": "Append"
+  },
+  "policy": {
+    "dry_run": false,
+    "require_freshness": false
+  },
+  "timestamp_column": null,
+  "as_dict": true,
+  "parameter_names": [],
+  "execution_engine": "postgres",
+  "authored_dialect": "postgres",
+  "execution_dialect": "postgres"
+}

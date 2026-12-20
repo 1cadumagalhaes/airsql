@@ -1,0 +1,42 @@
+{
+  "snapshot_version": 1,
+  "dialect": "postgres",
+  "tables": {
+    "public.orders": {
+      "id": "INTEGER",
+      "user_id": "INTEGER",
+      "status": "TEXT",
+      "amount": "NUMERIC",
+      "created_at": "TIMESTAMP",
+      "notes": "TEXT"
+    },
+    "public.users": {
+      "id": "INTEGER",
+      "country": "TEXT",
+      "email": "TEXT"
+    }
+  },
+  "stats": {
+    "public.orders": {
+      "row_count": 1000,
+      "total_bytes": 64000,
+      "column_bytes": {
+        "id": 8000,
+        "user_id": 8000,
+        "status": 12000,
+        "amount": 16000,
+        "created_at": 8000,
+        "notes": 12000
+      }
+    },
+    "public.users": {
+      "row_count": 200,
+      "total_bytes": 12800,
+      "column_bytes": {
+        "id": 1600,
+        "country": 3200,
+        "email": 8000
+      }
+    }
+  }
+}
