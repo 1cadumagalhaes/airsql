@@ -1319,8 +1319,9 @@ class SQLDecorators:
                 files contain zero rows.
             evolve_schema: Allow additive schema evolution when loading into an
                 existing table.
-            timestamp_column: Optional timestamp column recorded in logical
-                transformation metadata.
+            timestamp_column: Optional column name populated with the current
+                UTC load timestamp (and recorded in logical transformation
+                metadata).
             dry_run: When ``True``, validate options and source reference
                 without reading files or writing rows.
             **extra_kwargs: Additional Airflow operator kwargs (e.g.

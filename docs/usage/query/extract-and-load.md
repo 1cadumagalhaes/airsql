@@ -298,7 +298,7 @@ BigQuery execution paths:
 
 - **Native GCS fast path**: When all shards are `gs://`/`gcs://` without a custom attached filesystem and `timestamp_column` is `None`, AirSQL calls `load_table_from_uri` directly.
 - **Single-shard stream**: A single non-GCS shard (or GCS with a custom attached filesystem or `timestamp_column`) streams through `load_table_from_file`.
-- **Multi-shard non-GCS atomic load**: Multiple shards load into a temporary staging table (`<dst>_airsql_stg_<hex>`), optionally evolve the destination schema, atomically `copy_table` into the destination, and delete the staging table in a `finally` block.
+- **Multi-shard staged atomic load**: Multiple shards outside the native GCS fast path (non-GCS paths, custom attached filesystems, or when `timestamp_column` is set) load into a temporary staging table (`<dst>_airsql_stg_<hex>`), optionally evolve the destination schema, atomically `copy_table` into the destination, and delete the staging table in a `finally` block.
 
 ### Empty Results Behavior Matrix
 
@@ -308,10 +308,10 @@ When `@sql.load` receives a 0-row Parquet input:
 
 | `if_exists` | Existing Table | Missing Table (`create_if_empty=True`, `create_if_missing=True`) | Missing Table (`create_if_empty=False`, `create_if_missing=True`) | Missing Table (`create_if_missing=False`) |
 |-------------|----------------|------------------------------------------------------------------|-------------------------------------------------------------------|-------------------------------------------|
-| `append` | No-op (leaves existing rows untouched) | Creates empty table (PG: `CREATE TABLE`; BQ: load job) | Skips create/load (returns 0) | PG: raises `ValueError`; BQ: skips when `create_if_empty=False`, else `CREATE_NEVER` fails job |
+| `append` | No-op (leaves existing rows untouched; PG still validates schema compatibility first, raising `ValueError` on incompatible types) | Creates empty table (PG: `CREATE TABLE`; BQ: load job) | Skips create/load (returns 0) | PG: raises `ValueError`; BQ: skips when `create_if_empty=False`, else `CREATE_NEVER` fails job |
 | `replace` | **Replaces** populated table with 0 rows (PG: drop+recreate; BQ: `WRITE_TRUNCATE`) | Creates empty table | PG: drops if exists / skips create; BQ: skips job | PG: drops if exists / creates when `create_if_empty=True`; BQ: skips when `create_if_empty=False`, else `CREATE_NEVER` |
 | `truncate` | **Truncates** populated table to 0 rows (PG: `TRUNCATE TABLE`; BQ: `WRITE_TRUNCATE`) | Creates empty table | Skips create/load (returns 0) | PG: raises `ValueError`; BQ: skips when `create_if_empty=False`, else `CREATE_NEVER` |
-| `fail` | Raises `ValueError` | Creates empty table | Skips create/load (returns 0) | PG: raises `ValueError`; BQ: skips when `create_if_empty=False`, else `CREATE_NEVER` |
+| `fail` | Raises `ValueError` | Creates empty table | Skips create/load (returns 0) | PG: ignores `create_if_missing` (creates if `create_if_empty=True`, otherwise skips); BQ: skips when `create_if_empty=False`, else `CREATE_NEVER` fails job |
 
 A dry-run export reference (`dry_run=True`) is rejected by non-dry-run `@sql.load` to prevent accidentally loading nonexistent files.
 

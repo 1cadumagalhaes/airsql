@@ -295,7 +295,7 @@ Caminhos de execução no BigQuery:
 
 - **Caminho rápido nativo no GCS**: quando todos os shards são `gs://`/`gcs://` sem filesystem customizado anexado e `timestamp_column` é `None`, o AirSQL chama `load_table_from_uri` diretamente.
 - **Shard único em streaming**: um único shard fora do GCS (ou GCS com filesystem customizado anexado ou `timestamp_column`) usa `load_table_from_file`.
-- **Multi-shard não-GCS atômico**: múltiplos shards são carregados em uma tabela temporária de staging (`<dst>_airsql_stg_<hex>`), com evolução opcional do esquema de destino, `copy_table` atômico para o destino e limpeza da tabela de staging em bloco `finally`.
+- **Multi-shard atômico com staging**: múltiplos shards fora do caminho rápido nativo do GCS (caminhos não-GCS, filesystem customizado anexado ou quando `timestamp_column` está definido) são carregados em uma tabela temporária de staging (`<dst>_airsql_stg_<hex>`), com evolução opcional do esquema de destino, `copy_table` atômico para o destino e limpeza da tabela de staging em bloco `finally`.
 
 ### Matriz de Comportamento para Resultados Vazios
 
@@ -305,10 +305,10 @@ Quando `@sql.load` recebe uma entrada Parquet com 0 linhas:
 
 | `if_exists` | Tabela Existente | Tabela Ausente (`create_if_empty=True`, `create_if_missing=True`) | Tabela Ausente (`create_if_empty=False`, `create_if_missing=True`) | Tabela Ausente (`create_if_missing=False`) |
 |-------------|------------------|-------------------------------------------------------------------|--------------------------------------------------------------------|--------------------------------------------|
-| `append` | No-op (mantém as linhas existentes) | Cria tabela vazia (PG: `CREATE TABLE`; BQ: load job) | Ignora criação/carga (retorna 0) | PG: lança `ValueError`; BQ: ignora se `create_if_empty=False`, senão `CREATE_NEVER` falha o job |
+| `append` | No-op (mantém as linhas existentes; PG ainda valida a compatibilidade do esquema antes, lançando `ValueError` em tipos incompatíveis) | Cria tabela vazia (PG: `CREATE TABLE`; BQ: load job) | Ignora criação/carga (retorna 0) | PG: lança `ValueError`; BQ: ignora se `create_if_empty=False`, senão `CREATE_NEVER` falha o job |
 | `replace` | **Substitui** a tabela preenchida por 0 linhas (PG: drop+recreate; BQ: `WRITE_TRUNCATE`) | Cria tabela vazia | PG: drop se existir / ignora criação; BQ: ignora o job | PG: drop se existir / cria se `create_if_empty=True`; BQ: ignora se `create_if_empty=False`, senão `CREATE_NEVER` |
 | `truncate` | **Trunca** a tabela preenchida para 0 linhas (PG: `TRUNCATE TABLE`; BQ: `WRITE_TRUNCATE`) | Cria tabela vazia | Ignora criação/carga (retorna 0) | PG: lança `ValueError`; BQ: ignora se `create_if_empty=False`, senão `CREATE_NEVER` |
-| `fail` | Lança `ValueError` | Cria tabela vazia | Ignora criação/carga (retorna 0) | PG: lança `ValueError`; BQ: ignora se `create_if_empty=False`, senão `CREATE_NEVER` |
+| `fail` | Lança `ValueError` | Cria tabela vazia | Ignora criação/carga (retorna 0) | PG: ignora `create_if_missing` (cria se `create_if_empty=True`, senão ignora); BQ: ignora se `create_if_empty=False`, senão `CREATE_NEVER` falha o job |
 
 Uma referência de export em modo `dry_run=True` é rejeitada por `@sql.load` sem `dry_run=True`, evitando tentar carregar arquivos inexistentes.
 
