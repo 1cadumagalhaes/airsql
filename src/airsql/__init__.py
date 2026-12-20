@@ -7,7 +7,6 @@ A decorator-based SQL execution framework for Airflow providing:
 - Native Airflow connection and Asset integration
 """
 
-import contextlib
 import sys
 from importlib.metadata import PackageNotFoundError, version
 
@@ -24,14 +23,6 @@ from airsql.modes import (
 )
 from airsql.table import Table
 from airsql.transfers._predicates import lookback_where
-
-with contextlib.suppress(ImportError):
-    import airflow.sdk.serde as _airflow_serde
-    from airflow.sdk.serde.serializers import pandas as _pd_serializer
-
-    _airflow_serde._serializers['pandas.DataFrame'] = _pd_serializer
-    _airflow_serde._deserializers['pandas.DataFrame'] = _pd_serializer
-    _airflow_serde._extra_allowed.add('pandas.DataFrame')
 
 try:
     __version__ = version('airsql')
