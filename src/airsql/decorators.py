@@ -90,7 +90,29 @@ _OP_EXEC_KEYS = (
     'job_timeout_ms',
     'priority',
     'maximum_bytes_billed',
+    'deferrable',
+    'durable',
+    'poll_interval',
+    'cancel_on_kill',
 )
+
+
+def _with_exec_opts(
+    fixed: dict[str, Any] | None = None,
+    *,
+    deferrable: bool,
+    durable: bool,
+    poll_interval: float,
+    cancel_on_kill: bool,
+) -> dict[str, Any]:
+    out = dict(fixed or {})
+    out.update({
+        'deferrable': deferrable,
+        'durable': durable,
+        'poll_interval': poll_interval,
+        'cancel_on_kill': cancel_on_kill,
+    })
+    return out
 
 
 def _pop_exec_opts(
@@ -542,6 +564,11 @@ class SQLDecorators:
         dry_run: bool = False,
         pre_truncate: bool = False,
         source_table: 'Table | Sequence[Table] | None' = None,
+        *,
+        deferrable: bool = False,
+        durable: bool = True,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
         **template_vars: object,
     ) -> 'TaskDecorator':
         if output_table is None:
@@ -553,7 +580,13 @@ class SQLDecorators:
             source_conn=source_conn,
             sql_file=sql_file,
             dry_run=dry_run,
-            fixed={'pre_truncate': pre_truncate},
+            fixed=_with_exec_opts(
+                {'pre_truncate': pre_truncate},
+                deferrable=deferrable,
+                durable=durable,
+                poll_interval=poll_interval,
+                cancel_on_kill=cancel_on_kill,
+            ),
             source_table=source_table,
         )
 
@@ -564,6 +597,11 @@ class SQLDecorators:
         sql_file: str | None = None,
         dry_run: bool = False,
         source_table: 'Table | Sequence[Table] | None' = None,
+        *,
+        deferrable: bool = False,
+        durable: bool = True,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
         **template_vars: object,
     ) -> 'TaskDecorator':
         return self._sql_task(
@@ -573,6 +611,12 @@ class SQLDecorators:
             source_conn=source_conn,
             sql_file=sql_file,
             dry_run=dry_run,
+            fixed=_with_exec_opts(
+                deferrable=deferrable,
+                durable=durable,
+                poll_interval=poll_interval,
+                cancel_on_kill=cancel_on_kill,
+            ),
             source_table=source_table,
         )
 
@@ -584,6 +628,11 @@ class SQLDecorators:
         method: str = 'replace',
         dry_run: bool = False,
         source_table: 'Table | Sequence[Table] | None' = None,
+        *,
+        deferrable: bool = False,
+        durable: bool = True,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
         **template_vars: object,
     ) -> 'TaskDecorator':
         if method not in {'replace', 'truncate'}:
@@ -602,6 +651,12 @@ class SQLDecorators:
             source_conn=source_conn,
             sql_file=sql_file,
             dry_run=dry_run,
+            fixed=_with_exec_opts(
+                deferrable=deferrable,
+                durable=durable,
+                poll_interval=poll_interval,
+                cancel_on_kill=cancel_on_kill,
+            ),
             source_table=source_table,
         )
 
@@ -612,6 +667,11 @@ class SQLDecorators:
         sql_file: str | None = None,
         dry_run: bool = False,
         source_table: 'Table | Sequence[Table] | None' = None,
+        *,
+        deferrable: bool = False,
+        durable: bool = True,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
         **template_vars: object,
     ) -> 'TaskDecorator':
         return self._sql_task(
@@ -621,6 +681,12 @@ class SQLDecorators:
             source_conn=source_conn,
             sql_file=sql_file,
             dry_run=dry_run,
+            fixed=_with_exec_opts(
+                deferrable=deferrable,
+                durable=durable,
+                poll_interval=poll_interval,
+                cancel_on_kill=cancel_on_kill,
+            ),
             source_table=source_table,
         )
 
@@ -635,14 +701,25 @@ class SQLDecorators:
         dry_run: bool = False,
         update_where: str | None = None,
         source_table: 'Table | Sequence[Table] | None' = None,
+        *,
+        deferrable: bool = False,
+        durable: bool = True,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
         **template_vars: object,
     ) -> 'TaskDecorator':
-        fixed = {
-            'conflict_columns': conflict_columns,
-            'update_columns': update_columns,
-            'pre_truncate': pre_truncate,
-            'update_where': update_where,
-        }
+        fixed = _with_exec_opts(
+            {
+                'conflict_columns': conflict_columns,
+                'update_columns': update_columns,
+                'pre_truncate': pre_truncate,
+                'update_where': update_where,
+            },
+            deferrable=deferrable,
+            durable=durable,
+            poll_interval=poll_interval,
+            cancel_on_kill=cancel_on_kill,
+        )
         return self._sql_task(
             _SQLMergeDecoratedOperator,
             template_vars,
@@ -662,6 +739,11 @@ class SQLDecorators:
         sql_file: str | None = None,
         dry_run: bool = False,
         source_table: 'Table | Sequence[Table] | None' = None,
+        *,
+        deferrable: bool = False,
+        durable: bool = True,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
         **template_vars: object,
     ) -> 'TaskDecorator':
         return self._sql_task(
@@ -671,7 +753,13 @@ class SQLDecorators:
             source_conn=source_conn,
             sql_file=sql_file,
             dry_run=dry_run,
-            fixed={'delete_where': delete_where},
+            fixed=_with_exec_opts(
+                {'delete_where': delete_where},
+                deferrable=deferrable,
+                durable=durable,
+                poll_interval=poll_interval,
+                cancel_on_kill=cancel_on_kill,
+            ),
             source_table=source_table,
         )
 
@@ -682,13 +770,24 @@ class SQLDecorators:
         sql_file: str | None = None,
         dry_run: bool = False,
         source_table: 'Table | Sequence[Table] | None' = None,
+        *,
+        deferrable: bool = False,
+        durable: bool = True,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
         **template_vars: object,
     ) -> 'TaskDecorator':
-        fixed: dict[str, Any] = {
-            'output_table': None,
-            'ddl_output_table': output_table,
-            'mode': modes.ExecuteDDL(),
-        }
+        fixed = _with_exec_opts(
+            {
+                'output_table': None,
+                'ddl_output_table': output_table,
+                'mode': modes.ExecuteDDL(),
+            },
+            deferrable=deferrable,
+            durable=durable,
+            poll_interval=poll_interval,
+            cancel_on_kill=cancel_on_kill,
+        )
         if (
             output_table is not None
             and output_table.location
@@ -714,9 +813,22 @@ class SQLDecorators:
         if_exists: str = 'append',
         dataframe: object = None,
         dry_run: bool = False,
+        *,
+        deferrable: bool = False,
+        durable: bool = True,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
+        job_timeout_ms: int | None = None,
         **extra_kwargs: object,
     ) -> Callable[..., Any]:
-        fx = {'timestamp_column': timestamp_column, 'if_exists': if_exists}
+        fx = _with_exec_opts(
+            {'timestamp_column': timestamp_column, 'if_exists': if_exists},
+            deferrable=deferrable,
+            durable=durable,
+            poll_interval=poll_interval,
+            cancel_on_kill=cancel_on_kill,
+        )
+        fx['job_timeout_ms'] = job_timeout_ms
         return SQLDecorators._d(
             _ops.DataFrameLoadOperator,
             output_table,
@@ -736,15 +848,28 @@ class SQLDecorators:
         dry_run: bool = False,
         update_where: str | None = None,
         pre_truncate: bool = False,
+        *,
+        deferrable: bool = False,
+        durable: bool = True,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
+        job_timeout_ms: int | None = None,
         **extra_kwargs: object,
     ) -> Callable[..., Any]:
-        fx = {
-            'conflict_columns': conflict_columns,
-            'update_columns': update_columns,
-            'timestamp_column': timestamp_column,
-            'pre_truncate': pre_truncate,
-            'update_where': update_where,
-        }
+        fx = _with_exec_opts(
+            {
+                'conflict_columns': conflict_columns,
+                'update_columns': update_columns,
+                'timestamp_column': timestamp_column,
+                'pre_truncate': pre_truncate,
+                'update_where': update_where,
+            },
+            deferrable=deferrable,
+            durable=durable,
+            poll_interval=poll_interval,
+            cancel_on_kill=cancel_on_kill,
+        )
+        fx['job_timeout_ms'] = job_timeout_ms
         return SQLDecorators._d(
             _ops.DataFrameMergeOperator,
             output_table,
@@ -759,6 +884,11 @@ class SQLDecorators:
         source_conn: str | None = None,
         sql_file: str | None = None,
         source_table: 'Table | Sequence[Table] | None' = None,
+        *,
+        deferrable: bool = False,
+        durable: bool = True,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
         **template_vars: object,
     ) -> 'TaskDecorator':
         return self._sql_task(
@@ -767,6 +897,12 @@ class SQLDecorators:
             None,
             source_conn=source_conn,
             sql_file=sql_file,
+            fixed=_with_exec_opts(
+                deferrable=deferrable,
+                durable=durable,
+                poll_interval=poll_interval,
+                cancel_on_kill=cancel_on_kill,
+            ),
             source_table=source_table,
             no_out=True,
         )
@@ -778,6 +914,10 @@ class SQLDecorators:
         *,
         as_dict: bool = True,
         source_table: 'Table | Sequence[Table] | None' = None,
+        deferrable: bool = False,
+        durable: bool = True,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
         **template_vars: object,
     ) -> 'TaskDecorator':
         return self._sql_task(
@@ -786,7 +926,13 @@ class SQLDecorators:
             None,
             source_conn=source_conn,
             sql_file=sql_file,
-            fixed={'as_dict': as_dict},
+            fixed=_with_exec_opts(
+                {'as_dict': as_dict},
+                deferrable=deferrable,
+                durable=durable,
+                poll_interval=poll_interval,
+                cancel_on_kill=cancel_on_kill,
+            ),
             source_table=source_table,
             no_out=True,
         )
@@ -796,6 +942,11 @@ class SQLDecorators:
         source_conn: str | None = None,
         sql_file: str | None = None,
         source_table: 'Table | Sequence[Table] | None' = None,
+        *,
+        deferrable: bool = False,
+        durable: bool = True,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
         **template_vars: object,
     ) -> 'TaskDecorator':
         return self._sql_task(
@@ -804,6 +955,12 @@ class SQLDecorators:
             None,
             source_conn=source_conn,
             sql_file=sql_file,
+            fixed=_with_exec_opts(
+                deferrable=deferrable,
+                durable=durable,
+                poll_interval=poll_interval,
+                cancel_on_kill=cancel_on_kill,
+            ),
             source_table=source_table,
             no_out=True,
         )
@@ -814,6 +971,11 @@ class SQLDecorators:
         source_conn: str | None = None,
         sql_file: str | None = None,
         source_table: 'Table | Sequence[Table] | None' = None,
+        *,
+        deferrable: bool = False,
+        durable: bool = True,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
         **template_vars: object,
     ) -> 'TaskDecorator':
         return self._sql_task(
@@ -822,6 +984,12 @@ class SQLDecorators:
             None,
             source_conn=conn_id or source_conn,
             sql_file=sql_file,
+            fixed=_with_exec_opts(
+                deferrable=deferrable,
+                durable=durable,
+                poll_interval=poll_interval,
+                cancel_on_kill=cancel_on_kill,
+            ),
             source_table=source_table,
             no_out=True,
         )
@@ -837,6 +1005,11 @@ class SQLDecorators:
         dry_run: bool = False,
         update_where: str | None = None,
         source_table: 'Table | Sequence[Table] | None' = None,
+        *,
+        deferrable: bool = False,
+        durable: bool = True,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
         **template_vars: object,
     ) -> 'TaskDecorator':
         mode = modes.Merge(
@@ -851,7 +1024,13 @@ class SQLDecorators:
             source_conn=source_conn,
             sql_file=sql_file,
             dry_run=dry_run,
-            fixed={'mode': mode, 'timestamp_column': timestamp_column},
+            fixed=_with_exec_opts(
+                {'mode': mode, 'timestamp_column': timestamp_column},
+                deferrable=deferrable,
+                durable=durable,
+                poll_interval=poll_interval,
+                cancel_on_kill=cancel_on_kill,
+            ),
             source_table=source_table,
         )
 
@@ -864,6 +1043,11 @@ class SQLDecorators:
         sql_file: str | None = None,
         dry_run: bool = False,
         source_table: 'Table | Sequence[Table] | None' = None,
+        *,
+        deferrable: bool = False,
+        durable: bool = True,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
         **template_vars: object,
     ) -> 'TaskDecorator':
         if (mode := _ops._IF_EXISTS_MODES.get(if_exists)) is None:
@@ -877,7 +1061,13 @@ class SQLDecorators:
             source_conn=source_conn,
             sql_file=sql_file,
             dry_run=dry_run,
-            fixed={'mode': mode, 'timestamp_column': timestamp_column},
+            fixed=_with_exec_opts(
+                {'mode': mode, 'timestamp_column': timestamp_column},
+                deferrable=deferrable,
+                durable=durable,
+                poll_interval=poll_interval,
+                cancel_on_kill=cancel_on_kill,
+            ),
             source_table=source_table,
         )
 
