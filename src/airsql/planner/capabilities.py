@@ -41,7 +41,7 @@ _READ_ONLY_RELATIONS = frozenset({'external_table', 'foreign_table'})
 _GENERIC_KV_RE = re.compile(
     r'(?P<keyq>["\']?)'
     r'(?<![A-Za-z0-9_-])'
-    r'(?P<key>[A-Za-z0-9_-]{1,128})'
+    r'(?P<key>[A-Za-z0-9_-]++)'
     r'(?P=keyq)'
     r'\s*(?P<sep>[:=])\s*'
     r'(?:(?:Bearer|Basic)\s+)?'
@@ -61,22 +61,20 @@ _AUTH_HEADER_RE = re.compile(
     r'(?![A-Za-z0-9_-])'
     r'(?P=keyq)'
     r'\s*(?P<sep>[:=])\s*'
-    r'(?:(?P<scheme>[A-Za-z][A-Za-z0-9._-]*)\s+)?'
     r'(?P<value>"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\r\n;]+)',
     re.IGNORECASE,
 )
-_PEM_BLOCK_RE = re.compile(
-    r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?'
-    r'-----END [A-Z0-9 ]*PRIVATE KEY-----',
-    re.DOTALL,
-)
-_PEM_OPEN_RE = re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*', re.DOTALL)
+_PEM_BEGIN_RE = re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----')
+_PEM_END_RE = re.compile(r'-----END [A-Z0-9 ]*PRIVATE KEY-----')
 _BEARER_RE = re.compile(r'(?i)\bBearer\s+\S+')
 _URI_CREDENTIALS_RE = re.compile(
     r'(?<![A-Za-z0-9+.\-])([A-Za-z][A-Za-z0-9+.\-]*+://)[^/\s?#]+@'
 )
 _SCHEMELESS_CREDENTIALS_RE = re.compile(
-    r'(?:^|(?<=[\s,;(\[{"\']))[^\s:@/]+:[^\s/?#]+@(?=[A-Za-z0-9.-])'
+    r'(?:^|(?<=[\s,;(\[{"\']))'
+    r'[^\s:@/,;(\[{"\']++:'
+    r'[^\s/?#,;(\[{"\']+@'
+    r'(?=[A-Za-z0-9.-])'
 )
 
 
@@ -240,11 +238,26 @@ def _has_secret_kv(text: str) -> bool:
     )
 
 
+def _redact_pem_blocks(text: str) -> str:
+    out: list[str] = []
+    pos = 0
+    while (start := _PEM_BEGIN_RE.search(text, pos)) is not None:
+        out.extend((text[pos : start.start()], '[REDACTED]'))
+        end = _PEM_END_RE.search(text, start.end())
+        if end is None:
+            return ''.join(out)
+        pos = end.end()
+    if not out:
+        return text
+    out.append(text[pos:])
+    return ''.join(out)
+
+
 def _contains_secret(text: str) -> bool:
     return bool(
         _URI_CREDENTIALS_RE.search(text)
         or _SCHEMELESS_CREDENTIALS_RE.search(text)
-        or _PEM_OPEN_RE.search(text)
+        or _PEM_BEGIN_RE.search(text)
         or _BEARER_RE.search(text)
         or _AUTH_HEADER_RE.search(text)
         or _has_secret_kv(text)
@@ -257,8 +270,7 @@ def redact_secrets(text: str) -> str:
     URI credential redaction intentionally stops before ``?`` and ``#`` so
     query strings and fragments are not redacted.
     """
-    redacted = _PEM_BLOCK_RE.sub('[REDACTED]', text)
-    redacted = _PEM_OPEN_RE.sub('[REDACTED]', redacted)
+    redacted = _redact_pem_blocks(text)
     redacted = _AUTH_HEADER_RE.sub(_redact_key_value, redacted)
     redacted = _GENERIC_KV_RE.sub(_redact_kv_if_secret, redacted)
     redacted = _BEARER_RE.sub('Bearer [REDACTED]', redacted)
