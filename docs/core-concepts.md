@@ -532,6 +532,48 @@ get_sql_definition(op) is op.definition  # True
 inspect_static(op).sql_status  # 'static'
 ```
 
+## Cross-Engine Planning, Dialect Guard, and Pushdown
+
+AirSQL builds an offline cross-engine execution plan on top of the logical definition when you bind named `sources={...}` and specify an explicit `execution_engine` (along with optional `authored_dialect` and `execution_dialect` overrides):
+
+- **Dialect translation guard:** When `authored_dialect` and `execution_dialect` match, SQL is preserved verbatim without importing `sqlglot`. Cross-dialect translations are fail-closed and refused unless equivalence is proven across the 7 semantic divergence categories (`integer_division`, `decimal_precision`, `timezone`, `null_ordering`, `text_comparison`, `cast`, and `json`), plus `dialect_syntax` and `unproven_construct` for structural or unsupported features.
+- **Projection pruning and safe predicate pushdown:** Over known schemas, required columns are retained across every referenced clause, while predicates are never pushed onto the nullable side of outer joins or across clause barriers (such as `GROUP BY`, `HAVING`, `LIMIT`, `DISTINCT`, `QUALIFY`, aggregates, windows, or set operations).
+- **Offline explain and fail-closed defaults:** `.operator.explain(sql=...)` and `plan_execution(...)` perform zero network I/O and no Airflow connection lookups, keep `allow_callable=False` by default so user callables are never executed, and apply `default_cross_engine_policy()` (fail-closed, with no implicit pandas or local fallback). Every plan carries an `ExecutionPlanFingerprint` (`#86`), and `to_dict()`/`explain()` redact secrets via `redact_secrets`.
+- **Opt-in remote cost estimation:** Offline planning never runs remote dry runs (`remote_cost_estimated=False`). Attach provider-supplied estimates separately with `estimate_plan_cost` and a `RemoteCostEstimator` implementation.
+
+```python
+from airsql import Table, sql
+
+orders = Table(conn_id='pg_default', table_name='raw.orders', db_type='postgres')
+out = Table(
+    conn_id='bq_default',
+    table_name='ds.summary',
+    project='my-project',
+    location='us-central1',
+    db_type='bigquery',
+)
+
+
+@sql.query(
+    output_table=out,
+    source_conn='pg_default',
+    sources={'orders': orders},
+    execution_engine='bigquery',
+    authored_dialect='postgres',
+    execution_dialect='bigquery',
+)
+def build_summary():
+    return 'SELECT order_id, amount FROM orders'
+
+
+plan = build_summary().operator.explain(
+    sql="SELECT order_id, amount FROM orders WHERE status = 'paid'"
+)
+assert plan.is_allowed is False  # fail-closed default policy denies unapproved movement
+```
+
+See the [Planner API Reference](reference/planner.md) for the full API, policy options, and pushdown rules.
+
 ## Decorators vs Direct Operators
 
 AirSQL provides two ways to create operators:

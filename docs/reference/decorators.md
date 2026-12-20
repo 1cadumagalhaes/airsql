@@ -9,6 +9,8 @@ The `sql` object provides decorator methods for SQL operations.
 
 All `@sql.*` SQL decorators are TaskFlow-backed: calling a decorated function returns an Airflow `XComArg` wrapping the AirSQL operator (use `.operator` to inspect the wrapped operator), and the decorated callable or `sql_file` is evaluated lazily once per task attempt at runtime, never during DAG parsing. See the [Migration Notes](../core-concepts.md#migration-notes) for the return-type and evaluation-time changes.
 
+All 13 SQL decorators (`query`, `append`, `replace`, `truncate`, `merge`, `delete_insert`, `ddl`, `dataframe`, `records`, `scalar`, `check`, `extract_and_load`, and `extract_and_merge`) also accept keyword-only cross-engine planning parameters: `sources`, `execution_engine`, `authored_dialect`, and `execution_dialect`. Call `.operator.explain(sql=...)` to inspect the offline execution plan without network access or Airflow connection lookups (`allow_callable` defaults to `False`, so user SQL callables are never executed during offline planning unless you explicitly opt in). Automatic SQL analysis and planning accept single `SELECT` or set-operation statements; explicit `@sql.ddl` execution stays native. See the [Planner API Reference](planner.md) for details.
+
 ## sql.dataframe
 
 ::: airsql.decorators.SQLDecorators.dataframe

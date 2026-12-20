@@ -2221,6 +2221,51 @@ def _expect_missing_extra(call: Callable[[], object], extra: str, label: str) ->
         raise AssertionError(f'{label} did not raise MissingExtraError')
 
 
+def _verify_planner_missing_extra(profile: str) -> None:
+    """Prove the planner degrades cleanly when the analysis extra is absent."""
+    from airsql import Table  # noqa: PLC0415
+    from airsql.planner.cross_engine import (  # noqa: PLC0415
+        CrossEnginePlanRequest,
+        plan_cross_engine_sql,
+    )
+    from airsql.planner.dialect import guard_dialect_translation  # noqa: PLC0415
+    from airsql.planner.pushdown import optimize_query_pushdown  # noqa: PLC0415
+
+    orders = Table(conn_id='pg', table_name='public.orders', db_type='postgres')
+    native = guard_dialect_translation(
+        'SELECT 1/2', authored_dialect='postgres', execution_dialect='postgres'
+    )
+    _assert_condition(
+        native.preserved_verbatim is True,
+        f'{profile}: same-dialect guard needs sqlglot: {native.status!r}',
+    )
+    _expect_missing_extra(
+        lambda: guard_dialect_translation(
+            'SELECT 1/2', authored_dialect='postgres', execution_dialect='bigquery'
+        ),
+        'analysis',
+        f'{profile}: guard_dialect_translation (cross-dialect)',
+    )
+    _expect_missing_extra(
+        lambda: optimize_query_pushdown(
+            'SELECT id FROM public.orders', dialect='postgres'
+        ),
+        'analysis',
+        f'{profile}: optimize_query_pushdown',
+    )
+    _expect_missing_extra(
+        lambda: plan_cross_engine_sql(
+            CrossEnginePlanRequest(
+                sql='SELECT orders.id FROM orders',
+                sources={'orders': orders},
+                execution_engine='bigquery',
+            )
+        ),
+        'analysis',
+        f'{profile}: plan_cross_engine_sql',
+    )
+
+
 def _verify_absent_extra_entrypoints(profile: str) -> None:
     """Exercise real AirSQL runtime entry points for every absent extra."""
     _, absent = _BOUNDARY_EXPECTATIONS[profile]
@@ -2269,6 +2314,7 @@ def _verify_absent_extra_entrypoints(profile: str) -> None:
             'analysis',
             f'{profile}: analyze_sql',
         )
+        _verify_planner_missing_extra(profile)
 
 
 def _assert_no_sqlglot_types(value: object) -> None:
@@ -2292,6 +2338,14 @@ def _verify_sqlglot_lazy_import() -> None:
         'import sys, airsql; '
         "assert 'sqlglot' not in sys.modules; "
         'import airsql.analysis; '
+        "assert 'sqlglot' not in sys.modules; "
+        'import airsql.planner, airsql.planner.dialect, airsql.planner.pushdown, '
+        'airsql.planner.cross_engine; '
+        "assert 'sqlglot' not in sys.modules; "
+        'from airsql.planner.dialect import guard_dialect_translation; '
+        "native = guard_dialect_translation('SELECT 1/2', "
+        "authored_dialect='postgres', execution_dialect='postgres'); "
+        'assert native.preserved_verbatim is True; '
         "assert 'sqlglot' not in sys.modules; "
         "sys.stdout.write('SQLGLOT_LAZY_OK')"
     )
@@ -2370,6 +2424,148 @@ def _verify_sql_analysis_smoke() -> None:
     )
 
 
+def _verify_planner_smoke() -> None:
+    from airflow.sdk import DAG  # noqa: PLC0415
+
+    from airsql import Table, sql  # noqa: PLC0415
+    from airsql.planner.cross_engine import CrossEnginePlanError  # noqa: PLC0415
+    from airsql.planner.dialect import (  # noqa: PLC0415
+        DialectCategory,
+        TranslationStatus,
+        guard_dialect_translation,
+    )
+    from airsql.planner.pushdown import (  # noqa: PLC0415
+        PushdownRejectionCode,
+        TableStatistics,
+        optimize_query_pushdown,
+    )
+
+    native = guard_dialect_translation(
+        'SELECT 1/2', authored_dialect='postgres', execution_dialect='postgres'
+    )
+    _assert_condition(
+        native.status is TranslationStatus.PRESERVED_NATIVE
+        and native.preserved_verbatim is True,
+        f'planner: same-dialect guard rewrote SQL: {native.status!r}',
+    )
+    refused = guard_dialect_translation(
+        'SELECT 1/2', authored_dialect='postgres', execution_dialect='bigquery'
+    )
+    categories = {divergence.category for divergence in refused.divergences}
+    _assert_condition(
+        refused.status is TranslationStatus.REFUSED
+        and DialectCategory.INTEGER_DIVISION in categories,
+        f'planner: cross-dialect integer division not refused: {refused.status!r}',
+    )
+
+    join_sql = (
+        'SELECT o.id, u.email FROM public.orders o LEFT JOIN public.users u '
+        "ON o.user_id = u.id WHERE o.status = 'paid' AND u.email = 'a'"
+    )
+    schema: SchemaCatalogInput = {
+        'public.orders': ('id', 'user_id', 'status', 'amount', 'note'),
+        'public.users': ('id', 'email', 'name'),
+    }
+    pushdown = optimize_query_pushdown(
+        join_sql,
+        dialect='postgres',
+        schema=schema,
+        source_stats={
+            'public.orders': TableStatistics(total_bytes=1024),
+            'public.users': TableStatistics(total_bytes=512),
+        },
+    )
+    decisions = pushdown.predicate_decisions
+    _assert_condition(
+        any(decision.pushed and decision.target_alias == 'o' for decision in decisions),
+        f'planner: preserved-side predicate was not pushed: {decisions!r}',
+    )
+    _assert_condition(
+        any(
+            not decision.pushed
+            and decision.rejection_code
+            is PushdownRejectionCode.NULLABLE_OUTER_JOIN_SIDE
+            for decision in decisions
+        ),
+        f'planner: nullable-side predicate was not retained: {decisions!r}',
+    )
+    _assert_condition(
+        pushdown.metrics.total_pruned_columns > 0
+        and (pushdown.metrics.estimated_bytes_avoided or 0) > 0,
+        f'planner: pushdown metrics not positive: {pushdown.metrics.to_dict()!r}',
+    )
+    pushdown_payload = pushdown.to_dict()
+    json.dumps(pushdown_payload)
+    _assert_no_sqlglot_types(pushdown_payload)
+
+    pg_source = Table(
+        conn_id='compat_pg', table_name='public.orders', db_type='postgres'
+    )
+    bq_source = Table(
+        conn_id='compat_bq',
+        table_name='ds.users',
+        project='compat',
+        location='us-central1',
+        db_type='bigquery',
+    )
+    bq_destination = Table(
+        conn_id='compat_bq',
+        table_name='ds.compat_out',
+        project='compat',
+        location='us-central1',
+        db_type='bigquery',
+    )
+    cross_sql = (
+        'SELECT pg_orders.id, bq_users.email FROM pg_orders '
+        'JOIN bq_users ON pg_orders.id = bq_users.id'
+    )
+    with DAG(
+        'compat_planner_smoke',
+        schedule=None,
+        start_date=datetime(2026, 1, 1, tzinfo=UTC),
+    ):
+
+        @sql.query(
+            output_table=bq_destination,
+            sources={'pg_orders': pg_source, 'bq_users': bq_source},
+            execution_engine='bigquery',
+        )
+        def compat_cross_engine() -> str:
+            return cross_sql
+
+        task = compat_cross_engine()
+
+    operator = cast('Any', getattr(task, 'operator', None))
+    _assert_condition(
+        operator is not None, 'planner: @sql.query task exposed no operator'
+    )
+    plan = operator.explain(sql=cross_sql)
+    _assert_condition(
+        plan.is_allowed is False,
+        f'planner: default policy did not fail closed: {plan.explain()}',
+    )
+    _assert_condition(
+        plan.remote_facts_used is False and plan.remote_cost_estimated is False,
+        f'planner: offline plan used remote facts: {plan.explain()}',
+    )
+    _assert_condition(
+        bool(plan.fingerprint.digest),
+        'planner: cross-engine plan fingerprint digest is empty',
+    )
+    plan_payload = plan.to_dict()
+    json.dumps(plan_payload)
+    _assert_no_sqlglot_types(plan_payload)
+    try:
+        operator.explain()
+    except CrossEnginePlanError:
+        pass
+    else:
+        raise AssertionError(
+            'planner: explain() without sql= executed the callable despite '
+            'allow_callable=False'
+        )
+
+
 def _verify_default_sqlglot_boundary() -> None:
     if _module_missing('pytest'):
         _assert_condition(
@@ -2383,8 +2579,10 @@ def _verify_default_sqlglot_boundary() -> None:
             'analysis',
             'default: analyze_sql',
         )
+        _verify_planner_missing_extra('default')
     else:
         _verify_sql_analysis_smoke()
+        _verify_planner_smoke()
 
 
 def _check_optional_extras_boundaries(profile: str) -> str:
@@ -2396,6 +2594,7 @@ def _check_optional_extras_boundaries(profile: str) -> str:
     present, absent = _BOUNDARY_EXPECTATIONS[profile]
     if 'sqlglot' in present:
         _verify_sql_analysis_smoke()
+        _verify_planner_smoke()
     elif profile == 'default':
         _verify_default_sqlglot_boundary()
     return (
