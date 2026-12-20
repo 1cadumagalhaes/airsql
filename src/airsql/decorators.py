@@ -492,7 +492,8 @@ class _SQLExportDecoratedOperator(_SQLCallableMixin, _ops._SQLExportOperator):
     def execute(self, context: 'Context') -> Any:  # noqa: ANN401
         """Materialize SQL, render ``sql`` and ``path``, then run export."""
         ctx = cast('Mapping[str, Any]', context)
-        if not self._fields_rendered:
+        fields_rendered = self._fields_rendered
+        if not fields_rendered:
             self.render_template_fields(ctx)
         raw_sql, file_vars, bound_args = self._materialize_sql(ctx)
         rctx = _render_context(
@@ -500,7 +501,8 @@ class _SQLExportDecoratedOperator(_SQLCallableMixin, _ops._SQLExportOperator):
         )
         render_fn = _ops._make_renderer(self, rctx, self._jinja_env)
         self.sql = cast('str', _ops._rv(raw_sql, render_fn))
-        self.path = _ops._render_storage_path(self.path, render_fn)
+        if not fields_rendered or _ops._contains_jinja_template(self.path):
+            self.path = _ops._render_storage_path(self.path, render_fn)
         return _ops._SQLExportOperator.execute(self, context)
 
 
@@ -517,14 +519,22 @@ class _SQLLoadDecoratedOperator(DecoratedOperator, _ops._SQLLoadOperator):
         python_callable: _Fn,
         op_args: Sequence[Any] | None = None,
         op_kwargs: Mapping[str, Any] | None = None,
+        path: Any = None,  # noqa: ANN401
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         args = tuple(op_args or ())
         call_kwargs = dict(op_kwargs or {})
+        kwargs_to_upstream: dict[str, Any] = {
+            'op_args': args,
+            'op_kwargs': call_kwargs,
+        }
+        if path is not None:
+            kwargs_to_upstream['path'] = path
         super().__init__(
             python_callable=python_callable,
             op_args=args,
             op_kwargs=call_kwargs,
+            kwargs_to_upstream=kwargs_to_upstream,
             _sql_provider=CallableSQL.from_callable(python_callable),
             **kwargs,
         )
@@ -1289,12 +1299,15 @@ class SQLDecorators:
         Pass ``path`` directly (URI, glob, sequence of paths,
         :class:`airflow.sdk.ObjectStoragePath`, export reference dict, or XCom
         argument), or omit ``path`` and return the source from the decorated
-        function.
+        function. When ``path`` is provided explicitly on the decorator, the
+        decorated function body is not invoked (consistent with ``sql_file=``
+        on SQL decorators).
 
         Args:
             output_table: Target :class:`airsql.Table` to load into.
             path: Optional Parquet source path, sequence of paths, export
-                reference mapping, or ``XComArg``. When omitted, the decorated
+                reference mapping, or ``XComArg``. When provided, the decorated
+                function body is not invoked; when omitted, the decorated
                 function is called once per attempt to produce it.
             if_exists: Target write behavior (``'append'``, ``'replace'``,
                 ``'truncate'``, or ``'fail'``).

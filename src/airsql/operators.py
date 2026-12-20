@@ -3141,7 +3141,10 @@ def _contains_dynamic_load_source(value: object) -> bool:
 
 def _render_storage_path(value: object, render_fn: Callable[[str], str]) -> Any:  # noqa: ANN401
     if isinstance(value, ObjectStoragePath):
-        rendered_uri = render_fn(value.as_uri())
+        raw_uri = value.as_uri()
+        rendered_uri = render_fn(raw_uri)
+        if rendered_uri == raw_uri:
+            return value
         opts = {
             k: v for k, v in (value.storage_options or {}).items() if k != 'conn_id'
         }
@@ -3390,8 +3393,16 @@ class _SQLLoadOperator(BaseOperator):
         self.maximum_bytes_billed = maximum_bytes_billed
         self.template_vars: dict[str, Any] = dict(template_vars or {})
         self.dynamic_params = _attach_dyn(self, extra, dynamic_params)
-        self.op_args: tuple[Any, ...] = tuple(op_args or ())
-        self.op_kwargs: dict[str, Any] = dict(op_kwargs or {})
+        self.op_args: tuple[Any, ...] = (
+            tuple(op_args)
+            if op_args is not None
+            else tuple(getattr(self, 'op_args', ()))
+        )
+        self.op_kwargs: dict[str, Any] = (
+            dict(op_kwargs)
+            if op_kwargs is not None
+            else dict(getattr(self, 'op_kwargs', {}))
+        )
         self.last_summary: modes.OperationSummary | None = None
         self.definition = SQLTransformationDefinition(
             operation='load',
