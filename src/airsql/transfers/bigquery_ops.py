@@ -8,9 +8,10 @@ import logging
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
-from airflow.sdk import Asset, BaseOperator, XComArg
+from airflow.sdk import Asset, BaseOperator, ObjectStoragePath, XComArg
 from airflow.sdk.exceptions import AirflowException, AirflowTaskTimeout
 
 from airsql import enums
@@ -29,6 +30,15 @@ from airsql._recovery import (
     resolve_timeout_seconds,
 )
 from airsql.modes import OperationSummary
+from airsql.storage import (
+    expand_storage_paths,
+    has_custom_attached_fs,
+    is_gcs_path,
+    open_read,
+    parse_storage_path,
+    to_asset_uri,
+    to_gcs_uri,
+)
 from airsql.table import Table, build_asset_uri
 
 if TYPE_CHECKING:
@@ -41,6 +51,7 @@ if TYPE_CHECKING:
     from google.cloud import bigquery
 
     from airsql._recovery import ExternalJobState, ReconciledJob, RecoveryPhase
+    from airsql.storage import StoragePathLike
 else:
     BigQueryHook: Any = None
 
@@ -150,16 +161,148 @@ def _extract_int(source: Mapping[str, Any] | None, key: str, default: int = 0) -
     return default
 
 
+def _fingerprint_source_uri(uri: str | ObjectStoragePath) -> str:
+    if (
+        isinstance(uri, str)
+        and uri.startswith('gs://')
+        and '@' not in uri.split('/', 3)[2]
+    ):
+        return uri
+    if isinstance(uri, ObjectStoragePath) or '://' in uri:
+        return to_asset_uri(parse_storage_path(uri)[0])
+    return uri
+
+
+def _has_jinja_template(item: str | ObjectStoragePath) -> bool:
+    text = item if isinstance(item, str) else item.as_uri()
+    return '{{' in text or '{%' in text
+
+
 def _fingerprint_load_input(
     records: list[dict[str, Any]] | None,
-    source_uris: Sequence[str] | None,
+    source_uris: Sequence[str | ObjectStoragePath] | None,
 ) -> tuple[str, Any]:
     if records is None:
-        return ('uris', tuple(source_uris or ()))
+        return ('uris', tuple(_fingerprint_source_uri(u) for u in (source_uris or ())))
     payload = json.dumps(
         records, sort_keys=True, separators=(',', ':'), default=str
     ).encode('utf-8')
     return ('records_sha256', hashlib.sha256(payload).hexdigest())
+
+
+def _normalize_bq_source_paths(
+    source_paths: StoragePathLike | Sequence[StoragePathLike],
+) -> list[str | ObjectStoragePath]:
+    raw_items: list[StoragePathLike] = (
+        [source_paths]
+        if isinstance(source_paths, (str, Path, ObjectStoragePath))
+        else list(source_paths)
+    )
+    normalized: list[str | ObjectStoragePath] = []
+    for item in raw_items:
+        if isinstance(item, str) and not item.strip():
+            raise ValueError('source_paths must not contain empty values')
+        parse_storage_path(item)
+        normalized.append(str(item) if isinstance(item, Path) else item)
+    return normalized
+
+
+def _resolve_bq_load_sources(
+    records: object,
+    source_uris: ObjectStoragePath | Sequence[str | ObjectStoragePath] | None,
+    source_paths: StoragePathLike | Sequence[StoragePathLike] | None,
+) -> tuple[list[str | ObjectStoragePath] | None, bool]:
+    if isinstance(source_uris, str):
+        raise TypeError('source_uris must be a sequence of URIs, not a string')
+    if source_uris is not None and source_paths is not None:
+        raise ValueError('Provide exactly one of records, source_uris, or source_paths')
+    if source_paths is not None:
+        norm_paths = _normalize_bq_source_paths(source_paths)
+        if sum((records is not None, bool(norm_paths))) != 1:
+            raise ValueError(
+                'Provide exactly one of records, source_uris, or source_paths'
+            )
+        return (norm_paths, True)
+    if source_uris is not None:
+        uris = (
+            [source_uris]
+            if isinstance(source_uris, ObjectStoragePath)
+            else list(source_uris)
+        )
+        for item in uris:
+            if isinstance(item, ObjectStoragePath):
+                parse_storage_path(item)
+        if sum((records is not None, bool(uris))) != 1:
+            raise ValueError(
+                'Provide exactly one of records, source_uris, or source_paths'
+            )
+        return (uris, False)
+    if records is None:
+        raise ValueError('Provide exactly one of records, source_uris, or source_paths')
+    return (None, False)
+
+
+def _is_native_gcs_source(
+    item: str | ObjectStoragePath,
+    *,
+    from_source_paths: bool,
+    storage_conn_id: str | None,
+    gcp_conn_id: str,
+) -> tuple[bool, str | None]:
+    if isinstance(item, ObjectStoragePath):
+        eff_conn = item.conn_id or storage_conn_id or gcp_conn_id
+        if (
+            is_gcs_path(item)
+            and item.bucket
+            and item.key
+            and not has_custom_attached_fs(item, conn_id=eff_conn)
+        ):
+            return (True, to_gcs_uri(item))
+        return (False, None)
+    if '://' not in item:
+        return (not from_source_paths, item if not from_source_paths else None)
+    parsed, embedded_conn = parse_storage_path(item)
+    eff_conn = embedded_conn or storage_conn_id or gcp_conn_id
+    if (
+        is_gcs_path(parsed)
+        and parsed.bucket
+        and parsed.key
+        and not has_custom_attached_fs(parsed, conn_id=eff_conn)
+    ):
+        if item.startswith('gs://') and embedded_conn is None:
+            return (True, item)
+        return (True, to_gcs_uri(parsed))
+    return (False, None)
+
+
+def _classify_bq_sources(
+    items: Sequence[str | ObjectStoragePath],
+    *,
+    from_source_paths: bool,
+    storage_conn_id: str | None,
+    gcp_conn_id: str,
+) -> tuple[bool, list[str]]:
+    native_uris: list[str] = []
+    has_native = False
+    has_streamed = False
+    for item in items:
+        is_native, norm_uri = _is_native_gcs_source(
+            item,
+            from_source_paths=from_source_paths,
+            storage_conn_id=storage_conn_id,
+            gcp_conn_id=gcp_conn_id,
+        )
+        if is_native and norm_uri is not None:
+            has_native = True
+            native_uris.append(norm_uri)
+        else:
+            has_streamed = True
+    if has_native and has_streamed:
+        raise ValueError(
+            'Cannot mix native GCS URIs with non-GCS ObjectStoragePath sources '
+            'in one BigQuery load'
+        )
+    return (has_native, native_uris)
 
 
 def _extract_table_id(table: Table | str) -> str:
@@ -1143,7 +1286,11 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
         *,
         destination_table: Table | str,
         records: Sequence[Mapping[str, Any]] | XComArg | str | None = None,
-        source_uris: Sequence[str] | None = None,
+        source_uris: ObjectStoragePath
+        | Sequence[str | ObjectStoragePath]
+        | None = None,
+        source_paths: StoragePathLike | Sequence[StoragePathLike] | None = None,
+        storage_conn_id: str | None = None,
         source_format: str = 'NEWLINE_DELIMITED_JSON',
         gcp_conn_id: str | None = None,
         write_disposition: str = 'WRITE_TRUNCATE',
@@ -1162,16 +1309,22 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
         job_timeout_ms: int | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
-        if isinstance(source_uris, str):
-            raise TypeError('source_uris must be a sequence of URIs, not a string')
-        if (records is not None) == bool(source_uris):
-            raise ValueError('Provide exactly one of records or source_uris')
+        uris, from_source_paths = _resolve_bq_load_sources(
+            records, source_uris, source_paths
+        )
         is_tbl = isinstance(destination_table, Table)
         conn_id = (
             gcp_conn_id
             if gcp_conn_id is not None
             else (destination_table.conn_id if is_tbl else 'google_cloud_default')
         )
+        if uris and not any(_has_jinja_template(u) for u in uris):
+            _classify_bq_sources(
+                uris,
+                from_source_paths=from_source_paths,
+                storage_conn_id=storage_conn_id,
+                gcp_conn_id=conn_id,
+            )
         if is_tbl:
             location = location if location is not None else destination_table.location
             schema_fields = (
@@ -1206,15 +1359,24 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
         if '' in clusters:
             raise ValueError('cluster_fields cannot contain empty values')
         destination_table_id = _extract_table_id(destination_table)
-        uris = list(source_uris) if source_uris is not None else None
         if emit_asset:
             if uris:
-                kwargs.setdefault('inlets', _dedup_assets([Asset(uri=u) for u in uris]))
+                inferred_inlets = _dedup_assets([
+                    Asset(uri=_fingerprint_source_uri(u))
+                    for u in uris
+                    if not from_source_paths
+                    or isinstance(u, ObjectStoragePath)
+                    or '://' in u
+                ])
+                if inferred_inlets:
+                    kwargs.setdefault('inlets', inferred_inlets)
             kwargs.setdefault('outlets', [_table_asset(destination_table, conn_id)])
         super().__init__(**kwargs)
         self.destination_table_id = destination_table_id
         self.records = records
         self.source_uris = uris
+        self.storage_conn_id = storage_conn_id
+        self._from_source_paths = from_source_paths
         self.source_format = source_format
         self.gcp_conn_id = conn_id
         self.write_disposition = wd
@@ -1236,6 +1398,152 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
 
     def _default_format_used(self) -> str:
         return self.source_format.lower()
+
+    def _compute_load_fingerprint(
+        self,
+        *,
+        dst: str,
+        loc: str | None,
+        load_input: tuple[Any, ...],
+        write_disposition: str | None = None,
+        create_disposition: str | None = None,
+    ) -> str:
+        return compute_operation_fingerprint(
+            'bigquery',
+            'bigquery_load',
+            self.gcp_conn_id,
+            dst,
+            self.source_format,
+            self.write_disposition if write_disposition is None else write_disposition,
+            self.create_disposition
+            if create_disposition is None
+            else create_disposition,
+            loc,
+            self.schema_fields,
+            self.partition_by,
+            self.partition_type,
+            self.cluster_fields,
+            load_input,
+        )
+
+    def _execute_streamed_paths(
+        self,
+        *,
+        context: Context,
+        uris: Sequence[str | ObjectStoragePath],
+        t0: float,
+    ) -> str:
+        expanded = [
+            match
+            for raw_item in uris
+            for match in expand_storage_paths(raw_item, conn_id=self.storage_conn_id)
+        ]
+        if self.deferrable and len(expanded) > 1:
+            raise ValueError(
+                'deferrable=True with multiple non-GCS ObjectStoragePath sources '
+                'is not supported; use a single source or GCS URIs'
+            )
+        hook = self._make_bq_hook(self.location)
+        loc = self.location if self.location is not None else hook.location
+        client = hook.get_client(location=loc)
+        default_project = getattr(client, 'project', None) or hook.project_id
+        dst = _qualify_table_id(self.destination_table_id, default_project)
+        if len(expanded) == 1:
+            path = expanded[0]
+            cfg = _build_load_job_config(
+                source_format=self.source_format,
+                write_disposition=self.write_disposition,
+                create_disposition=self.create_disposition,
+                schema_fields=self.schema_fields,
+                partition_by=self.partition_by,
+                partition_type=self.partition_type,
+                cluster_fields=self.cluster_fields,
+            )
+            fingerprint = self._compute_load_fingerprint(
+                dst=dst,
+                loc=loc,
+                load_input=('uris', (to_asset_uri(path),)),
+            )
+            spec = _JobExecutionSpec(
+                operation='bigquery_load',
+                destination_table_id=dst,
+                fingerprint=fingerprint,
+                rows_input=0,
+                format_used=self.source_format.lower(),
+                started_at=t0,
+            )
+
+            def _submit_single(job_id: str | None) -> Any:  # noqa: ANN401
+                with open_read(path, conn_id=self.storage_conn_id) as stream:
+                    return client.load_table_from_file(
+                        stream,
+                        dst,
+                        job_config=cfg,
+                        location=loc,
+                        **_optional_job_id_kw(job_id),
+                    )
+
+            return self._execute_with_recovery(
+                context=context,
+                client=client,
+                default_project=default_project,
+                location=loc,
+                spec=spec,
+                submit_fn=_submit_single,
+            )
+
+        for idx, path in enumerate(expanded):
+            wd = self.write_disposition if idx == 0 else 'WRITE_APPEND'
+            cd = self.create_disposition if idx == 0 else 'CREATE_IF_NEEDED'
+            file_cfg = _build_load_job_config(
+                source_format=self.source_format,
+                write_disposition=wd,
+                create_disposition=cd,
+                schema_fields=self.schema_fields,
+                partition_by=self.partition_by,
+                partition_type=self.partition_type,
+                cluster_fields=self.cluster_fields,
+            )
+            fingerprint = self._compute_load_fingerprint(
+                dst=dst,
+                loc=loc,
+                load_input=('streamed_file', idx, to_asset_uri(path)),
+                write_disposition=wd,
+                create_disposition=cd,
+            )
+            spec = _JobExecutionSpec(
+                operation='bigquery_load',
+                destination_table_id=dst,
+                fingerprint=fingerprint,
+                rows_input=0,
+                format_used=self.source_format.lower(),
+                started_at=t0,
+                phase_key=f'file_{idx}',
+            )
+
+            def _submit_file(
+                job_id: str | None,
+                _p: ObjectStoragePath = path,
+                _c: bigquery.LoadJobConfig = file_cfg,
+            ) -> Any:  # noqa: ANN401
+                with open_read(_p, conn_id=self.storage_conn_id) as stream:
+                    return client.load_table_from_file(
+                        stream,
+                        dst,
+                        job_config=_c,
+                        location=loc,
+                        **_optional_job_id_kw(job_id),
+                    )
+
+            self._execute_with_recovery(
+                context=context,
+                client=client,
+                default_project=default_project,
+                location=loc,
+                spec=spec,
+                submit_fn=_submit_file,
+            )
+        return dst
 
     def execute(self, context: Context) -> str:
         """Load JSON records or GCS URIs into BigQuery."""
@@ -1259,6 +1567,20 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
             return self.destination_table_id
 
         t0 = time.monotonic()
+        raw_uris = list(self.source_uris or ())
+        native_uris: list[str] = []
+        if records is None and raw_uris:
+            is_native_gcs, native_uris = _classify_bq_sources(
+                raw_uris,
+                from_source_paths=self._from_source_paths,
+                storage_conn_id=self.storage_conn_id,
+                gcp_conn_id=self.gcp_conn_id,
+            )
+            if not is_native_gcs:
+                return self._execute_streamed_paths(
+                    context=context, uris=raw_uris, t0=t0
+                )
+
         hook = self._make_bq_hook(self.location)
         loc = self.location if self.location is not None else hook.location
         client = hook.get_client(location=loc)
@@ -1273,20 +1595,10 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
             partition_type=self.partition_type,
             cluster_fields=self.cluster_fields,
         )
-        fingerprint = compute_operation_fingerprint(
-            'bigquery',
-            'bigquery_load',
-            self.gcp_conn_id,
-            dst,
-            self.source_format,
-            self.write_disposition,
-            self.create_disposition,
-            loc,
-            self.schema_fields,
-            self.partition_by,
-            self.partition_type,
-            self.cluster_fields,
-            _fingerprint_load_input(records, self.source_uris),
+        fingerprint = self._compute_load_fingerprint(
+            dst=dst,
+            loc=loc,
+            load_input=_fingerprint_load_input(records, native_uris),
         )
         spec = _JobExecutionSpec(
             operation='bigquery_load',
@@ -1296,7 +1608,6 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
             format_used=self.source_format.lower(),
             started_at=t0,
         )
-        uris = list(self.source_uris or ())
 
         def _submit(job_id: str | None) -> Any:  # noqa: ANN401
             if records is not None:
@@ -1308,7 +1619,7 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
                     **_optional_job_id_kw(job_id),
                 )
             return client.load_table_from_uri(
-                uris,
+                native_uris,
                 dst,
                 job_config=cfg,
                 location=loc,

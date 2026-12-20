@@ -26,8 +26,10 @@ import_data = GCSToPostgresOperator(
 | Parâmetro | Tipo | Obrigatório | Descrição |
 |-----------|------|-------------|-----------|
 | `target_table_name` | `str` | Sim | Tabela PostgreSQL (`schema.table`) |
-| `bucket_name` | `str` | Sim | Nome do bucket GCS |
-| `object_name` | `str` | Sim | Caminho do objeto no GCS |
+| `bucket_name` | `str \| None` | Não* | Nome do bucket GCS (interface legada para GCS; mutuamente exclusivo com `source_path`) |
+| `object_name` | `str \| Sequence[str] \| None` | Não* | Caminho(s) do(s) objeto(s) no GCS (interface legada para GCS; mutuamente exclusivo com `source_path`) |
+| `source_path` | `ObjectStoragePath \| str \| Path \| Sequence[...]` | Não* | Caminho(s) portátil(is) de origem (com suporte a templates Jinja; mutuamente exclusivo com `bucket_name`/`object_name`) |
+| `storage_conn_id` | `str \| None` | Não | ID de conexão do Airflow resolvido em runtime para `source_path` quando não estiver embutido no caminho |
 | `postgres_conn_id` | `str` | Sim | ID da conexão PostgreSQL |
 | `gcp_conn_id` | `str` | Não | ID da conexão GCP |
 | `conflict_columns` | `Sequence[str]` | Não | Colunas para resolução de conflito em upsert |
@@ -51,6 +53,61 @@ import_data = GCSToPostgresOperator(
 | `batch_size` | `int` | Não | Linhas lidas e carregadas por lote (padrão: `50000`) |
 | `emit_asset` | `bool` | Não | Emitir `inlets`/`outlets` de `Asset` do Airflow (padrão: `True`) |
 | `dry_run` | `bool` | Não | Simular sem gravar (padrão: `False`) |
+
+*Informe `source_path` ou ambos `bucket_name` e `object_name`.
+
+## Caminhos Portáteis com `ObjectStoragePath`
+
+O `airsql.File` continua reservado para templates SQL, enquanto `airflow.sdk.ObjectStoragePath` é a fronteira portátil para E/S de arquivos nas transferências. Use `source_path` para ler de sistemas locais, S3, Azure, memória ou GCS com uma única interface. Os parâmetros legados `bucket_name`/`object_name` continuam totalmente suportados para GCS.
+
+### Exemplos
+
+```python
+from airflow.sdk import ObjectStoragePath
+from airsql.transfers import GCSToPostgresOperator
+
+# Sistema de arquivos local
+local_load = GCSToPostgresOperator(
+    task_id='local_to_pg',
+    source_path=ObjectStoragePath('file:///data/exports/users.parquet'),
+    target_table_name='staging.users',
+    postgres_conn_id='postgres_default',
+)
+
+# S3 com conn_id do Airflow e template Jinja (resolvido em runtime)
+s3_load = GCSToPostgresOperator(
+    task_id='s3_to_pg',
+    source_path='s3://analytics-bucket/exports/{{ ds }}/events.jsonl',
+    storage_conn_id='aws_default',
+    target_table_name='staging.events',
+    postgres_conn_id='postgres_default',
+)
+
+# GCS (mantém GCSHook nativo quando nenhum filesystem fsspec customizado está anexado)
+gcs_load = GCSToPostgresOperator(
+    task_id='gcs_to_pg_path',
+    source_path=ObjectStoragePath('gs://data-bucket/exports/users.csv'),
+    gcp_conn_id='google_cloud_default',
+    target_table_name='staging.users',
+    postgres_conn_id='postgres_default',
+)
+```
+
+### Esquemas de URI Suportados e Extras de Provedor
+
+| Esquema(s) | Provedor e Filesystem | Instalação / Extra |
+|------------|-----------------------|--------------------|
+| `file` | `fsspec` embutido (`LocalFileSystem`) | Nenhum provedor cloud extra necessário |
+| `gs`, `gcs` | `apache-airflow-providers-google` + `gcsfs` | `uv add "airsql[google]"` (ou `pip install "airsql[google]"`) — hook nativo GCS e carga nativa por URI no BigQuery |
+| `s3`, `s3a` | `apache-airflow-providers-amazon` + `s3fs` | `uv add apache-airflow-providers-amazon s3fs` (ou `pip install "apache-airflow-providers-amazon[s3fs]"`) |
+| `abfs`, `abfss`, `wasb`, `wasbs`, `az` | `apache-airflow-providers-microsoft-azure` + `adlfs` | `uv add apache-airflow-providers-microsoft-azure adlfs` (ou `pip install "apache-airflow-providers-microsoft-azure" adlfs`) |
+| `memory` | `fsspec` embutido (`MemoryFileSystem`) | Registrar via `airflow.sdk.io.attach('memory', fs=MemoryFileSystem())` |
+
+!!! note "Resolução lazy, provedores ausentes e inferência de Asset"
+    - **Laziness no parse da DAG**: o AirSQL remove prefixos `conn_id@` em tempo de parse da DAG e resolve conexões e filesystems de nuvem apenas em runtime.
+    - **`MissingStorageProviderError`**: quando o pacote do provedor ou filesystem não está instalado em runtime, o AirSQL lança `MissingStorageProviderError` (subclasse de `ImportError`) com o comando exato de instalação.
+    - **Caminho nativo GCS**: cargas `gs://`/`gcs://` de um único bucket e uma única conexão efetiva preservam o `GCSHook` nativo sempre que não houver filesystem `fsspec` customizado nem opções extras de armazenamento anexadas.
+    - **`Asset` inlets automáticos**: strings sem esquema, relativas ou apenas com template (sem `://`) ignoram a inferência automática de `Asset` no parse da DAG para evitar resolver o diretório de trabalho (CWD) do host.
 
 ## Exemplos
 

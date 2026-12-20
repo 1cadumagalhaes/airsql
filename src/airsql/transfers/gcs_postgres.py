@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from airflow.sdk import BaseOperator
+from airflow.sdk import Asset, BaseOperator, ObjectStoragePath
 
 from airsql import modes
 from airsql._lineage import build_openlineage_facets
+from airsql.storage import (
+    build_read_adapter,
+    expand_storage_paths,
+    has_custom_attached_fs,
+    is_gcs_path,
+    parse_storage_path,
+    to_asset_uri,
+)
 from airsql.transfers import _common as cmn
 
 if TYPE_CHECKING:
@@ -15,13 +24,70 @@ if TYPE_CHECKING:
 
     from airflow.sdk import Context
 
+    from airsql.storage import StoragePathLike
+
 _TF = [
     'target_table_name',
     'bucket_name',
     'object_name',
+    'source_path',
     'delete_where',
     'update_where',
 ]
+
+
+def _source_path_items(
+    source_path: ObjectStoragePath | str | list[ObjectStoragePath | str],
+) -> list[ObjectStoragePath | str]:
+    if isinstance(source_path, (str, ObjectStoragePath)):
+        return [source_path]
+    return list(source_path)
+
+
+def _normalize_source_path(
+    source_path: StoragePathLike | Sequence[StoragePathLike],
+) -> ObjectStoragePath | str | list[ObjectStoragePath | str]:
+    if isinstance(source_path, (str, Path, ObjectStoragePath)):
+        if isinstance(source_path, str) and not source_path.strip():
+            raise ValueError('source_path must not be empty')
+        parse_storage_path(source_path)
+        return str(source_path) if isinstance(source_path, Path) else source_path
+    raw_items = list(source_path)
+    if not raw_items:
+        raise ValueError('source_path must not be empty')
+    normalized: list[ObjectStoragePath | str] = []
+    for item in raw_items:
+        if isinstance(item, str) and not item.strip():
+            raise ValueError('source_path must not be empty')
+        parse_storage_path(item)
+        normalized.append(str(item) if isinstance(item, Path) else item)
+    return normalized
+
+
+def _resolve_init_sources(
+    bucket_name: str | None,
+    object_name: str | Sequence[str] | None,
+    source_path: StoragePathLike | Sequence[StoragePathLike] | None,
+) -> tuple[
+    str,
+    str | list[str],
+    ObjectStoragePath | str | list[ObjectStoragePath | str] | None,
+]:
+    if source_path is not None:
+        if bucket_name is not None or object_name is not None:
+            raise ValueError(
+                'source_path cannot be combined with bucket_name or object_name'
+            )
+        return ('', '', _normalize_source_path(source_path))
+    if not bucket_name:
+        raise ValueError('bucket_name is required')
+    if not object_name or (
+        not isinstance(object_name, str)
+        and any(not o or not isinstance(o, str) for o in object_name)
+    ):
+        raise ValueError('object_name must not be empty')
+    obj = object_name if isinstance(object_name, str) else list(object_name)
+    return (bucket_name, obj, None)
 
 
 def load_gcs_to_postgres(
@@ -132,9 +198,9 @@ class GCSToPostgresOperator(BaseOperator):
     def __init__(
         self,
         target_table_name: str,
-        bucket_name: str,
-        object_name: str | Sequence[str],
-        postgres_conn_id: str,
+        bucket_name: str | None = None,
+        object_name: str | Sequence[str] | None = None,
+        postgres_conn_id: str | None = None,
         gcp_conn_id: str = 'google_cloud_default',
         conflict_columns: Sequence[str] | None = None,
         replace: bool = False,
@@ -155,12 +221,16 @@ class GCSToPostgresOperator(BaseOperator):
         batch_size: int | None = 50_000,
         emit_asset: bool = True,
         *args: Any,  # noqa: ANN401
+        source_path: StoragePathLike | Sequence[StoragePathLike] | None = None,
+        storage_conn_id: str | None = None,
         replace_mode: modes.ReplaceMode | None = None,
         replace_writer_lock: modes.WriterLockMode | None = None,
         allow_empty_snapshot: bool | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         super().__init__(*args, **kwargs)
+        if not postgres_conn_id:
+            raise ValueError('postgres_conn_id is required')
         if batch_size is not None and batch_size < 1:
             raise ValueError('batch_size must be greater than zero')
         if conflict_columns is not None and not conflict_columns:
@@ -169,11 +239,9 @@ class GCSToPostgresOperator(BaseOperator):
             raise ValueError('delete_where must not be empty')
         if partition_column is not None and not partition_column.strip():
             raise ValueError('partition_column must not be empty')
-        if not object_name or (
-            not isinstance(object_name, str)
-            and any(not o or not isinstance(o, str) for o in object_name)
-        ):
-            raise ValueError('object_name must not be empty')
+        bkt, obj, norm_source_path = _resolve_init_sources(
+            bucket_name, object_name, source_path
+        )
         _validate_replace_options(
             replace_mode,
             replace_writer_lock,
@@ -183,10 +251,12 @@ class GCSToPostgresOperator(BaseOperator):
             create_if_empty=create_if_empty,
             evolve_schema=evolve_schema,
         )
-        self.target_table_name, self.bucket_name = target_table_name, bucket_name
-        self.object_name: str | list[str] = (
-            object_name if isinstance(object_name, str) else list(object_name)
-        )
+        self.target_table_name, self.bucket_name = target_table_name, bkt
+        self.object_name: str | list[str] = obj
+        self.source_path: (
+            ObjectStoragePath | str | list[ObjectStoragePath | str] | None
+        ) = norm_source_path
+        self.storage_conn_id = storage_conn_id
         self.postgres_conn_id = postgres_conn_id
         self.gcp_conn_id, self.partition_column = gcp_conn_id, partition_column
         self.conflict_columns = list(conflict_columns) if conflict_columns else None
@@ -208,12 +278,19 @@ class GCSToPostgresOperator(BaseOperator):
         self.strategy, self.table_creation = _strategy(self), _creation(self)
         if emit_asset:
             if not self.inlets:
-                objs = (
-                    [self.object_name]
-                    if isinstance(self.object_name, str)
-                    else self.object_name
-                )
-                self.inlets = [cmn.gcs_asset(bucket_name, o) for o in objs]
+                if self.source_path is not None:
+                    self.inlets = [
+                        Asset(uri=to_asset_uri(parse_storage_path(p)[0]))
+                        for p in _source_path_items(self.source_path)
+                        if isinstance(p, ObjectStoragePath) or '://' in p
+                    ]
+                else:
+                    objs = (
+                        [self.object_name]
+                        if isinstance(self.object_name, str)
+                        else self.object_name
+                    )
+                    self.inlets = [cmn.gcs_asset(self.bucket_name, o) for o in objs]
             if not self.outlets:
                 self.outlets = [
                     cmn.table_asset('postgres', postgres_conn_id, target_table_name)
@@ -230,23 +307,117 @@ class GCSToPostgresOperator(BaseOperator):
         _ = task_instance
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
+    def _execute_source_path(
+        self,
+        source_path: ObjectStoragePath | str | list[ObjectStoragePath | str],
+        st: modes.LoadStrategy,
+        extra_kw: dict[str, Any],
+    ) -> modes.OperationSummary:
+        raw_items = _source_path_items(source_path)
+        parsed_pairs = [parse_storage_path(item) for item in raw_items]
+        tbl, pg, bsz = self.target_table_name, self.postgres_conn_id, self.batch_size
+        gp, lto, sto = (
+            self.grant_table_privileges,
+            self.lock_timeout,
+            self.statement_timeout,
+        )
+        tc = self.table_creation
+        eff_conns = {
+            cid or self.storage_conn_id or self.gcp_conn_id for _, cid in parsed_pairs
+        }
+        buckets = {p.bucket for p, _ in parsed_pairs}
+        native_gcs = (
+            all(is_gcs_path(p) and bool(p.key) for p, _ in parsed_pairs)
+            and len(buckets) == 1
+            and '' not in buckets
+            and len(eff_conns) == 1
+        )
+        if native_gcs:
+            eff_conn = next(iter(eff_conns))
+            if not any(
+                has_custom_attached_fs(p, conn_id=eff_conn) for p, _ in parsed_pairs
+            ):
+                keys = [p.key for p, _ in parsed_pairs]
+                obj: str | list[str] = keys[0] if len(keys) == 1 else keys
+                return load_gcs_to_postgres(
+                    pg,
+                    eff_conn,
+                    tbl,
+                    next(iter(buckets)),
+                    obj,
+                    st,
+                    tc,
+                    bsz,
+                    gp,
+                    lto,
+                    sto,
+                    log=self.log,
+                    **extra_kw,
+                )
+        expanded = [
+            match
+            for raw_item in raw_items
+            for match in expand_storage_paths(raw_item, conn_id=self.storage_conn_id)
+        ]
+        adapter, keys = build_read_adapter(
+            expanded, conn_id=self.storage_conn_id, log=self.log
+        )
+        obj = keys[0] if len(keys) == 1 else keys
+        return load_gcs_to_postgres(
+            pg,
+            adapter,
+            tbl,
+            adapter.bucket_key,
+            obj,
+            st,
+            tc,
+            bsz,
+            gp,
+            lto,
+            sto,
+            log=self.log,
+            **extra_kw,
+        )
+
     def execute(self, context: Context) -> str:
         """Execute the GCS-to-PostgreSQL load or exit early in dry-run mode."""
         _ = context
         s = self
         tbl, bkt, obj = s.target_table_name, s.bucket_name, s.object_name
         if s._dry_run:
-            s.log.info('[DRY RUN] Load gs://%s/%s -> %s', bkt, obj, tbl)
+            if s.source_path is not None:
+                uris = [
+                    to_asset_uri(parse_storage_path(item)[0])
+                    for item in _source_path_items(s.source_path)
+                ]
+                s.log.info('[DRY RUN] Load %s -> %s', uris, tbl)
+            else:
+                s.log.info('[DRY RUN] Load gs://%s/%s -> %s', bkt, obj, tbl)
             return tbl
-        pg, gcs, bsz = s.postgres_conn_id, s.gcp_conn_id, s.batch_size
-        gp, lto, sto = s.grant_table_privileges, s.lock_timeout, s.statement_timeout
-        st, tc = _strategy(s), s.table_creation
+        st = _strategy(s)
         extra_kw: dict[str, Any] = (
             {'source_schema': s.source_schema}
             if isinstance(st, modes.LoadReaderSafeReplace) and s.source_schema
             else {}
         )
+        if s.source_path is not None:
+            s.last_summary = s._execute_source_path(s.source_path, st, extra_kw)
+            return tbl
+        pg, gcs, bsz = s.postgres_conn_id, s.gcp_conn_id, s.batch_size
+        gp, lto, sto = s.grant_table_privileges, s.lock_timeout, s.statement_timeout
         s.last_summary = load_gcs_to_postgres(
-            pg, gcs, tbl, bkt, obj, st, tc, bsz, gp, lto, sto, log=s.log, **extra_kw
+            pg,
+            gcs,
+            tbl,
+            bkt,
+            obj,
+            st,
+            s.table_creation,
+            bsz,
+            gp,
+            lto,
+            sto,
+            log=s.log,
+            **extra_kw,
         )
         return tbl
