@@ -502,10 +502,11 @@ class TestPolicyAndPlacement:
         assert any('local_execution_disabled' in reason for reason in plan.reasons)
 
     def test_federated_only_uses_approved_mapping(self) -> None:
+        conn_resource = 'projects/proj/locations/us-central1/connections/fed_bq'
         mapping = FederationMapping(
             source_conn_id='pg',
             target_conn_id='bq',
-            federation_conn_id='fed_bq',
+            federation_conn_id=conn_resource,
             mechanism=FederationMechanism.BIGQUERY_EXTERNAL_QUERY,
             region='us-central1',
         )
@@ -520,11 +521,48 @@ class TestPolicyAndPlacement:
         assert binding.placement is PlacementKind.FEDERATED_READ
         assert binding.selected_route is TransferRouteKind.FEDERATED_QUERY
         assert binding.movement_required is False
+        assert binding.federation_plan is not None
+        assert binding.federation_plan.is_allowed is True
+        assert plan.executable_sql is not None
+        assert 'EXTERNAL_QUERY(' in plan.executable_sql
         assert plan.requires_movement is False
         assert [item.federation_conn_id for item in binding.federation_mappings] == [
-            'fed_bq'
+            conn_resource
         ]
-        assert plan.dependencies.required_federation_conn_ids == ('fed_bq',)
+        assert plan.dependencies.required_federation_conn_ids == (conn_resource,)
+
+    def test_bare_airflow_conn_id_rejected_without_staging_fallback(self) -> None:
+        mapping = FederationMapping(
+            source_conn_id='pg',
+            target_conn_id='bq',
+            federation_conn_id='fed_bq',
+            mechanism=FederationMechanism.BIGQUERY_EXTERNAL_QUERY,
+            region='us-central1',
+        )
+        plan = build_plan(
+            execution_engine=BQ_CAPS,
+            planner_policy=PlannerPolicy(movement=MovementMode.ALLOW),
+            federation_mappings=(mapping,),
+            staging_routes=(
+                StagingRoute(bucket='shared-bucket', scheme='gs', region='us-central1'),
+            ),
+        )
+        binding = plan.source_bindings[0]
+
+        assert plan.is_allowed is False
+        assert binding.placement is PlacementKind.REJECTED
+        assert binding.selected_route is None
+        assert binding.movement_required is False
+        assert binding.federation_plan is not None
+        assert binding.federation_plan.is_allowed is False
+        assert any(
+            rej.code.value == 'invalid_connection_id'
+            for rej in binding.federation_plan.rejections
+        )
+        assert any('invalid_connection_id' in reason for reason in binding.reasons)
+        assert any('allow_federation=False' in reason for reason in binding.reasons)
+        assert plan.dependencies.required_federation_conn_ids == ()
+        assert plan.dependencies.required_staging_buckets == ()
 
     def test_allow_with_shared_staging_route_moves_the_source(self) -> None:
         plan = build_plan(

@@ -159,6 +159,13 @@ class FederationMechanism(StrEnum):
     BIGQUERY_FDW = 'bigquery_fdw'
 
 
+class FederationSourceType(StrEnum):
+    """Declared source database family for a federation mapping."""
+
+    CLOUD_SQL_POSTGRES = 'cloud_sql_postgres'
+    ALLOYDB_POSTGRES = 'alloydb_postgres'
+
+
 _CONN_TYPE_ENGINES: dict[str, EngineKind] = {
     'postgres': EngineKind.POSTGRES,
     'postgresql': EngineKind.POSTGRES,
@@ -367,6 +374,7 @@ class FederationMapping:
     region: str | None = None
     approved: bool = True
     read_only: bool = True
+    source_type: FederationSourceType | None = None
 
     def __post_init__(self) -> None:
         source = _require_non_empty(self.source_conn_id, 'source_conn_id')
@@ -378,11 +386,17 @@ class FederationMapping:
         region = normalize_region(self.region)
         if region is not None:
             _reject_secret(region, 'region')
+        source_type = (
+            FederationSourceType(self.source_type)
+            if self.source_type is not None
+            else None
+        )
         object.__setattr__(self, 'source_conn_id', source)
         object.__setattr__(self, 'target_conn_id', target)
         object.__setattr__(self, 'federation_conn_id', federation)
         object.__setattr__(self, 'mechanism', FederationMechanism(self.mechanism))
         object.__setattr__(self, 'region', region)
+        object.__setattr__(self, 'source_type', source_type)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe dictionary representation."""
@@ -394,6 +408,9 @@ class FederationMapping:
             'region': self.region,
             'approved': self.approved,
             'read_only': self.read_only,
+            'source_type': (
+                self.source_type.value if self.source_type is not None else None
+            ),
         }
 
 
