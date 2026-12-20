@@ -7,23 +7,49 @@ import time
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
-from airflow.providers.google.cloud.hooks.bigquery import BigQueryHook
 from airflow.sdk import Asset, BaseOperator, XComArg
-from google.cloud import bigquery
 
 from airsql import enums
+from airsql._extras import require_attr, require_module
 from airsql._lineage import build_openlineage_facets
 from airsql.modes import OperationSummary
 from airsql.table import Table, build_asset_uri
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Callable, Collection, Sequence
+    from types import ModuleType
 
+    from airflow.providers.google.cloud.hooks.bigquery import BigQueryHook
     from airflow.sdk import Context
+    from google.cloud import bigquery
+else:
+    BigQueryHook: Any = None
 
 _BQ_TWO_PART = 2
 _BQ_THREE_PART = 3
 _logger = logging.getLogger(__name__)
+
+
+def _get_bigquery_hook_cls() -> Callable[..., Any]:
+    """Return the BigQuery hook class, honoring module-level overrides."""
+    if BigQueryHook is not None:
+        return BigQueryHook
+    return require_attr(
+        'airflow.providers.google.cloud.hooks.bigquery',
+        'BigQueryHook',
+        extra='bigquery',
+        package='apache-airflow-providers-google',
+        feature='BigQuery operators',
+    )
+
+
+def _bq() -> ModuleType:
+    return require_module(
+        'google.cloud.bigquery',
+        extra='bigquery',
+        package='google-cloud-bigquery',
+        feature='BigQuery operators',
+    )
 
 
 def _extract_table_id(table: Table | str) -> str:
@@ -79,9 +105,10 @@ def _validate_dispositions(
 
 
 def _to_schema_field(spec: Mapping[str, Any]) -> bigquery.SchemaField:
+    bq = _bq()
     if 'type' in spec:
-        return bigquery.SchemaField.from_api_repr(dict(spec))
-    return bigquery.SchemaField(
+        return bq.SchemaField.from_api_repr(dict(spec))
+    return bq.SchemaField(
         name=str(spec['name']),
         field_type=str(spec['field_type']),
         mode=str(spec.get('mode', 'NULLABLE')),
@@ -98,6 +125,7 @@ def _build_load_job_config(
     partition_type: str,
     cluster_fields: Sequence[str] | None,
 ) -> bigquery.LoadJobConfig:
+    bq = _bq()
     config_kwargs: dict[str, Any] = {
         'source_format': source_format,
         'write_disposition': write_disposition,
@@ -106,12 +134,12 @@ def _build_load_job_config(
     if schema_fields is not None:
         config_kwargs['schema'] = [_to_schema_field(f) for f in schema_fields]
     if partition_by:
-        config_kwargs['time_partitioning'] = bigquery.TimePartitioning(
+        config_kwargs['time_partitioning'] = bq.TimePartitioning(
             type_=partition_type, field=partition_by
         )
     if cluster_fields:
         config_kwargs['clustering_fields'] = list(cluster_fields)
-    return bigquery.LoadJobConfig(**config_kwargs)
+    return bq.LoadJobConfig(**config_kwargs)
 
 
 def _materialize_records(records: object) -> list[dict[str, Any]] | None:
@@ -242,7 +270,7 @@ class BigQueryCopyTableOperator(_BigQueryAssetOperator):
             return self.destination_table_id
 
         t0 = time.monotonic()
-        hook = BigQueryHook(
+        hook = _get_bigquery_hook_cls()(
             gcp_conn_id=self.gcp_conn_id,
             use_legacy_sql=False,
             **({'location': self.location} if self.location is not None else {}),
@@ -252,7 +280,7 @@ class BigQueryCopyTableOperator(_BigQueryAssetOperator):
         default_project = getattr(client, 'project', None) or hook.project_id
         sources = [_qualify_table_id(t, default_project) for t in self.source_table_ids]
         dst = _qualify_table_id(self.destination_table_id, default_project)
-        cfg = bigquery.CopyJobConfig(
+        cfg = _bq().CopyJobConfig(
             write_disposition=self.write_disposition,
             create_disposition=self.create_disposition,
         )
@@ -385,7 +413,7 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
             return self.destination_table_id
 
         t0 = time.monotonic()
-        hook = BigQueryHook(
+        hook = _get_bigquery_hook_cls()(
             gcp_conn_id=self.gcp_conn_id,
             use_legacy_sql=False,
             **({'location': self.location} if self.location is not None else {}),

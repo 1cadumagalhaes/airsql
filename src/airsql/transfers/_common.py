@@ -11,25 +11,27 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
-from airflow.providers.google.cloud.hooks.bigquery import BigQueryHook
-from airflow.providers.google.cloud.hooks.gcs import GCSHook
-from airflow.providers.postgres.hooks.postgres import PostgresHook
 from airflow.sdk import Asset
 from airflow.sdk.exceptions import AirflowException
-from google.api_core.exceptions import NotFound, PreconditionFailed
-from google.cloud import bigquery
-from google.cloud.exceptions import GoogleCloudError
-from psycopg import Error as PsycopgError
-from psycopg import sql
 
+from airsql._extras import optional_exception_types, require_attr, require_module
 from airsql.table import build_asset_uri
 from airsql.transfers._predicates import lookback_where
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from types import ModuleType
     from typing import LiteralString
 
+    from airflow.providers.google.cloud.hooks.bigquery import BigQueryHook
+    from airflow.providers.google.cloud.hooks.gcs import GCSHook
+    from airflow.providers.postgres.hooks.postgres import PostgresHook
     from airflow.sdk import Context
+    from psycopg import sql
+else:
+    BigQueryHook: Any = None
+    GCSHook: Any = None
+    PostgresHook: Any = None
 
 
 class LoggerLike(Protocol):
@@ -117,8 +119,77 @@ class PgColumnSpec:
     typtype: str = 'b'
 
 
+def _pg_sql() -> ModuleType:
+    return require_module(
+        'psycopg.sql',
+        extra='postgres',
+        package='psycopg',
+        feature='PostgreSQL transfers',
+    )
+
+
+def _bq_mod() -> ModuleType:
+    return require_module(
+        'google.cloud.bigquery',
+        extra='bigquery',
+        package='google-cloud-bigquery',
+        feature='BigQuery transfers',
+    )
+
+
+def get_bigquery_hook_cls() -> Callable[..., Any]:
+    """Return the BigQuery hook class, honoring module-level overrides."""
+    if BigQueryHook is not None:
+        return BigQueryHook
+    return require_attr(
+        'airflow.providers.google.cloud.hooks.bigquery',
+        'BigQueryHook',
+        extra='bigquery',
+        package='apache-airflow-providers-google',
+        feature='BigQuery transfers',
+    )
+
+
+def get_gcs_hook_cls() -> Callable[..., Any]:
+    """Return the GCS hook class, honoring module-level overrides."""
+    if GCSHook is not None:
+        return GCSHook
+    return require_attr(
+        'airflow.providers.google.cloud.hooks.gcs',
+        'GCSHook',
+        extra='bigquery',
+        package='apache-airflow-providers-google',
+        feature='GCS transfers',
+    )
+
+
+def get_postgres_hook_cls() -> Callable[..., Any]:
+    """Return the Postgres hook class, honoring module-level overrides."""
+    if PostgresHook is not None:
+        return PostgresHook
+    return require_attr(
+        'airflow.providers.postgres.hooks.postgres',
+        'PostgresHook',
+        extra='postgres',
+        package='apache-airflow-providers-postgres',
+        feature='PostgreSQL transfers',
+    )
+
+
+def _cleanup_errors() -> tuple[type[BaseException], ...]:
+    """Collect optional-provider exception types that cleanup must tolerate."""
+    return (
+        AirflowException,
+        OSError,
+        *optional_exception_types(
+            ('google.cloud.exceptions', 'GoogleCloudError'),
+            ('psycopg', 'Error'),
+        ),
+    )
+
+
 def raw_sql(fragment: str) -> sql.SQL:
-    return sql.SQL(cast('LiteralString', fragment))
+    return _pg_sql().SQL(cast('LiteralString', fragment))
 
 
 def parse_pg_table(name: str) -> tuple[str, str]:
@@ -127,7 +198,8 @@ def parse_pg_table(name: str) -> tuple[str, str]:
 
 
 def quote_pg_table(schema: str | None, table: str) -> sql.Identifier:
-    return sql.Identifier(schema, table) if schema else sql.Identifier(table)
+    pg_sql = _pg_sql()
+    return pg_sql.Identifier(schema, table) if schema else pg_sql.Identifier(table)
 
 
 def quote_bq_table(table: str) -> sql.SQL:
@@ -178,7 +250,11 @@ def validate_source(
 
 def build_pg_source_sql(sql_q: str | None, tbl: str | None, w: str | None) -> str:
     if tbl:
-        q = sql.SQL('SELECT * FROM {}').format(quote_pg_table(*parse_pg_table(tbl)))
+        q = (
+            _pg_sql()
+            .SQL('SELECT * FROM {}')
+            .format(quote_pg_table(*parse_pg_table(tbl)))
+        )
         s = q.as_string(None)
         return f'{s} WHERE {w}' if w else s
     if sql_q is None:
@@ -186,7 +262,7 @@ def build_pg_source_sql(sql_q: str | None, tbl: str | None, w: str | None) -> st
     if not w:
         return sql_q
     return (
-        sql
+        _pg_sql()
         .SQL('SELECT * FROM ({}) AS _w WHERE {}')
         .format(raw_sql(sql_q), raw_sql(w))
         .as_string(None)
@@ -203,23 +279,25 @@ def split_bq_table(table: str, default_project: str) -> tuple[str, str, str]:
 def ensure_bq_dataset(
     cid: str, tbl: str, loc: str, empty: tuple[str, Mapping[str, Any]] | None = None
 ) -> BigQueryHook:
-    hook = BigQueryHook(gcp_conn_id=cid, use_legacy_sql=False)
+    bq = _bq_mod()
+    hook = get_bigquery_hook_cls()(gcp_conn_id=cid, use_legacy_sql=False)
     p, d, t = split_bq_table(tbl, hook.project_id)
-    ds, cli = bigquery.Dataset(f'{p}.{d}'), hook.get_client(project_id=p, location=loc)
+    ds, cli = bq.Dataset(f'{p}.{d}'), hook.get_client(project_id=p, location=loc)
     ds.location = loc
     cli.create_dataset(ds, exists_ok=True)
     if empty is not None:
         src, c = empty
-        specs = inspect_pg_columns(PostgresHook(c['postgres_conn_id']), src)
+        pg_cls = get_postgres_hook_cls()
+        specs = inspect_pg_columns(pg_cls(c['postgres_conn_id']), src)
         ov, jm = c['schema_overrides'], c['export_format'] == 'jsonl'
         nt = bool(c.get('normalize_types', False))
         sd = build_bq_schema(
             specs, schema_overrides=ov, json_mode=jm, normalize_types=nt
         )
-        fr = bigquery.SchemaField.from_api_repr
-        bt = bigquery.Table(f'{p}.{d}.{t}', schema=[fr(f) for f in sd])
+        fr = bq.SchemaField.from_api_repr
+        bt = bq.Table(f'{p}.{d}.{t}', schema=[fr(f) for f in sd])
         if pb := c['partition_by']:
-            tp = bigquery.TimePartitioning(type_=c['partition_type'], field=pb)
+            tp = bq.TimePartitioning(type_=c['partition_type'], field=pb)
             bt.time_partitioning = tp
         if cf := c['cluster_fields']:
             bt.clustering_fields = list(cf)
@@ -228,7 +306,7 @@ def ensure_bq_dataset(
 
 
 def inspect_pg_columns(pg: PostgresHook, src_sql: str) -> list[PgColumnSpec]:
-    pq = sql.SQL('SELECT * FROM ({}) AS _p LIMIT 0').format(raw_sql(src_sql))
+    pq = _pg_sql().SQL('SELECT * FROM ({}) AS _p LIMIT 0').format(raw_sql(src_sql))
     tq = "SELECT t.oid,t.typname,COALESCE(e.typname,CASE WHEN t.typelem<>0 THEN LTRIM(t.typname,'_') END),COALESCE(t.typtype,'b') FROM pg_type t LEFT JOIN pg_type e ON e.oid=t.typelem AND t.typelem<>0 WHERE t.oid=ANY(%s)"
     with pg.get_conn() as conn, conn.cursor() as cur:
         cur.execute('SET LOCAL statement_timeout = 30000')
@@ -270,8 +348,9 @@ def resolve_bq_location(
 ) -> str | None:
     if explicit_location is not None:
         return explicit_location
+    hook_cls = get_bigquery_hook_cls()
     try:
-        return BigQueryHook(gcp_conn_id=gcp_conn_id, use_legacy_sql=False).location
+        return hook_cls(gcp_conn_id=gcp_conn_id, use_legacy_sql=False).location
     except (AirflowException, RuntimeError, OSError, LookupError, ValueError):
         return None
 
@@ -284,7 +363,7 @@ def inspect_bigquery_schema(
     location: str | None = None,
 ) -> tuple[dict[str, str], set[str]]:
     hook = (
-        BigQueryHook(
+        get_bigquery_hook_cls()(
             gcp_conn_id=bq,
             use_legacy_sql=False,
             **({'location': location} if location is not None else {}),
@@ -296,7 +375,7 @@ def inspect_bigquery_schema(
     cli = hook.get_client(project_id=hook.project_id, location=loc)
     sch: Iterable[Any] = ()
     if sql_query:
-        cfg = bigquery.QueryJobConfig(
+        cfg = _bq_mod().QueryJobConfig(
             dry_run=True, use_query_cache=False, use_legacy_sql=False
         )
         sch = cli.query(sql_query, job_config=cfg, location=loc).schema or ()
@@ -334,7 +413,7 @@ def cleanup_gcs_prefix(
     pats: str | Iterable[str | None],
     log: LoggerLike | None = None,
 ) -> None:
-    hook = GCSHook(gcp_conn_id=gcs) if isinstance(gcs, str) else gcs
+    hook = get_gcs_hook_cls()(gcp_conn_id=gcs) if isinstance(gcs, str) else gcs
     lg: LoggerLike = log or _logger
     ps = [pats] if isinstance(pats, str) else pats
     for pat in dict.fromkeys(p for p in ps if p):
@@ -344,7 +423,7 @@ def cleanup_gcs_prefix(
                 hook.delete(bucket_name=bkt, object_name=o)
         except FileNotFoundError:
             continue
-        except (GoogleCloudError, AirflowException, OSError, PsycopgError) as exc:
+        except _cleanup_errors() as exc:
             lg.warning('Failed to clean up gs://%s/%s: %s', bkt, pat, exc)
 
 
@@ -459,19 +538,22 @@ def cleanup_gcs_owned(
 ) -> None:
     if not owned:
         return
-    hook = GCSHook(gcp_conn_id=gcs) if isinstance(gcs, str) else gcs
+    hook = get_gcs_hook_cls()(gcp_conn_id=gcs) if isinstance(gcs, str) else gcs
     lg: LoggerLike = log or _logger
     for name, gen in owned.items():
         try:
             _delete_owned_object(hook, bkt, name, gen, lg)
-        except (NotFound, PreconditionFailed) as exc:
+        except optional_exception_types(
+            ('google.api_core.exceptions', 'NotFound'),
+            ('google.api_core.exceptions', 'PreconditionFailed'),
+        ) as exc:
             lg.warning(
                 'Skipping cleanup of gs://%s/%s (missing or generation mismatch): %s',
                 bkt,
                 name,
                 exc,
             )
-        except (GoogleCloudError, AirflowException, OSError, PsycopgError) as exc:
+        except _cleanup_errors() as exc:
             lg.warning('Failed to clean up gs://%s/%s: %s', bkt, name, exc)
 
 
@@ -492,9 +574,7 @@ def run_source_sensor(
     maximum_bytes_billed: int | None = None,
     location: str | None = None,
 ) -> None:
-    q = chk or sql.SQL('SELECT 1 FROM ({}) AS _q LIMIT 1').format(
-        raw_sql(src)
-    ).as_string(None)
+    q = chk or f'SELECT 1 FROM ({src}) AS _q LIMIT 1'  # noqa: S608
     is_b = d == 'bigquery'
     mod, nm = (
         ('bigquery' if is_b else 'postgres'),
@@ -526,6 +606,9 @@ __all__ = [
     'ensure_bq_dataset',
     'gcs_asset',
     'gcs_object_exists',
+    'get_bigquery_hook_cls',
+    'get_gcs_hook_cls',
+    'get_postgres_hook_cls',
     'get_total_gcs_size_mb',
     'inspect_bigquery_schema',
     'inspect_pg_columns',
