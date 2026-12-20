@@ -925,6 +925,8 @@ def _iter_pg_batches(
 
 
 def _bq_field_to_arrow(pa: ModuleType, field: Any) -> pa.DataType:  # noqa: ANN401
+    if str(getattr(field, 'mode', '') or '').upper() == 'REPEATED':
+        return pa.string()
     field_type = str(getattr(field, 'field_type', '') or '').upper()
     simple_types = {
         'INT64': pa.int64(),

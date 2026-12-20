@@ -14,7 +14,7 @@ from airflow.sdk.bases.decorator import (
 from airflow.sdk.definitions._internal.types import SET_DURING_EXECUTION
 from airflow.sdk.definitions.context import context_merge
 
-from airsql import modes
+from airsql import _file_io, modes
 from airsql import operators as _ops
 from airsql.definition import (
     CallableSQL,
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from airflow.sdk.bases.decorator import TaskDecorator
 
     from airsql.definition import SQLProvider, SQLTransformationDefinition
+    from airsql.storage import StoragePathLike
     from airsql.table import Table
 
 type _Fn = Callable[..., Any]
@@ -94,6 +95,16 @@ _OP_EXEC_KEYS = (
     'durable',
     'poll_interval',
     'cancel_on_kill',
+)
+
+
+_LOAD_EXEC_KEYS = (
+    'location',
+    'lock_timeout',
+    'statement_timeout',
+    'job_timeout_ms',
+    'priority',
+    'maximum_bytes_billed',
 )
 
 
@@ -451,6 +462,126 @@ class _SQLCheckDecoratedOperator(_SQLCallableMixin, _ops.SQLCheckOperator):
     custom_operator_name = '@sql.check'
 
 
+class _SQLExportDecoratedOperator(_SQLCallableMixin, _ops._SQLExportOperator):
+    """``@sql.export`` TaskFlow operator."""
+
+    template_fields: Any = (
+        *DecoratedOperator.template_fields,
+        *_ops._SQLExportOperator.template_fields,
+    )
+    template_fields_renderers: ClassVar[dict[str, str]] = {
+        **DecoratedOperator.template_fields_renderers,
+        **_ops._SQLExportOperator.template_fields_renderers,
+    }
+    custom_operator_name = '@sql.export'
+
+    def render_template_fields(
+        self, context: Mapping[str, Any], jinja_env: object = None
+    ) -> None:
+        """Resolve inputs and render declarative fields including ``path``."""
+        _SQLCallableMixin.render_template_fields(self, context, jinja_env)
+        bound_args = _bound_args(
+            self.python_callable, tuple(self.op_args or ()), dict(self.op_kwargs or {})
+        )
+        rctx = _render_context(
+            context, {}, self.template_vars, bound_args, self.source_table
+        )
+        render_fn = _ops._make_renderer(self, rctx, jinja_env)
+        self.path = _ops._render_storage_path(self.path, render_fn)
+
+    def execute(self, context: 'Context') -> Any:  # noqa: ANN401
+        """Materialize SQL, render ``sql`` and ``path``, then run export."""
+        ctx = cast('Mapping[str, Any]', context)
+        if not self._fields_rendered:
+            self.render_template_fields(ctx)
+        raw_sql, file_vars, bound_args = self._materialize_sql(ctx)
+        rctx = _render_context(
+            ctx, file_vars, self.template_vars, bound_args, self.source_table
+        )
+        render_fn = _ops._make_renderer(self, rctx, self._jinja_env)
+        self.sql = cast('str', _ops._rv(raw_sql, render_fn))
+        self.path = _ops._render_storage_path(self.path, render_fn)
+        return _ops._SQLExportOperator.execute(self, context)
+
+
+class _SQLLoadDecoratedOperator(DecoratedOperator, _ops._SQLLoadOperator):
+    """``@sql.load`` TaskFlow operator."""
+
+    overwrite_rtif_after_execution: bool = True
+    template_fields: Any = ('path', 'template_vars', 'op_args', 'op_kwargs')
+    custom_operator_name = '@sql.load'
+
+    def __init__(
+        self,
+        *,
+        python_callable: _Fn,
+        op_args: Sequence[Any] | None = None,
+        op_kwargs: Mapping[str, Any] | None = None,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> None:
+        args = tuple(op_args or ())
+        call_kwargs = dict(op_kwargs or {})
+        super().__init__(
+            python_callable=python_callable,
+            op_args=args,
+            op_kwargs=call_kwargs,
+            _sql_provider=CallableSQL.from_callable(python_callable),
+            **kwargs,
+        )
+        self._fields_rendered: bool = False
+        self._jinja_env: object = None
+
+    @property
+    def xcom_push(self) -> bool:
+        """TaskFlow alias for ``do_xcom_push``."""
+        return self.do_xcom_push
+
+    @xcom_push.setter
+    def xcom_push(self, value: bool) -> None:
+        self.do_xcom_push = value
+
+    def render_template_fields(
+        self, context: Mapping[str, Any], jinja_env: object = None
+    ) -> None:
+        """Resolve inputs and render declarative fields including ``path``."""
+        self._jinja_env = jinja_env
+        input_render_fn = (
+            _ops._make_renderer(self, context, jinja_env) if context else None
+        )
+        self.op_args = tuple(
+            _ops._resolve_inputs(self.op_args, context, input_render_fn)
+        )
+        self.op_kwargs = dict(
+            _ops._resolve_inputs(self.op_kwargs, context, input_render_fn)
+        )
+        bound_args = _bound_args(self.python_callable, self.op_args, self.op_kwargs)
+        self._render_load_fields(context, jinja_env, extra_vars=bound_args)
+        self._fields_rendered = True
+
+    def execute(self, context: 'Context') -> str:
+        """Resolve the Parquet source path or export ref and load into table."""
+        ctx = cast('Mapping[str, Any]', context)
+        if not self._fields_rendered:
+            self.render_template_fields(ctx)
+        if self.path is not None:
+            resolved_source = _ops._resolve_xcom(self.path, context)
+        else:
+            args = tuple(self.op_args or ())
+            op_kwargs = dict(self.op_kwargs or {})
+            call_context: dict[str, Any] = {**op_kwargs, **dict(ctx)}
+            context_merge(cast('Context', call_context), op_kwargs)
+            call_kwargs = determine_kwargs(self.python_callable, args, call_context)
+            resolved_source = self.python_callable(*args, **call_kwargs)
+            if not _file_io.is_export_ref(
+                resolved_source
+            ) and _ops._contains_jinja_template(resolved_source):
+                bound = _bound_args(self.python_callable, args, call_kwargs)
+                rctx = _render_context(ctx, {}, self.template_vars, bound, None)
+                render_fn = _ops._make_renderer(self, rctx, self._jinja_env)
+                resolved_source = _ops._render_storage_path(resolved_source, render_fn)
+        return self._execute_resolved_load(resolved_source)
+
+
 def _init_kwargs(
     cls: type[Any],
     template_vars: dict[str, Any],
@@ -472,7 +603,7 @@ def _init_kwargs(
         init_kwargs['output_table'] = output_table
     init_kwargs['source_conn'] = source_conn
     init_kwargs.update(_pop_exec_opts(clean, source_table))
-    if issubclass(cls, _ops.SQLToTableOperator):
+    if issubclass(cls, (_ops.SQLToTableOperator, _ops._SQLExportOperator)):
         init_kwargs['dry_run_flag'] = eff_dry
     init_kwargs.update(op_kw)
     init_kwargs['template_vars'] = dict(clean)
@@ -1069,6 +1200,149 @@ class SQLDecorators:
                 cancel_on_kill=cancel_on_kill,
             ),
             source_table=source_table,
+        )
+
+    def export(
+        self,
+        path: 'StoragePathLike',
+        source_conn: str | None = None,
+        sql_file: str | None = None,
+        source_table: 'Table | Sequence[Table] | None' = None,
+        *,
+        storage_conn_id: str | None = None,
+        batch_size: int = 50_000,
+        max_rows_per_file: int | None = None,
+        shard_size_mb: float | None = None,
+        compression: str | None = 'snappy',
+        dry_run: bool = False,
+        **template_vars: object,
+    ) -> 'TaskDecorator':
+        """Stream SQL query results from Postgres or BigQuery into Parquet files.
+
+        The decorated function returns a SQL string or :class:`airsql.File`
+        unless ``sql_file`` is supplied. At runtime the task returns a compact
+        export reference mapping suitable for passing via XCom into
+        :meth:`load`.
+
+        Args:
+            path: Destination file URI, glob/sharded pattern, local path, or
+                :class:`airflow.sdk.ObjectStoragePath`. Supports Jinja templates.
+            source_conn: Airflow connection ID for the source database. Inferred
+                from ``source_table`` when omitted and ``source_table`` is a
+                single :class:`airsql.Table`.
+            sql_file: Optional path to a ``.sql`` file (with or without suffix).
+            source_table: Optional source :class:`airsql.Table` (or sequence) for
+                lineage inlets and default ``source_conn`` inference.
+            storage_conn_id: Optional Airflow connection ID for remote object
+                storage authentication.
+            batch_size: Number of rows fetched per streaming batch.
+            max_rows_per_file: Optional row limit per Parquet shard.
+            shard_size_mb: Optional approximate uncompressed/written size limit
+                per Parquet shard in MiB.
+            compression: Parquet compression codec (``'snappy'``, ``'zstd'``,
+                ``'gzip'``, ``'brotli'``, ``'lz4'``, ``'none'``, or ``None``).
+            dry_run: When ``True``, validate query metadata without writing any
+                Parquet objects.
+            **template_vars: Additional Jinja template variables, Airflow
+                operator kwargs (e.g. ``task_id``, ``retries``, ``outlets``),
+                or execution options (e.g. ``query_params``, ``location``).
+
+        Returns:
+            An Airflow TaskFlow decorator producing an export reference dict.
+        """
+        return self._sql_task(
+            _SQLExportDecoratedOperator,
+            template_vars,
+            None,
+            source_conn=source_conn,
+            sql_file=sql_file,
+            dry_run=dry_run,
+            fixed={
+                'path': path,
+                'storage_conn_id': storage_conn_id,
+                'batch_size': batch_size,
+                'max_rows_per_file': max_rows_per_file,
+                'shard_size_mb': shard_size_mb,
+                'compression': compression,
+            },
+            source_table=source_table,
+            no_out=True,
+        )
+
+    def load(
+        self,
+        output_table: 'Table',
+        path: Any = None,  # noqa: ANN401
+        *,
+        if_exists: str = 'append',
+        storage_conn_id: str | None = None,
+        batch_size: int = 50_000,
+        create_if_missing: bool = True,
+        create_if_empty: bool = True,
+        evolve_schema: bool = False,
+        timestamp_column: str | None = None,
+        dry_run: bool = False,
+        **extra_kwargs: object,
+    ) -> 'TaskDecorator':
+        """Stream Parquet object(s) into a PostgreSQL or BigQuery table.
+
+        Pass ``path`` directly (URI, glob, sequence of paths,
+        :class:`airflow.sdk.ObjectStoragePath`, export reference dict, or XCom
+        argument), or omit ``path`` and return the source from the decorated
+        function.
+
+        Args:
+            output_table: Target :class:`airsql.Table` to load into.
+            path: Optional Parquet source path, sequence of paths, export
+                reference mapping, or ``XComArg``. When omitted, the decorated
+                function is called once per attempt to produce it.
+            if_exists: Target write behavior (``'append'``, ``'replace'``,
+                ``'truncate'``, or ``'fail'``).
+            storage_conn_id: Optional Airflow connection ID for remote object
+                storage authentication.
+            batch_size: Number of rows streamed per write batch.
+            create_if_missing: Create ``output_table`` when it does not exist.
+            create_if_empty: Create ``output_table`` even when input Parquet
+                files contain zero rows.
+            evolve_schema: Allow additive schema evolution when loading into an
+                existing table.
+            timestamp_column: Optional timestamp column recorded in logical
+                transformation metadata.
+            dry_run: When ``True``, validate options and source reference
+                without reading files or writing rows.
+            **extra_kwargs: Additional Airflow operator kwargs (e.g.
+                ``task_id``, ``retries``, ``pool``, ``inlets``, ``outlets``),
+                execution options (``location``, ``lock_timeout``,
+                ``statement_timeout``, ``job_timeout_ms``, ``priority``,
+                ``maximum_bytes_billed``), or template variables.
+
+        Returns:
+            An Airflow TaskFlow decorator returning ``str(output_table)``.
+        """
+        op_kw, clean, eff_dry = _prep_op(dict(extra_kwargs), output_table, dry_run)
+        multiple_outputs = bool(op_kw.pop('multiple_outputs', False))
+        init_kwargs: dict[str, Any] = {
+            'output_table': output_table,
+            'path': path,
+            'if_exists': if_exists,
+            'storage_conn_id': storage_conn_id,
+            'batch_size': batch_size,
+            'create_if_missing': create_if_missing,
+            'create_if_empty': create_if_empty,
+            'evolve_schema': evolve_schema,
+            'timestamp_column': timestamp_column,
+            'dry_run_flag': eff_dry,
+        }
+        for key in _LOAD_EXEC_KEYS:
+            if key in clean:
+                init_kwargs[key] = clean.pop(key)
+        init_kwargs.update(op_kw)
+        init_kwargs['template_vars'] = dict(clean)
+        init_kwargs['dynamic_params'] = dict(clean)
+        return task_decorator_factory(
+            decorated_operator_class=_SQLLoadDecoratedOperator,
+            multiple_outputs=multiple_outputs,
+            **init_kwargs,
         )
 
 

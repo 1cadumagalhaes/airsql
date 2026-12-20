@@ -868,6 +868,37 @@ def _define_etl_decorators(
     return arms
 
 
+def _define_file_pipeline_decorators(
+    dst: Table, src: Table
+) -> list[tuple[str, object, str | None, str | None]]:
+    from airsql import sql  # noqa: PLC0415
+
+    src_uri, dst_uri = src.as_asset().uri, dst.as_asset().uri
+    export_uri = 'file:///tmp/compat_export.parquet'
+    arms: list[tuple[str, object, str | None, str | None]] = []
+
+    @sql.export(
+        path=export_uri,
+        source_conn='compat_pg',
+        source_table=src,
+    )
+    def compat_export() -> str:
+        return 'SELECT 1 AS id'
+
+    arms.append(_decorator_metadata('export', compat_export(), src_uri, export_uri))
+
+    @sql.load(
+        output_table=dst,
+        path=export_uri,
+        if_exists='replace',
+    )
+    def compat_load() -> object:
+        return None
+
+    arms.append(_decorator_metadata('load', compat_load(), export_uri, dst_uri))
+    return arms
+
+
 def _define_read_decorators(
     src: Table,
 ) -> list[tuple[str, object, str | None, str | None]]:
@@ -1006,6 +1037,7 @@ def _check_decorators_public_api() -> str:
         arms = [
             *_define_query_decorators(dst, src),
             *_define_etl_decorators(dst, src),
+            *_define_file_pipeline_decorators(dst, src),
             *_define_read_decorators(src),
             *_define_dataframe_decorators(dst),
         ]
@@ -1026,6 +1058,8 @@ def _check_decorators_public_api() -> str:
         'check',
         'extract_and_load',
         'extract_and_merge',
+        'export',
+        'load',
     }
     _assert_condition(
         set(names) == expected_names and len(names) == len(expected_names),
