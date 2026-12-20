@@ -378,7 +378,7 @@ class TestTrailingSemicolons:
         def append_row() -> str:
             return append_sql
 
-        append_row().execute({})
+        _op(append_row()).execute({})
         with pg_engine.connect() as conn:
             rows = conn.execute(
                 text('SELECT id, status, amount, tag FROM public.semi_dst ORDER BY id')
@@ -403,7 +403,7 @@ class TestTrailingSemicolons:
         def merge_rows() -> str:
             return merge_sql
 
-        merge_rows().execute({})
+        _op(merge_rows()).execute({})
         with pg_engine.connect() as conn:
             rows = conn.execute(
                 text('SELECT id, status, amount, tag FROM public.semi_dst ORDER BY id')
@@ -429,7 +429,7 @@ class TestTrailingSemicolons:
         def dry_query() -> str:
             return dry_sql
 
-        dry_query().execute({})
+        _op(dry_query()).execute({})
 
         backend = PostgresBackend('postgres_default')
         summary = backend.execute_sql_to_table(
@@ -445,7 +445,7 @@ class TestTrailingSemicolons:
         def dry_existing() -> str:
             return dry_sql
 
-        dry_existing().execute({})
+        _op(dry_existing()).execute({})
         with pg_engine.connect() as conn:
             dry_exists = conn.execute(
                 text("SELECT to_regclass('public.semi_dry') IS NOT NULL")
