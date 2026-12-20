@@ -55,6 +55,11 @@ transfer = PostgresToBigQueryOperator(
 | `cleanup_temp_files` | `bool` | Não | Limpar arquivos temporários do GCS (padrão: `True`) |
 | `emit_asset` | `bool` | Não | Emitir `inlets`/`outlets` de `Asset` do Airflow (padrão: `True`) |
 | `dry_run` | `bool` | Não | Simular sem gravar (padrão: `False`) |
+| `deferrable` | `bool` | Não | Liberar o slot do worker usando `BigQueryInsertJobTrigger` (padrão: `False`) |
+| `durable` | `bool` | Não | Habilitar checkpoints no `task_state_store` do Airflow 3.3+ e reconciliação determinística de jobs (padrão: `True`) |
+| `poll_interval` | `float` | Não | Intervalo de polling do trigger em segundos quando `deferrable=True` (padrão: `4.0`) |
+| `cancel_on_kill` | `bool` | Não | Cancelar o job de carga ativo no BigQuery ao encerrar a task ou atingir timeout (padrão: `True`) |
+| `job_timeout_ms` | `int \| None` | Não | Timeout do job de carga no BigQuery em milissegundos (padrão: `None`) |
 
 *É obrigatório informar `sql` ou `source_project_dataset_table`. `dataset_location` (ou seu alias `location`) é resolvido (`dataset_location` / `location` → `extra.location` da conexão → `'us-central1'`) e encaminhado tanto à criação do dataset quanto ao `GCSToBigQueryOperator` delegado.
 
@@ -209,6 +214,31 @@ export = PostgresToBigQueryOperator(
 4. Gera o schema do BigQuery automaticamente
 5. Carrega os dados do GCS para o BigQuery
 6. Limpa os arquivos temporários do GCS
+
+## Execução Deferrable, Checkpoints e Proteção de Staging
+
+O `PostgresToBigQueryOperator` pode liberar o worker do Airflow enquanto o job de carga do BigQuery executa remotamente. O operador externo controla o staging PostgreSQL → GCS (mantendo o streaming síncrono nativo de `COPY`/shards do `PostgresToGCSOperator(..., create_only=True)`), o envio da carga ao BigQuery (`client.load_table_from_uri`), o defer (`BigQueryInsertJobTrigger` via `execute_complete`), a sondagem do estado do job, o cancelamento (`on_kill`) e a limpeza vinculada à geração dos shards de dados e do JSON de schema.
+
+- **Checkpoints**: checkpoints contendo apenas primitivos são persistidos nas chaves de fase `transfer` e `bq_load` (acompanhando os estágios `pg_staged`, `bq_load_pending`, `bq_load_committed`, `completed`, `failed`).
+- **Verificação do job em execução**: o operador consulta o estado atual do job no BigQuery antes de apagar o staging, de agir sobre eventos de erro do trigger ou de disparar timeout em um job de carga que já teve sucesso, evitando gravações `WRITE_APPEND` duplicadas.
+- **Proteção de job ativo**: o staging é preservado enquanto o job de carga permanece ativo (`cancel_on_kill=False`, erro de cancelamento ou cancelamento assíncrono ainda não terminal).
+- **Retentativas**: uma retentativa após `pg_staged` verifica as gerações atuais dos objetos no GCS e ignora a reextração do PostgreSQL quando os objetos de staging estão válidos.
+- **Caminhos síncronos**: exportações com zero linhas permanecem síncronas e nunca fazem defer. `dry_run=True` nunca faz defer nem grava checkpoints, e o fallback síncrono legado roda quando `deferrable=False`, o `task_state_store` está inativo e `job_timeout_ms is None`.
+
+```python
+export = PostgresToBigQueryOperator(
+    task_id='deferrable_pg_to_bq',
+    sql='SELECT * FROM analytics.monthly_report',
+    destination_project_dataset_table='my-project.analytics.monthly_reports',
+    postgres_conn_id='postgres_default',
+    gcs_bucket='temp-export-bucket',
+    deferrable=True,
+    durable=True,
+    poll_interval=4.0,
+    cancel_on_kill=True,
+    job_timeout_ms=600_000,
+)
+```
 
 ## Seleção de Formato
 

@@ -55,6 +55,11 @@ transfer = PostgresToBigQueryOperator(
 | `emit_asset` | `bool` | No | Emit Airflow Asset `inlets`/`outlets` (default: `True`) |
 | `cleanup_temp_files` | `bool` | No | Clean up staged GCS files (default: `True`) |
 | `dry_run` | `bool` | No | Simulate without writing (default: `False`) |
+| `deferrable` | `bool` | No | Release the Airflow worker slot using `BigQueryInsertJobTrigger` (default: `False`) |
+| `durable` | `bool` | No | Enable Airflow 3.3+ task-state-store checkpointing and deterministic job reconciliation (default: `True`) |
+| `poll_interval` | `float` | No | Trigger polling interval in seconds when `deferrable=True` (default: `4.0`) |
+| `cancel_on_kill` | `bool` | No | Cancel the active BigQuery load job on kill or timeout (default: `True`) |
+| `job_timeout_ms` | `int \| None` | No | BigQuery load job timeout in milliseconds (default: `None`) |
 
 *Either `sql` or `source_project_dataset_table` is required. `dataset_location` (or its alias `location`) is resolved (`dataset_location` / `location` → connection `extra.location` → `'us-central1'`) and passed to both dataset creation and the delegated `GCSToBigQueryOperator`.
 
@@ -215,6 +220,31 @@ export = PostgresToBigQueryOperator(
 4. Generates BigQuery schema automatically
 5. Loads data from GCS to BigQuery
 6. Cleans up temporary GCS files
+
+## Deferrable Execution, Checkpoints, and Staging Protection
+
+`PostgresToBigQueryOperator` can release the Airflow worker while the BigQuery load job runs remotely. The outer operator owns PostgreSQL-to-GCS staging (keeping native synchronous `PostgresToGCSOperator(..., create_only=True)` `COPY`/shard streaming), BigQuery load submission (`client.load_table_from_uri`), deferral (`BigQueryInsertJobTrigger` via `execute_complete`), job-state probing, cancellation (`on_kill`), and generation-bound cleanup of data shards and schema JSON.
+
+- **Checkpoints**: primitive-only checkpoints are persisted under the `transfer` and `bq_load` phase keys (tracking stages `pg_staged`, `bq_load_pending`, `bq_load_committed`, `completed`, `failed`).
+- **Live job verification**: the operator checks live BigQuery job state before deleting staging, acting on trigger error events, or raising timeout on an already-succeeded load job, preventing duplicate `WRITE_APPEND` writes.
+- **Active-job protection**: staging is preserved while a load job remains active (`cancel_on_kill=False`, a cancel error, or an async cancel that is not yet terminal).
+- **Retries**: a retry after `pg_staged` verifies live GCS object generations and skips PostgreSQL re-extraction when the staged objects are valid.
+- **Synchronous paths**: zero-row exports remain synchronous and never defer. `dry_run=True` never defers or writes checkpoints, and the legacy synchronous fallback runs when `deferrable=False`, `task_state_store` is inactive, and `job_timeout_ms is None`.
+
+```python
+export = PostgresToBigQueryOperator(
+    task_id='deferrable_pg_to_bq',
+    sql='SELECT * FROM analytics.monthly_report',
+    destination_project_dataset_table='my-project.analytics.monthly_reports',
+    postgres_conn_id='postgres_default',
+    gcs_bucket='temp-export-bucket',
+    deferrable=True,
+    durable=True,
+    poll_interval=4.0,
+    cancel_on_kill=True,
+    job_timeout_ms=600_000,
+)
+```
 
 ## Format Selection
 
