@@ -13,7 +13,7 @@ import threading
 import time
 import types
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from airflow.sdk import Asset, BaseOperator, XComArg
@@ -74,6 +74,7 @@ _TRY_SLUG = 'try_{{ try_number | default(1) }}'
 _STAGING_DIRECTIONS = frozenset({'bigquery_to_postgres', 'postgres_to_bigquery'})
 _VALID_FAILURE_MODES = frozenset({'fail_fast', 'continue'})
 _VALID_RETRY_POLICIES = frozenset({'fail', 'replay', 'skip'})
+WATCHER_ITEM_XCOM_PREFIX = 'airsql_mt_item_'
 _ITEM_ID_RE = re.compile(r'^[A-Za-z0-9._-]+$')
 _MAX_ITEM_ID_LEN = 64
 _MAX_ERROR_LEN = 1024
@@ -208,6 +209,8 @@ class _RunState:
     generations: dict[int, int]
     results_by_index: dict[int, dict[str, Any]]
     resumed_count: int = 0
+    published_indices: set[int] = field(default_factory=set)
+    started_indices: set[int] = field(default_factory=set)
 
 
 @contextlib.contextmanager
@@ -750,6 +753,11 @@ def _sanitize_bounded_text(value: str, max_len: int) -> str:
     return redacted
 
 
+def watcher_item_xcom_key(item_id: str) -> str:
+    """Return the per-item XCom key consumed by watcher tasks."""
+    return f'{WATCHER_ITEM_XCOM_PREFIX}{item_id}'
+
+
 def _extract_rows_loaded(summary: object) -> int | None:
     if not isinstance(summary, Mapping):
         return None
@@ -785,6 +793,66 @@ def _base_item_result(
         'result': None,
         'error': None,
     }
+
+
+def _build_item_xcom_payload(
+    res: Mapping[str, Any],
+    *,
+    from_checkpoint: bool = False,
+) -> dict[str, Any]:
+    """Build a bounded, credential-safe per-item XCom payload."""
+    raw_duration = res.get('duration_seconds')
+    duration_seconds: float | int = 0.0
+    if isinstance(raw_duration, (int, float)) and not isinstance(raw_duration, bool):
+        duration_seconds = (
+            float(raw_duration) if math.isfinite(float(raw_duration)) else 0.0
+        )
+    raw_error = res.get('error')
+    error_text = (
+        _sanitize_bounded_text(str(raw_error), _MAX_ERROR_LEN)
+        if raw_error is not None
+        else None
+    )
+    raw_reason = res.get('reason')
+    reason_text = (
+        _sanitize_bounded_text(str(raw_reason), _MAX_REASON_LEN)
+        if raw_reason is not None
+        else None
+    )
+    return {
+        'schema_version': 1,
+        'index': res.get('index'),
+        'item_id': str(res.get('item_id') or ''),
+        'direction': str(res.get('direction') or ''),
+        'task_id': str(res.get('task_id') or ''),
+        'destination': str(res.get('destination') or ''),
+        'status': str(res.get('status') or ''),
+        'duration_seconds': duration_seconds,
+        'dry_run': bool(res.get('dry_run', False)),
+        'rows_loaded': _as_optional_int(res.get('rows_loaded')),
+        'error': error_text,
+        'reason': reason_text,
+        'from_checkpoint': bool(from_checkpoint),
+        **(
+            {'not_started': res['not_started']}
+            if isinstance(res.get('not_started'), bool)
+            else {}
+        ),
+    }
+
+
+def _push_item_status_xcom(
+    context: Context,
+    item_id: str,
+    payload: Mapping[str, Any],
+) -> None:
+    """Push one per-item status XCom from the coordinator thread."""
+    if not isinstance(context, Mapping):
+        return
+    ti = context.get('ti') or context.get('task_instance')
+    xcom_push = getattr(ti, 'xcom_push', None)
+    if callable(xcom_push):
+        xcom_push(key=watcher_item_xcom_key(item_id), value=dict(payload))
 
 
 def _encode_result_metadata(value: object) -> dict[str, CheckpointPrimitive]:
@@ -1271,6 +1339,8 @@ class MultiTransferOperator(BaseOperator):
         max_workers: int = 1,
         durable: bool = True,
         non_idempotent_retry_policy: Literal['fail', 'replay', 'skip'] = 'fail',
+        publish_item_xcom: bool = False,
+        fail_on_item_failure: bool = True,
         **shared_defaults: object,
     ) -> None:
         items, explicit_item_ids = _validate_transfers_arg(
@@ -1294,6 +1364,8 @@ class MultiTransferOperator(BaseOperator):
         self.non_idempotent_retry_policy: Literal['fail', 'replay', 'skip'] = (
             non_idempotent_retry_policy
         )
+        self.publish_item_xcom = publish_item_xcom
+        self.fail_on_item_failure = fail_on_item_failure
         self.shared_defaults = dict(transfer_defaults)
         self.last_results: list[dict[str, Any]] = []
         self._explicit_temp_indices: set[int] = set()
@@ -1357,6 +1429,111 @@ class MultiTransferOperator(BaseOperator):
             resolved.append((direction, cfg, dest_label))
 
         return resolved, inlets, outlets
+
+    def _publish_item_result_xcom(
+        self,
+        context: Context,
+        item: _PreparedItem,
+        res: Mapping[str, Any],
+        *,
+        from_checkpoint: bool = False,
+        state: _RunState | None = None,
+    ) -> None:
+        if not self.publish_item_xcom:
+            return
+        payload = _build_item_xcom_payload(res, from_checkpoint=from_checkpoint)
+        _push_item_status_xcom(context, item.item_id, payload)
+        if state is not None:
+            state.published_indices.add(item.index)
+
+    def _publish_resolved_xcoms(
+        self,
+        context: Context,
+        prepared: Sequence[_PreparedItem],
+        results_by_index: Mapping[int, dict[str, Any]],
+        state: _RunState,
+    ) -> None:
+        if not self.publish_item_xcom:
+            return
+        for item in prepared:
+            res = results_by_index.get(item.index)
+            if res is not None:
+                self._publish_item_result_xcom(
+                    context,
+                    item,
+                    res,
+                    from_checkpoint=True,
+                    state=state,
+                )
+
+    def _publish_cancelled_items(
+        self,
+        context: Context,
+        prepared: Sequence[_PreparedItem],
+        state: _RunState,
+        reason: str,
+    ) -> None:
+        if not self.publish_item_xcom:
+            return
+        for item in prepared:
+            if (
+                item.index in state.results_by_index
+                or item.index in state.published_indices
+            ):
+                continue
+            res = _base_item_result(
+                item.index,
+                item.item_id,
+                item.direction,
+                item.op.task_id,
+                item.destination,
+                'cancelled',
+                0.0,
+                dry_run=item.dry_run,
+            )
+            res['reason'] = reason
+            res['not_started'] = item.index not in state.started_indices
+            payload = _build_item_xcom_payload(res)
+            with contextlib.suppress(Exception):
+                _push_item_status_xcom(context, item.item_id, payload)
+            state.published_indices.add(item.index)
+
+    def _publish_cancelled_unfinished(
+        self,
+        context: Context,
+        to_run: Sequence[_PreparedItem],
+        state: _RunState,
+        exc: BaseException | None = None,
+    ) -> None:
+        self._publish_cancelled_items(
+            context, list(to_run), state, self._cancellation_reason(exc)
+        )
+
+    def _finish_concurrent_fatal(
+        self,
+        context: Context,
+        to_run: Sequence[_PreparedItem],
+        state: _RunState,
+        first_error: BaseException | None,
+        cancel_event: threading.Event,
+    ) -> BaseException | None:
+        fatal = first_error
+        if fatal is None and cancel_event.is_set():
+            fatal = AirflowException(
+                'MultiTransferOperator cancelled before all items completed'
+            )
+        if fatal is not None:
+            self._publish_cancelled_unfinished(context, to_run, state, fatal)
+        return fatal
+
+    def _cancellation_reason(self, exc: BaseException | None = None) -> str:
+        if exc is not None and not isinstance(exc, Exception):
+            return 'producer cancelled before item completed'
+        if exc is not None and 'cancelled' in str(exc).lower():
+            return 'producer cancelled before item completed'
+        if self.on_item_failure == 'fail_fast':
+            return 'aborted after fail_fast item failure'
+        return 'producer cancelled before item completed'
 
     def get_openlineage_facets_on_start(self) -> object:
         """Return OpenLineage facets from operator inlets and outlets."""
@@ -1623,6 +1800,7 @@ class MultiTransferOperator(BaseOperator):
         item: _PreparedItem,
         outcome: _WorkerOutcome,
         state: _RunState,
+        context: Context,
     ) -> dict[str, Any] | None:
         gen = state.generations.get(item.index, 0)
         if outcome.status == 'deferred':
@@ -1674,11 +1852,13 @@ class MultiTransferOperator(BaseOperator):
                 err_text,
                 exc_info=outcome.exc,
             )
+            self._publish_item_result_xcom(context, item, res, state=state)
             if self.on_item_failure == 'fail_fast':
                 return None
             state.results_by_index[item.index] = res
             return res
         res = _outcome_to_result(item, outcome)
+        xcom_res = res
         try:
             state.store.save(
                 _build_item_checkpoint(
@@ -1710,7 +1890,9 @@ class MultiTransferOperator(BaseOperator):
                     result_dict=safe_res,
                 )
             )
+            xcom_res = safe_res
         state.results_by_index[item.index] = res
+        self._publish_item_result_xcom(context, item, xcom_res, state=state)
         if outcome.status == 'skipped':
             self.log.info(
                 'Item %d (%s) -> %s skipped in %.2fs: %s',
@@ -1750,6 +1932,7 @@ class MultiTransferOperator(BaseOperator):
                 state.generations.get(item.index, 0),
             )
         )
+        state.started_indices.add(item.index)
         t0 = time.monotonic()
         with ops_lock:
             active_ops[item.index] = item.op
@@ -1774,7 +1957,7 @@ class MultiTransferOperator(BaseOperator):
                 reason,
                 None,
             )
-            self._record_item_outcome(item, outcome, state)
+            self._record_item_outcome(item, outcome, state, context)
         except Exception as exc:
             outcome = _WorkerOutcome(
                 item.index,
@@ -1786,7 +1969,7 @@ class MultiTransferOperator(BaseOperator):
                 None,
                 exc,
             )
-            self._record_item_outcome(item, outcome, state)
+            self._record_item_outcome(item, outcome, state, context)
             if self.on_item_failure == 'fail_fast':
                 raise
         else:
@@ -1800,7 +1983,7 @@ class MultiTransferOperator(BaseOperator):
                 None,
                 None,
             )
-            self._record_item_outcome(item, outcome, state)
+            self._record_item_outcome(item, outcome, state, context)
         finally:
             with ops_lock:
                 active_ops.pop(item.index, None)
@@ -1839,6 +2022,7 @@ class MultiTransferOperator(BaseOperator):
         in_flight: dict[Future[_WorkerOutcome], _PreparedItem],
         state: _RunState,
         first_error: BaseException | None,
+        context: Context,
     ) -> tuple[bool, BaseException | None]:
         stop_scheduling = False
         for fut in sorted(done, key=lambda f: in_flight[f].index):
@@ -1849,7 +2033,7 @@ class MultiTransferOperator(BaseOperator):
                 if state.generations.get(item.index, 0) == 0:
                     state.store.delete(_item_phase_key(item.item_id))
                 continue
-            self._record_item_outcome(item, outcome, state)
+            self._record_item_outcome(item, outcome, state, context)
             if outcome.status == 'deferred':
                 stop_scheduling = True
                 if first_error is None:
@@ -1899,6 +2083,7 @@ class MultiTransferOperator(BaseOperator):
                             state.generations.get(item.index, 0),
                         )
                     )
+                    state.started_indices.add(item.index)
                     fut = executor.submit(
                         _run_worker_item,
                         item,
@@ -1917,18 +2102,21 @@ class MultiTransferOperator(BaseOperator):
                 )
                 if done:
                     stop_now, first_error = self._process_finished_futures(
-                        done, in_flight, state, first_error
+                        done, in_flight, state, first_error, context
                     )
                     stop_scheduling = stop_scheduling or stop_now
                 if cancel_event.is_set():
                     stop_scheduling = True
-        except BaseException:
+        except BaseException as exc:
             stop_scheduling = True
             cancel_event.set()
             self._cancel_active_ops()
             if in_flight:
                 done, _ = concurrent.futures.wait(list(in_flight))
-                self._process_finished_futures(done, in_flight, state, first_error)
+                self._process_finished_futures(
+                    done, in_flight, state, first_error, context
+                )
+            self._publish_cancelled_unfinished(context, to_run, state, exc)
             raise
         finally:
             executor.shutdown(wait=True)
@@ -1936,11 +2124,9 @@ class MultiTransferOperator(BaseOperator):
             self._active_ops_lock = None
             self._active_ops = None
 
-        if first_error is None and cancel_event.is_set():
-            return AirflowException(
-                'MultiTransferOperator cancelled before all items completed'
-            )
-        return first_error
+        return self._finish_concurrent_fatal(
+            context, to_run, state, first_error, cancel_event
+        )
 
     def _finalize_run(
         self,
@@ -1979,13 +2165,14 @@ class MultiTransferOperator(BaseOperator):
         if failures:
             if self.on_item_failure == 'continue':
                 _push_failure_results_xcom(context, results)
-            details = '; '.join(
-                f'item {r["index"]} ({r["destination"]}): {r["error"]}'
-                for r in failures
-            )
-            raise RuntimeError(
-                f'{len(failures)}/{len(results)} transfer(s) failed: {details}'
-            )
+            if self.on_item_failure == 'fail_fast' or self.fail_on_item_failure:
+                details = '; '.join(
+                    f'item {r["index"]} ({r["destination"]}): {r["error"]}'
+                    for r in failures
+                )
+                raise RuntimeError(
+                    f'{len(failures)}/{len(results)} transfer(s) failed: {details}'
+                )
         return results
 
     def _finalize_failure(
@@ -2058,10 +2245,17 @@ class MultiTransferOperator(BaseOperator):
                         'MultiTransferOperator cancelled before all items completed'
                     )
                     break
+        except TaskDeferred:
+            raise
+        except BaseException as exc:
+            self._publish_cancelled_unfinished(context, to_run, state, exc)
+            raise
         finally:
             self._active_cancel_event = None
             self._active_ops_lock = None
             self._active_ops = None
+        if fatal is not None:
+            self._publish_cancelled_unfinished(context, to_run, state, fatal)
         return fatal
 
     def _execute_item_batch(
@@ -2072,7 +2266,9 @@ class MultiTransferOperator(BaseOperator):
         plan_gen: int,
         item_count: int,
         started_at: float,
+        prepared: Sequence[_PreparedItem] | None = None,
     ) -> list[dict[str, Any]]:
+        all_items = list(prepared) if prepared is not None else list(to_run)
         fatal: BaseException | None = None
         try:
             if self.max_workers > 1:
@@ -2083,10 +2279,14 @@ class MultiTransferOperator(BaseOperator):
                 )
         except TaskDeferred:
             raise
-        except BaseException:
+        except BaseException as exc:
+            reason = self._cancellation_reason(exc)
+            self._publish_cancelled_items(context, all_items, state, reason)
             self._finalize_failure(state, plan_gen, item_count, started_at)
             raise
         if fatal is not None:
+            reason = self._cancellation_reason(fatal)
+            self._publish_cancelled_items(context, all_items, state, reason)
             self._finalize_failure(state, plan_gen, item_count, started_at)
             raise fatal
         return self._finalize_run(context, state, plan_gen, item_count, started_at)
@@ -2117,8 +2317,15 @@ class MultiTransferOperator(BaseOperator):
             results_by_index=results_by_index,
             resumed_count=resumed,
         )
+        self._publish_resolved_xcoms(context, prepared, results_by_index, state)
         return self._execute_item_batch(
-            to_run, context, state, plan_gen, len(prepared), started_at
+            to_run,
+            context,
+            state,
+            plan_gen,
+            len(prepared),
+            started_at,
+            prepared=prepared,
         )
 
     def _restore_other_item(
@@ -2227,6 +2434,7 @@ class MultiTransferOperator(BaseOperator):
         self._active_cancel_event = cancel_event
         self._active_ops_lock = ops_lock
         self._active_ops = active_ops
+        state.started_indices.add(target_item.index)
         t0 = time.monotonic()
         try:
             try:
@@ -2252,7 +2460,7 @@ class MultiTransferOperator(BaseOperator):
                     reason,
                     None,
                 )
-                self._record_item_outcome(target_item, outcome, state)
+                self._record_item_outcome(target_item, outcome, state, context)
             except MultiTransferCheckpointError:
                 self._finalize_failure(state, plan_gen, item_count, started_at)
                 raise
@@ -2267,7 +2475,7 @@ class MultiTransferOperator(BaseOperator):
                     None,
                     exc,
                 )
-                self._record_item_outcome(target_item, outcome, state)
+                self._record_item_outcome(target_item, outcome, state, context)
                 if self.on_item_failure == 'fail_fast':
                     self._finalize_failure(state, plan_gen, item_count, started_at)
                     raise
@@ -2285,7 +2493,7 @@ class MultiTransferOperator(BaseOperator):
                     None,
                     None,
                 )
-                self._record_item_outcome(target_item, outcome, state)
+                self._record_item_outcome(target_item, outcome, state, context)
         finally:
             self._active_cancel_event = None
             self._active_ops_lock = None
@@ -2333,26 +2541,46 @@ class MultiTransferOperator(BaseOperator):
             results_by_index=results_by_index,
             resumed_count=resumed,
         )
-        self._run_resumed_target_item(
-            prepared[item_index],
-            child_method_name,
-            child_kwargs,
-            saved_temp_path,
+        self._publish_resolved_xcoms(context, prepared, results_by_index, state)
+        try:
+            self._run_resumed_target_item(
+                prepared[item_index],
+                child_method_name,
+                child_kwargs,
+                saved_temp_path,
+                context,
+                event,
+                state,
+                plan_gen,
+                len(prepared),
+                started_at,
+            )
+        except TaskDeferred:
+            raise
+        except BaseException as exc:
+            self._publish_cancelled_items(
+                context,
+                prepared,
+                state,
+                self._cancellation_reason(exc),
+            )
+            raise
+        return self._execute_item_batch(
+            remaining,
             context,
-            event,
             state,
             plan_gen,
             len(prepared),
             started_at,
-        )
-        return self._execute_item_batch(
-            remaining, context, state, plan_gen, len(prepared), started_at
+            prepared=prepared,
         )
 
 
 __all__ = [
+    'WATCHER_ITEM_XCOM_PREFIX',
     'AmbiguousNonIdempotentRetryError',
     'CheckpointPlanMismatchError',
     'MultiTransferCheckpointError',
     'MultiTransferOperator',
+    'watcher_item_xcom_key',
 ]

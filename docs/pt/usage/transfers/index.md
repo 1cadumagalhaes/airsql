@@ -22,6 +22,7 @@ Os operadores de transferência lidam com fluxos de ETL com validação integrad
 | [`BigQueryCopyTableOperator`](bigquery-copy-load.md) | BigQuery | BigQuery | Cópia direta de tabelas no BigQuery |
 | [`BigQueryLoadRecordsOperator`](bigquery-copy-load.md) | Registros / GCS | BigQuery | Carga de registros em memória ou URIs do GCS |
 | [`MultiTransferOperator`](#multitransferoperator) | Múltiplas | Múltiplas | Executa um lote heterogêneo de transferências em uma task |
+| [`MultiTransferTaskGroup`](#modo-watcher-multitransfertaskgroup) / [`build_multi_transfer`](#modo-watcher-multitransfertaskgroup) | Múltiplas | Múltiplas | Topologia opt-in com produtor e um sensor watcher por item, assets e fan-out por tabela |
 
 ## Exemplo Rápido
 
@@ -198,6 +199,178 @@ Carga e ambiente: 30 tabelas independentes `gcs_to_postgres` × 2.000 linhas cad
 | `MultiTransferOperator(max_workers=4)` | 2.3442 | 2.0181–2.3918 | 4 | 0.698 (0.697–0.745) | 212.50 |
 
 Neste container local com 2 vCPUs, GCS em memória (zero latência de rede remota) e `n=3` execuções, os intervalos de wall time se sobrepõem entre configurações e a contenção local de CPU/GIL limita o ganho de velocidade. Não é possível atribuir a pequena diferença de mediana entre serial e `max_workers=1` somente ao checkpointing, e `max_workers=4` não é mais rápido que serial nesta carga local em memória. Este benchmark **não** promete um ganho de velocidade fixo. O que ele comprova é o limite estrito de conexões (`1` vs `4`), a sobreposição concorrente equivalente a uma linha de base crua com threads (`2.3442 s` vs `2.4942 s`) e o overhead limitado de heap Python (`~0.70 MiB` rastreados vs `~210–218 MiB` de RSS de processo de linha de base). A vazão real depende da latência de I/O remota de GCS/BigQuery/banco e dos orçamentos de conexão disponíveis.
+
+### Modo Watcher (`MultiTransferTaskGroup`)
+
+Além da execução padrão em task única, o AirSQL oferece uma topologia **opt-in** de watcher: uma task produtora executa o lote e cada item ganha um sensor leve `MultiTransferWatcherSensor` no grafo da DAG. Use `MultiTransferTaskGroup` diretamente ou `build_multi_transfer(..., execution_mode=MultiTransferExecutionMode.WATCHER)`.
+
+#### Padrão Econômico em Custo
+
+A execução em task única (`MultiTransferOperator` ou `execution_mode='single_task'`) continua sendo o padrão mais barato: uma única task emite os `Asset`s por tabela e os datasets OpenLineage a partir de uma única execução, sem sensores extras, sem despertares adicionais de worker e sem pods adicionais. Opte pela topologia watcher quando precisar de visibilidade por tabela no grafo da DAG, fan-out downstream por tabela ou retentativa por item.
+
+#### Topologia Watcher Opt-in
+
+- Uma task produtora executa as transferências concorrentemente com `max_workers=N`, `emit_asset=False` e `publish_item_xcom=True`. Não existem arestas `producer >> watcher`: os sensores acompanham a conclusão observando XComs e o estado do produtor.
+- N sensores leves `MultiTransferWatcherSensor` acompanham a conclusão por item via chaves XCom limitadas e mascaradas (`airsql_mt_item_<item_id>`).
+- Cada watcher concluído emite outlets `Asset` e datasets OpenLineage por tabela e habilita fan-out downstream por tabela com `group.watchers['...'] >> ...` ou `group['...']`.
+- O produtor mantém `inlets` e `outlets` vazios (`emit_asset=False`); a união de `inlets`/`outlets` dos watchers e as facets OpenLineage coincidem com o `MultiTransferOperator` em task única, respeitando `emit_asset=False` por item.
+
+#### Exemplo Completo com `MultiTransferTaskGroup`
+
+```python
+from airflow.sdk import dag
+from airsql.transfers import MultiTransferTaskGroup, PostgresToBigQueryOperator
+
+
+@dag(schedule='@daily')
+def nightly_transfers_dag():
+    group = MultiTransferTaskGroup(
+        group_id='nightly_transfers',
+        postgres_conn_id='postgres_default',
+        gcp_conn_id='google_cloud_default',
+        gcs_bucket='temp-bucket',
+        max_workers=4,
+        on_item_failure='continue',
+        fail_producer_on_item_failure=False,
+        producer_executor='KubernetesExecutor',
+        watcher_executor='CeleryExecutor',  # ou 'LocalExecutor'
+        producer_executor_config={'image': 'my-registry/airsql-worker:latest'},
+        watcher_executor_config={'queue': 'default'},
+        producer_kwargs={'retries': 0},
+        watcher_kwargs={'retries': 2},
+        deferrable=True,
+        start_from_trigger=True,
+        transfers=[
+            {
+                'direction': 'bigquery_to_postgres',
+                'item_id': 'orders_bq_to_pg',
+                'source_project_dataset_table': 'project.analytics.orders_{{ ds_nodash }}',
+                'destination_table': 'warehouse.orders',
+            },
+            {
+                'direction': 'gcs_to_postgres',
+                'item_id': 'rates_gcs_to_pg',
+                'bucket_name': 'source-bucket',
+                'object_name': 'rates/{{ ds_nodash }}.csv',
+                'target_table_name': 'warehouse.rates',
+                'replace': True,
+            },
+        ],
+    )
+
+    followup = PostgresToBigQueryOperator(
+        task_id='sync_orders_downstream',
+        sql='SELECT * FROM warehouse.orders',
+        destination_project_dataset_table='project.staging.orders_synced_{{ ds_nodash }}',
+        postgres_conn_id='postgres_default',
+        gcs_bucket='temp-bucket',
+    )
+
+    # Fan-out downstream por tabela: equivalente a group['orders_bq_to_pg']
+    group.watchers['orders_bq_to_pg'] >> followup
+
+
+nightly_transfers_dag()
+```
+
+Exemplo conciso com `build_multi_transfer`:
+
+```python
+from airsql.transfers import build_multi_transfer, MultiTransferExecutionMode
+
+group = build_multi_transfer(
+    task_id='nightly_transfers',
+    execution_mode=MultiTransferExecutionMode.WATCHER,
+    postgres_conn_id='postgres_default',
+    gcp_conn_id='google_cloud_default',
+    max_workers=4,
+    on_item_failure='continue',
+    fail_producer_on_item_failure=False,
+    producer_executor='KubernetesExecutor',
+    watcher_executor='LocalExecutor',
+    producer_executor_config={'image': 'my-registry/airsql-worker:latest'},
+    watcher_executor_config={},
+    producer_kwargs={'retries': 0},
+    watcher_kwargs={'retries': 2},
+    transfers=[
+        {
+            'direction': 'gcs_to_postgres',
+            'item_id': 'rates_gcs_to_pg',
+            'bucket_name': 'source-bucket',
+            'object_name': 'rates/{{ ds_nodash }}.csv',
+            'target_table_name': 'warehouse.rates',
+            'replace': True,
+        },
+        {
+            'direction': 'gcs_to_postgres',
+            'item_id': 'customers_gcs_to_pg',
+            'bucket_name': 'source-bucket',
+            'object_name': 'customers/{{ ds_nodash }}.csv',
+            'target_table_name': 'warehouse.customers',
+            'replace': True,
+        },
+    ],
+)
+```
+
+- Em `execution_mode='single_task'`, `build_multi_transfer` rejeita com `ValueError` os argumentos exclusivos de watcher (`producer_executor`, `watcher_executor`, `producer_executor_config`, `watcher_executor_config`, `start_from_trigger`, `fail_producer_on_item_failure`, `producer_kwargs`, `watcher_kwargs`, `poke_interval`, `timeout`, `producer_task_id`, `watcher_task_id_prefix`, `prefix_group_id`, `parent_group`, `tooltip` e `ui_color` fora dos padrões).
+- O comportamento de `deferrable` depende do modo de execução:
+    - Em `execution_mode='single_task'`, `deferrable` é encaminhado como padrão compartilhado de transferência e validado contra os parâmetros aceitos pelas direções, portanto só é aceito quando alguma direção em `transfers` o declara (e levanta `ValueError` quando combinado com `max_workers > 1`).
+    - Em `execution_mode='watcher'` (`MultiTransferTaskGroup`), `deferrable` (padrão `True`) é um parâmetro explícito do sensor watcher que controla se os watchers são adiados para o triggerer, sendo sempre aceito independentemente das direções.
+- Em modo watcher, `on_item_failure` tem padrão `'continue'` (e `fail_producer_on_item_failure` não informado segue `on_item_failure == 'fail_fast'`), enquanto `execution_mode='single_task'` tem padrão `on_item_failure='fail_fast'`.
+
+#### Início Direto pelo Triggerer (`start_from_trigger=True`)
+
+Por padrão (`start_from_trigger=None`), os sensores watcher habilitam `start_from_trigger=True` automaticamente quando `deferrable=True` no Airflow 2.10+ e 3.x (com `StartTriggerArgs` disponível), iniciando diretamente no triggerer sem subir um worker ou pod frio apenas para chamar `defer()`. A configuração sobrevive ao round-trip de `DagSerialization` (o trigger é reconstruído a partir de kwargs serializáveis). Em versões anteriores do Airflow, manter `start_from_trigger=None` (ou definir `start_from_trigger=False` / `deferrable=False`) faz fallback gracioso para o caminho normal de execução/polling; passar `start_from_trigger=True` explícito sem `StartTriggerArgs` ou com `deferrable=False` levanta `ValueError`.
+
+#### Retentativa por Item (`try_number > 1`)
+
+- Em uma retentativa (`try_number > 1`), o trigger emite `retry_fallback` imediatamente (e `execute()` / `execute_complete()` também protegem `try_number > 1`) para que **apenas a transferência que falhou seja reexecutada** — nunca o lote inteiro nem os itens irmãos.
+- O fallback usa staging isolado e escopado por tentativa (`temp/multi_transfer_watcher/...`), força `deferrable=False` nas configs do operador filho (convertendo qualquer `TaskDeferred` inesperado em `AirflowException`), propaga `on_kill()` ao filho ativo e retorna um dict com esquema compatível e `fallback_executed=True` (note que `task_id` é `<watcher>_item_<n>`).
+- **Advertência de coordenação de retentativas:** ao depender de retentativas por watcher (`watcher_kwargs={'retries': 2}`), configure `producer_kwargs={'retries': 0}`. Caso contrário, uma retentativa do produtor e o fallback do watcher podem executar o mesmo item duas vezes. Observe também que a retentativa do watcher vai direto ao fallback, sem rechecar se o produtor já concluiu o item após erro de trigger ou timeout.
+
+#### Skip, Falha e Crash do Produtor, Cancelamento e Reutilização de Checkpoint (`#58`)
+
+- Quando o produtor entra em estado terminal, o trigger recheca o XCom do item e também os XComs de fallback do lote (`multi_transfer_results` e `return_value`), evitando corridas de visibilidade de XCom.
+- Estados tratados: `producer_skipped` (skip), `producer_failed` (falha), `missing_result` (falha), `timeout` (`AirflowSensorTimeout`, ou skip com `soft_fail=True`) e erros de trigger com credenciais mascaradas.
+- Reutilização de checkpoint (`#58`): na retentativa do produtor, itens concluídos restaurados do `task_state_store` são republicados via XCom com `from_checkpoint=True`, sem reexecução.
+- Cancelamento cooperativo (`on_kill()`): o produtor publica payloads `'cancelled'` com a flag `not_started` precisa e levanta `AirflowException` mesmo com `fail_on_item_failure=False`. No fallback não idempotente (`append` / `WRITE_APPEND`), aplica-se `non_idempotent_retry_policy='fail' | 'replay' | 'skip'` — a ambiguidade só é ignorada quando o status anterior é `'cancelled'` e `not_started=True`.
+
+#### Paridade de Assets e OpenLineage
+
+`producer.inlets` e `producer.outlets` permanecem vazios (`emit_asset=False`). A união de `inlets`/`outlets` dos watchers e as facets OpenLineage coincidem com as do `MultiTransferOperator` em task única, respeitando `emit_asset=False` por item (um item com `emit_asset=False` não expõe assets no watcher).
+
+!!! warning "Advertência sobre KubernetesExecutor"
+    Mesmo com `start_from_trigger=True`, o Airflow **ainda cria um pod Kubernetes para o `execute_complete()` de cada watcher** quando o trigger dispara. O despertar simultâneo de muitos consumidores pode gargalar o agendamento de pods e a alta concorrência. Mantenha o `MultiTransferOperator` padrão em task única no `KubernetesExecutor` puro, ou use Multi-Executor (`producer_executor='KubernetesExecutor'` com `watcher_executor='CeleryExecutor'` ou `'LocalExecutor'`).
+
+#### Benchmark Medido de Topologia (30 Transferências no PostgreSQL 16)
+
+Ambiente: PostgreSQL 16.16 (`postgres:16-alpine`), Python 3.12.16, Airflow 3.4.1, 2 vCPUs, 30 tabelas independentes `gcs_to_postgres` × 2.000 linhas cada (60.000 linhas no total, CSV, `replace=True`), `FakeGCSStore` em memória, 1 aquecimento + 3 execuções cronometradas em subprocessos isolados.
+
+| Configuração | Mediana (s) | Mín–máx (s) | Pico de conexões PG | Mediana de tracemalloc (MiB) | `ru_maxrss` do subprocesso (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `n_independent_serial` (30 `GCSToPostgresOperator` sequenciais) | 1.6887 | 1.4467–1.7999 | 1 | 0.106 (0.104–0.118) | 255.14 |
+| `n_independent_mw4` (30 `GCSToPostgresOperator`, `ThreadPoolExecutor(max_workers=4)`) | 1.1535 | 1.0687–1.6212 | 4 | 0.315 (0.313–0.323) | 259.46 |
+| `single_task_mw1` (`MultiTransferOperator(max_workers=1)`) | 1.8808 | 1.8284–1.8827 | 1 | 0.599 (0.597–0.605) | 255.80 |
+| `single_task_mw4` (`MultiTransferOperator(max_workers=4)`) | 1.2997 | 1.1926–1.3765 | 4 | 0.637 (0.619–0.752) | 262.21 |
+| `watcher_mw4` (`MultiTransferTaskGroup(max_workers=4)`) | 1.3041 | 1.2970–1.3928 | 4 | 0.814 (0.800–0.937) | 262.12 |
+
+Para `watcher_mw4`, a mediana do produtor foi `1.2476 s`; o overhead in-process de 30 triggers + `execute_complete` teve mediana de `4.13 ms` (`4.03–5.48 ms`). Esses tempos são locais e in-process: excluem latência de scheduler, executor e inicialização de pods do Airflow, e **não** prometem um ganho de velocidade fixo.
+
+#### Comparação de Topologias por Executor (`N=30` transferências)
+
+| Executor | Topologia | Inicializações de task/pod (N=30) | Visibilidade por tabela no grafo | Fan-out downstream por tabela | Retentativa por item | Recomendação de uso |
+| --- | --- | --- | --- | --- | --- | --- |
+| `LocalExecutor` | `single_task` | 1 task | Não | Não | Por task (checkpoints `#58` pulam itens concluídos no Airflow >= 3.3) | Padrão econômico; ideal quando não precisa de granularidade por tabela |
+| `LocalExecutor` | `watcher` (`start_from_trigger=True`) | 1 produtor + 30 sensores leves in-process | Sim | Sim | Sim | Use quando precisar de visibilidade e fan-out por tabela sem custo de pods |
+| `LocalExecutor` | `N` tasks independentes | 30 tasks | Sim | Sim | Sim | Alternativa simples sem checkpoint de lote nem padrões compartilhados |
+| `CeleryExecutor` | `single_task` | 1 task despachada | Não | Não | Por task (checkpoints `#58` pulam itens concluídos no Airflow >= 3.3) | Padrão econômico |
+| `CeleryExecutor` | `watcher` (`start_from_trigger=True`) | 1 produtor + 30 despertares leves Celery | Sim | Sim | Sim | Boa opção com watchers Celery/Local; combine com `producer_kwargs={'retries': 0}` |
+| `CeleryExecutor` | `N` tasks independentes | 30 tasks despachadas | Sim | Sim | Sim | Só quando cada tabela precisa ser uma task isolada |
+| `KubernetesExecutor` | `single_task` | 1 pod | Não | Não | Por task (checkpoints `#58` pulam itens concluídos no Airflow >= 3.3) | Recomendado no `KubernetesExecutor` puro |
+| `KubernetesExecutor` | `watcher` (`start_from_trigger=True`) | 1 + 30 = 31 pods (cada `execute_complete()` sobe um pod) | Sim | Sim | Sim | Evite no K8s puro; risco de gargalo no agendamento de pods |
+| `KubernetesExecutor` | `N` tasks independentes | 30 pods | Sim | Sim | Sim | Só se precisar de independência total por tabela e puder pagar 30 pods |
+| Multi-Executor (`KubernetesExecutor` no produtor + `CeleryExecutor`/`LocalExecutor` nos watchers) | `watcher` (`start_from_trigger=True`) | 1 pod K8s + 30 despertares leves Celery/Local | Sim | Sim | Sim | Recomendado para watcher em Kubernetes: produtor pesado em pod e watchers leves no executor de sensores |
 
 ## Padrões de Transferência
 
