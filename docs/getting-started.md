@@ -31,7 +31,8 @@ AirSQL splits provider, DataFrame, and lineage integrations into composable extr
 | `bigquery` (alias: `google`) | `apache-airflow-providers-google>=19.5.0`, `db-dtypes>=1.4.4` | BigQuery/GCS backend, sensors, and transfers (`db-dtypes` is required for `BigQueryBackend.read_dataframe()` alongside the `dataframe` extra). |
 | `dataframe` (alias: `pandas`) | `pandas>=3.0.1`, `pyarrow>=23.0.1` | DataFrame operators (`@sql.dataframe`, `DataFrameLoadOperator`, `DataFrameMergeOperator`), Arrow dtype normalization, and Arrow/Parquet/CSV staging in transfers. |
 | `openlineage` | `apache-airflow-providers-openlineage>=2.10.0` | Optional OpenLineage facet emission (`get_openlineage_facets_on_start` / `get_openlineage_facets_on_complete`). |
-| `all` | Deduplicated union of `postgres`, `bigquery`, `dataframe`, and `openlineage` | Full-feature environments. |
+| `analysis` | `sqlglot>=30.40.0` | Optional scoped SQL binding, physical table rewriting, and column lineage (`airsql.analysis`). Loaded lazily so `import airsql` never imports `sqlglot`. |
+| `all` | Deduplicated union of `postgres`, `bigquery`, `dataframe`, `openlineage`, and `analysis` | Full-feature environments. |
 
 Install only what your DAGs need:
 
@@ -46,6 +47,9 @@ uv add "airsql[postgres,bigquery,dataframe]"
 
 # OpenLineage facet emission
 uv add "airsql[openlineage]"
+
+# Scoped SQL analysis (SQLGlot adapter)
+uv add "airsql[analysis]"
 
 # Full bundle
 uv add "airsql[all]"
@@ -65,6 +69,9 @@ pip install "airsql[postgres,bigquery,dataframe]"
 # OpenLineage facet emission
 pip install "airsql[openlineage]"
 
+# Scoped SQL analysis (SQLGlot adapter)
+pip install "airsql[analysis]"
+
 # Full bundle
 pip install "airsql[all]"
 ```
@@ -72,7 +79,7 @@ pip install "airsql[all]"
 ### `0.20.x` Compatibility Period & `1.0.0` Migration Boundary
 
 - **During `0.20.x`**, bare `pip install airsql` / `uv add airsql` keeps all existing default dependencies installed so existing DAGs do not break in a minor release.
-- **Starting in `1.0.0`**, bare `airsql` installs only the minimal core: `apache-airflow-providers-common-sql>=1.31.0`, `pydantic>=2.12.5`, and `minijinja>=3.1.0`. Provider, DataFrame, and OpenLineage integrations become strictly opt-in extras.
+- **Starting in `1.0.0`**, bare `airsql` installs only the minimal core: `apache-airflow-providers-common-sql>=1.31.0`, `pydantic>=2.12.5`, and `minijinja>=3.1.0`. Provider, DataFrame, OpenLineage, and SQL analysis integrations become strictly opt-in extras.
 
 Prepare your project for `1.0.0` by declaring the extras your DAGs use:
 

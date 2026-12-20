@@ -30,6 +30,7 @@ Two sets matter:
 | `sqlalchemy` | `>= 2.0.0` *(Airflow `3.3.1+` requires `>= 2.0.50`)* | `>= 2.0.50` *(unpinned transitive: `2.1.10`)* | `2.1.10` |
 | `psycopg[binary,pool]` | `>= 3.3.0` | `3.3.0` | `3.3.10` |
 | `db-dtypes` | `>= 1.4.4` | `1.4.4` | `1.9.0` |
+| `sqlglot` | `>= 30.40.0` | `30.40.0` | `30.41.0` |
 
 `sqlalchemy` is declared as `>= 2.0.0` for the `postgres` extra, but Apache Airflow `3.3.1+` itself pins `sqlalchemy[asyncio]>= 2.0.50`, so `2.0.50` is the effective floor in any environment that resolves Airflow successfully.
 
@@ -44,8 +45,9 @@ AirSQL splits provider, DataFrame, and lineage integrations into extras. Each pr
 | `bigquery` (alias: `google`) | `apache-airflow-providers-google>=19.5.0`, `db-dtypes>=1.4.4` | `db-dtypes` transitively installs `pandas` and `pyarrow`; `apache-airflow-providers-postgres`, `psycopg`, and `apache-airflow-providers-openlineage` stay absent. |
 | `dataframe` (alias: `pandas`) | `pandas>=3.0.1`, `pyarrow>=23.0.1` | PostgreSQL, Google/BigQuery, and OpenLineage stay absent. |
 | `openlineage` | `apache-airflow-providers-openlineage>=2.10.0` | PostgreSQL, Google/BigQuery, and pandas/PyArrow stay absent. |
-| `default` (`0.20.x` bare `airsql` compatibility period) | Core + `postgres` + `bigquery` + `dataframe` | Omits `openlineage`, so `build_openlineage_facets` returns `None`. |
-| `all` | Deduplicated union of `postgres`, `bigquery`, `dataframe`, and `openlineage` | — |
+| `analysis` | `sqlglot>=30.40.0` | PostgreSQL, Google/BigQuery, pandas/PyArrow, and OpenLineage stay absent; `import airsql` and `import airsql.analysis` do not load `sqlglot` eagerly. |
+| `default` (`0.20.x` bare `airsql` compatibility period) | Core + `postgres` + `bigquery` + `dataframe` | Omits `openlineage` and `analysis`, so `build_openlineage_facets` returns `None` and calling `airsql.analysis` raises `MissingExtraError`. |
+| `all` | Deduplicated union of `postgres`, `bigquery`, `dataframe`, `openlineage`, and `analysis` | — |
 
 See [Getting Started](getting-started.md) for install commands and the `0.20.x` → `1.0.0` migration path.
 
@@ -105,11 +107,11 @@ For the DataFrame XCom details — supported backends, payload fidelity, and obj
 
 The [`Compatibility Matrix`](https://github.com/1cadumagalhaes/airsql/blob/main/.github/workflows/compatibility.yml) workflow runs on every `push` to `main`, every `pull_request` to `main`, weekly (`0 6 * * 1` UTC, Mondays), and on `workflow_dispatch`. It uses `fail-fast: false` so one broken cell does not hide the others.
 
-It builds the AirSQL wheel and installs it into a clean isolated virtual environment (`/tmp/compat-venv`) with **zero dev dependencies** across 10 matrix cells:
+It builds the AirSQL wheel and installs it into a clean isolated virtual environment (`/tmp/compat-venv`) with **zero dev dependencies** across 11 matrix cells:
 
 - `minimum-py312`, `minimum-py313` — exact lower-bound pins from the table above.
 - `current-all-py312`, `current-all-py313` — latest resolved versions with the `[all]` extra.
-- `extra-core-py312`, `extra-postgres-py312`, `extra-bigquery-py312`, `extra-dataframe-py312`, `extra-openlineage-py312`, `extra-default-py312` — one cell per modular extras profile.
+- `extra-core-py312`, `extra-postgres-py312`, `extra-bigquery-py312`, `extra-dataframe-py312`, `extra-openlineage-py312`, `extra-analysis-py312`, `extra-default-py312` — one cell per modular extras profile.
 
 The runner is `scripts/check_compatibility.py` — standalone, zero dev dependencies — and checks:
 
@@ -138,7 +140,7 @@ uv pip install --python /tmp/compat-venv/bin/python "${WHEEL}[all]" "apache-airf
 /tmp/compat-venv/bin/python scripts/check_compatibility.py --profile current --label local-current
 ```
 
-Swap the profile (`minimum`, `current`, `all`, `core`, `postgres`, `bigquery`, `dataframe`, `openlineage`, `default`) to exercise a different cell.
+Swap the profile (`minimum`, `current`, `all`, `core`, `postgres`, `bigquery`, `dataframe`, `openlineage`, `analysis`, `default`) to exercise a different cell.
 
 ## Next Steps
 
