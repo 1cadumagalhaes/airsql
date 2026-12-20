@@ -66,6 +66,10 @@ __all__ = [
 type _Node = Any
 
 _REQUIRED_IAM_ROLES: tuple[str, ...] = ('roles/bigquery.connectionUser',)
+_ENGINE_FEDERATION_SOURCE_TYPES: dict[EngineKind, FederationSourceType] = {
+    EngineKind.POSTGRES: FederationSourceType.CLOUD_SQL_POSTGRES,
+    EngineKind.ALLOYDB: FederationSourceType.ALLOYDB_POSTGRES,
+}
 _DUMMY_ROW_ALIAS = '__airsql_row'
 _THREE_PARTS = 3
 _NUMERIC_MAX_PRECISION = 38
@@ -914,30 +918,35 @@ def _resolve_connection_and_source_type(
                         ),
                     )
                 )
+    expected = _ENGINE_FEDERATION_SOURCE_TYPES.get(source_caps.engine_kind)
     if mapping is not None and mapping.source_type is not None:
         source_type = mapping.source_type
-        inferred = False
-        if (
-            source_type is FederationSourceType.CLOUD_SQL_POSTGRES
-            and source_caps.engine_kind is EngineKind.ALLOYDB
-        ):
+        if expected is not None and source_type is not expected:
+            if (
+                source_type is FederationSourceType.ALLOYDB_POSTGRES
+                and source_caps.engine_kind is EngineKind.POSTGRES
+            ):
+                remediation = (
+                    'Declare ConnectorCapabilities(..., engine=EngineKind.ALLOYDB) '
+                    'for AlloyDB sources or set '
+                    'source_type=FederationSourceType.CLOUD_SQL_POSTGRES for '
+                    'Cloud SQL PostgreSQL.'
+                )
+            else:
+                remediation = f'Set source_type=FederationSourceType.{expected.name}.'
             rejections.append(
                 FederationRejection(
                     code=FederationRejectionCode.SOURCE_TYPE_MISMATCH,
                     message=(
-                        'FederationMapping source_type cloud_sql_postgres conflicts '
-                        'with source engine alloydb'
+                        f'FederationMapping source_type {source_type.value} conflicts '
+                        f'with source engine {source_caps.engine_kind.value}'
                     ),
                     subject=source_caps.conn_id,
-                    remediation='Set source_type=FederationSourceType.ALLOYDB_POSTGRES.',
+                    remediation=remediation,
                 )
             )
-        return connection, source_type, inferred
-    if source_caps.engine_kind is EngineKind.ALLOYDB:
-        return connection, FederationSourceType.ALLOYDB_POSTGRES, True
-    if source_caps.engine_kind is EngineKind.POSTGRES:
-        return connection, FederationSourceType.CLOUD_SQL_POSTGRES, True
-    return connection, None, False
+        return connection, source_type, False
+    return connection, expected, expected is not None
 
 
 def _check_regions(
