@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from datetime import time as dt_time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, cast
 from urllib.parse import SplitResult, urlsplit, urlunsplit
@@ -75,7 +75,9 @@ _SPOOL_MAX_BYTES = 16 * _BYTES_PER_MB
 _COPY_CHUNK_BYTES = 1 * _BYTES_PER_MB
 _DEFAULT_BQ_TIMEOUT_S = 600.0
 _MAX_DECIMAL128_PRECISION = 38
+_MAX_DECIMAL128_AUTO_SCALE = 18
 _MAX_DECIMAL256_PRECISION = 76
+_MIN_DECIMAL_CONTEXT_PREC = 80
 _DEFAULT_DECIMAL_SCALE = 9
 _DESC_MIN_TYPE_IDX = 2
 _DESC_MIN_PRECISION_IDX = 5
@@ -93,6 +95,9 @@ _PG_OID_TIME = 1083
 _PG_OID_TIMESTAMP = 1114
 _PG_OID_TIMESTAMPTZ = 1184
 _PG_OID_BYTEA = 17
+_PG_OID_JSON = 114
+_PG_OID_JSONB = 3802
+_PG_JSON_OIDS: frozenset[int] = frozenset({_PG_OID_JSON, _PG_OID_JSONB})
 
 _PG_FAMILY_MAP: dict[str, str] = {
     'bool': 'bool',
@@ -412,7 +417,7 @@ def resolve_load_source(
         )
     if isinstance(source, (ObjectStoragePath, str, Path)):
         clean_uri, embedded_conn = _normalize_single_load_path(source)
-        eff_conn = storage_conn_id if storage_conn_id is not None else embedded_conn
+        eff_conn = embedded_conn or storage_conn_id
         return ResolvedLoadSource(
             paths=(clean_uri,),
             storage_conn_id=eff_conn,
@@ -429,16 +434,12 @@ def resolve_load_source(
             clean_uris.append(clean_uri)
             if embedded_conn is not None:
                 embedded_conns.add(embedded_conn)
-        if storage_conn_id is None and len(embedded_conns) > 1:
+        if len(embedded_conns) > 1:
             raise ValueError(
                 'Multiple conflicting storage conn_ids in load source paths; '
-                'pass storage_conn_id explicitly'
+                'pass a single conn_id across paths'
             )
-        eff_conn = (
-            storage_conn_id
-            if storage_conn_id is not None
-            else next(iter(embedded_conns), None)
-        )
+        eff_conn = next(iter(embedded_conns), None) or storage_conn_id
         return ResolvedLoadSource(
             paths=tuple(clean_uris),
             storage_conn_id=eff_conn,
@@ -555,12 +556,28 @@ def _decimal_type_for_values(
     values: Sequence[Any],
     col_name: str,
 ) -> pa.DataType:
+    """Infer an Arrow decimal type for unconstrained PostgreSQL NUMERIC columns.
+
+    Fixes the Arrow decimal scale from the first batch (minimum scale 9,
+    widening to ``decimal128(38, max_scale)`` when ``9 < max_scale <= 18`` and
+    integer+scale digits fit in 38, or ``decimal256(76, max_scale)`` when
+    ``max_scale > 18`` or total digits exceed 38). If a later batch exceeds the
+    fixed scale or precision, ``_normalize_decimal_value`` raises a
+    ``ValueError`` advising an explicit ``CAST(... AS NUMERIC(p, s))`` rather
+    than silently truncating or downcasting to float.
+    """
     max_scale = _DEFAULT_DECIMAL_SCALE
     max_int_digits = 1
     for raw in values:
         if raw is None:
             continue
-        dec = raw if isinstance(raw, Decimal) else Decimal(raw)
+        try:
+            dec = raw if isinstance(raw, Decimal) else Decimal(raw)
+        except InvalidOperation as exc:
+            raise ValueError(
+                f'Invalid Decimal value {raw!r} in column {col_name!r}; '
+                'use an explicit CAST(... AS NUMERIC(p, s)) in the query'
+            ) from exc
         if not dec.is_finite():
             raise ValueError(
                 f'Non-finite Decimal value {dec!r} in column {col_name!r} '
@@ -573,7 +590,7 @@ def _decimal_type_for_values(
         if not dec.is_zero():
             max_int_digits = max(max_int_digits, dec.adjusted() + 1, 1)
     if (
-        max_scale <= _MAX_DECIMAL128_PRECISION
+        max_scale <= _MAX_DECIMAL128_AUTO_SCALE
         and max_int_digits + max_scale <= _MAX_DECIMAL128_PRECISION
     ):
         return pa.decimal128(_MAX_DECIMAL128_PRECISION, max_scale)
@@ -583,7 +600,8 @@ def _decimal_type_for_values(
     ):
         return pa.decimal256(_MAX_DECIMAL256_PRECISION, max_scale)
     raise ValueError(
-        f'Decimal values in column {col_name!r} exceed Parquet decimal256 precision'
+        f'Decimal values in column {col_name!r} exceed Parquet decimal256 precision; '
+        'use an explicit CAST(... AS NUMERIC(p, s)) in the query'
     )
 
 
@@ -653,24 +671,46 @@ def _normalize_decimal_value(
 ) -> Decimal | None:
     if raw is None:
         return None
-    dec = raw if isinstance(raw, Decimal) else Decimal(raw)
+    try:
+        dec = raw if isinstance(raw, Decimal) else Decimal(raw)
+    except InvalidOperation as exc:
+        raise ValueError(
+            f'Invalid Decimal value {raw!r} in column {col_name!r} for '
+            f'precision({precision}, {scale}); use an explicit '
+            'CAST(... AS NUMERIC(p, s)) in the query'
+        ) from exc
     if not dec.is_finite():
         raise ValueError(
             f'Non-finite Decimal value {dec!r} in column {col_name!r} '
             'cannot be exported to Parquet'
         )
-    normalized = dec.normalize()
-    norm_exp = normalized.as_tuple().exponent
-    if isinstance(norm_exp, int) and -norm_exp > scale:
+    tup = dec.as_tuple()
+    exp = tup.exponent
+    if isinstance(exp, int) and -exp > scale:
+        excess = -exp - scale
+        digits = tup.digits
+        tail = digits[-excess:] if excess <= len(digits) else digits
+        if any(d != 0 for d in tail):
+            raise ValueError(
+                f'Decimal value {dec!r} in column {col_name!r} exceeds '
+                f'Parquet scale {scale} for precision({precision}, {scale}); '
+                'use an explicit CAST(... AS NUMERIC(p, s)) in the query'
+            )
+    try:
+        with localcontext() as ctx:
+            ctx.prec = max(_MIN_DECIMAL_CONTEXT_PREC, precision + 4)
+            quantized = dec.quantize(Decimal(10) ** -scale)
+    except InvalidOperation as exc:
         raise ValueError(
-            f'Decimal value {dec!r} in column {col_name!r} exceeds '
-            f'Parquet scale {scale}'
-        )
-    quantized = dec.quantize(Decimal(10) ** -scale)
+            f'Decimal value {dec!r} in column {col_name!r} cannot be '
+            f'represented at precision({precision}, {scale}); use an explicit '
+            'CAST(... AS NUMERIC(p, s)) in the query'
+        ) from exc
     if not quantized.is_zero() and quantized.adjusted() + 1 > precision - scale:
         raise ValueError(
             f'Decimal value {dec!r} in column {col_name!r} overflows '
-            f'Parquet precision({precision}, {scale})'
+            f'Parquet precision({precision}, {scale}); use an explicit '
+            'CAST(... AS NUMERIC(p, s)) in the query'
         )
     return quantized
 
@@ -688,6 +728,8 @@ def _convert_column_to_arrow(
     values: Sequence[Any],
     arrow_type: pa.DataType,
     col_name: str,
+    *,
+    is_json: bool = False,
 ) -> pa.Array:
     types = pa.types
     if types.is_decimal(arrow_type):
@@ -703,6 +745,10 @@ def _convert_column_to_arrow(
             if v is None
             else (v.astimezone(UTC) if v.tzinfo is not None else v.replace(tzinfo=UTC))
             for v in values
+        ]
+    elif is_json:
+        converted = [
+            None if v is None else json.dumps(v, default=_json_default) for v in values
         ]
     elif types.is_string(arrow_type):
         converted = [
@@ -738,28 +784,67 @@ def _rows_to_record_batch(
     pa: ModuleType,
     rows: Sequence[Sequence[Any]],
     schema: pa.Schema,
+    *,
+    json_cols: frozenset[str] = frozenset(),
 ) -> pa.RecordBatch:
     columns = list(zip(*rows, strict=True)) if rows else [[] for _ in schema]
     arrays = [
-        _convert_column_to_arrow(pa, col_vals, field.type, field.name)
+        _convert_column_to_arrow(
+            pa,
+            col_vals,
+            field.type,
+            field.name,
+            is_json=field.name in json_cols,
+        )
         for field, col_vals in zip(schema, columns, strict=True)
     ]
     return pa.RecordBatch.from_arrays(arrays, schema=schema)
 
 
 @contextmanager
-def _pg_readonly_conn(backend: Any) -> Generator[Any]:  # noqa: ANN401
+def _pg_readonly_conn(backend: Any) -> Generator[tuple[Any, bool]]:  # noqa: ANN401
+    """Yield ``(conn, is_dedicated_readonly)`` without poisoning a caller session."""
     session_conn = getattr(backend, '_session_conn', None)
     if session_conn is not None:
-        yield session_conn
+        from airsql.backends.postgres import _lit  # noqa: PLC0415
+
+        sp = f'_airsql_exp_sp_{uuid4().hex[:8]}'
+        with session_conn.cursor() as sp_cur:
+            backend._apply_timeouts(sp_cur)
+            sp_cur.execute(_lit(f'SAVEPOINT {sp}'))
+        failed = False
+        try:
+            yield session_conn, False
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            with contextlib.suppress(Exception), session_conn.cursor() as sp_cur:
+                if failed:
+                    sp_cur.execute(_lit(f'ROLLBACK TO SAVEPOINT {sp}'))
+                sp_cur.execute(_lit(f'RELEASE SAVEPOINT {sp}'))
         return
     with backend._get_hook().get_conn() as conn:
         try:
-            yield conn
+            yield conn, True
         finally:
             rollback = getattr(conn, 'rollback', None)
             if callable(rollback):
                 rollback()
+
+
+def _iter_cursor_chunks(
+    cur: Any,  # noqa: ANN401
+    batch_size: int,
+) -> Generator[Sequence[Any]]:
+    fetchmany = getattr(cur, 'fetchmany', None)
+    if callable(fetchmany):
+        while rows := fetchmany(batch_size):
+            yield rows
+        return
+    all_rows = list(cur.fetchall())
+    for offset in range(0, len(all_rows), batch_size):
+        yield all_rows[offset : offset + batch_size]
 
 
 def _probe_pg_schema(
@@ -795,10 +880,11 @@ def _iter_pg_batches(
     if not normalized:
         raise ValueError('SQL query must not be empty')
     qp = dict(params) if params else None
-    with _pg_readonly_conn(backend) as conn:
-        with conn.cursor() as setup_cur:
-            backend._apply_timeouts(setup_cur)
-            setup_cur.execute('SET LOCAL TRANSACTION READ ONLY')
+    with _pg_readonly_conn(backend) as (conn, is_dedicated):
+        if is_dedicated:
+            with conn.cursor() as setup_cur:
+                backend._apply_timeouts(setup_cur)
+                setup_cur.execute('SET LOCAL TRANSACTION READ ONLY')
         cur_cm = (
             conn.cursor(name=f'_airsql_exp_{uuid4().hex[:12]}')
             if _supports_named_cursor(conn)
@@ -806,11 +892,15 @@ def _iter_pg_batches(
         )
         with cur_cm as cur:
             cur.execute(_lit(normalized), qp)
-            first_rows = cur.fetchmany(batch_size)
+            chunks = _iter_cursor_chunks(cur, batch_size)
+            first_rows = list(next(chunks, ()))
             desc = cur.description
             if not desc:
                 desc = _probe_pg_schema(conn, normalized, qp)
             col_metas = _extract_pg_columns(desc)
+            json_cols = frozenset(
+                meta.name for meta in col_metas if meta.type_code in _PG_JSON_OIDS
+            )
             col_samples = (
                 list(zip(*first_rows, strict=True))
                 if first_rows
@@ -823,9 +913,15 @@ def _iter_pg_batches(
             if not first_rows:
                 yield (schema, None)
                 return
-            yield (schema, _rows_to_record_batch(pa, first_rows, schema))
-            while batch_rows := cur.fetchmany(batch_size):
-                yield (schema, _rows_to_record_batch(pa, batch_rows, schema))
+            yield (
+                schema,
+                _rows_to_record_batch(pa, first_rows, schema, json_cols=json_cols),
+            )
+            for batch_rows in chunks:
+                yield (
+                    schema,
+                    _rows_to_record_batch(pa, batch_rows, schema, json_cols=json_cols),
+                )
 
 
 def _bq_field_to_arrow(pa: ModuleType, field: Any) -> pa.DataType:  # noqa: ANN401
@@ -881,6 +977,17 @@ def _extract_row_tuple(row: object, col_names: Sequence[str]) -> tuple[Any, ...]
     return tuple(cast('Sequence[Any]', row))
 
 
+def _is_nested_arrow_type(pa: ModuleType, arrow_type: pa.DataType) -> bool:
+    t = pa.types
+    return bool(
+        t.is_list(arrow_type)
+        or t.is_large_list(arrow_type)
+        or t.is_fixed_size_list(arrow_type)
+        or t.is_struct(arrow_type)
+        or t.is_map(arrow_type)
+    )
+
+
 def _align_arrow_batch(
     pa: ModuleType,
     item: Any,  # noqa: ANN401
@@ -890,8 +997,64 @@ def _align_arrow_batch(
     for batch in batches:
         if batch.num_rows == 0:
             continue
-        arrays = [batch.column(field.name).cast(field.type) for field in schema]
+        arrays: list[pa.Array] = []
+        for field in schema:
+            col = batch.column(field.name)
+            if pa.types.is_string(field.type) and _is_nested_arrow_type(pa, col.type):
+                if pa.types.is_map(col.type):
+                    serialized = [
+                        None
+                        if v is None
+                        else json.dumps(
+                            {str(k): val for k, val in v}, default=_json_default
+                        )
+                        for v in col.to_pylist()
+                    ]
+                else:
+                    serialized = [
+                        None if v is None else json.dumps(v, default=_json_default)
+                        for v in col.to_pylist()
+                    ]
+                arrays.append(pa.array(serialized, type=pa.string()))
+                continue
+            try:
+                arrays.append(col.cast(field.type))
+            except pa.ArrowException as exc:
+                raise ValueError(
+                    f'Failed to cast BigQuery column {field.name!r} from '
+                    f'{col.type} to {field.type}: {exc}'
+                ) from exc
         yield pa.RecordBatch.from_arrays(arrays, schema=schema)
+
+
+def _call_bq_job_result(
+    job: Any,  # noqa: ANN401
+    *,
+    batch_size: int,
+    timeout: float,
+) -> Any:  # noqa: ANN401
+    result_fn = job.result
+    kwargs: dict[str, Any] = {}
+    try:
+        sig = inspect.signature(result_fn)
+    except (TypeError, ValueError):
+        kwargs = {'page_size': batch_size, 'timeout': timeout}
+    else:
+        params = sig.parameters
+        has_var_kw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        if has_var_kw or (
+            'page_size' in params
+            and params['page_size'].kind is not inspect.Parameter.POSITIONAL_ONLY
+        ):
+            kwargs['page_size'] = batch_size
+        if has_var_kw or (
+            'timeout' in params
+            and params['timeout'].kind is not inspect.Parameter.POSITIONAL_ONLY
+        ):
+            kwargs['timeout'] = timeout
+    return result_fn(**kwargs)
 
 
 def _iter_bq_row_batches(
@@ -932,7 +1095,7 @@ def _iter_bq_batches(
     job = cl.query(sql, job_config=cfg, location=loc)
     tmo_ms = getattr(backend, 'job_timeout_ms', None)
     timeout = (tmo_ms / 1000.0) if tmo_ms is not None else _DEFAULT_BQ_TIMEOUT_S
-    rows_iter = job.result(page_size=batch_size, timeout=timeout)
+    rows_iter = _call_bq_job_result(job, batch_size=batch_size, timeout=timeout)
     bq_schema = getattr(rows_iter, 'schema', None) or getattr(job, 'schema', None)
     schema = _extract_bq_schema(pa, bq_schema)
     emitted = False
@@ -1137,15 +1300,25 @@ def _write_export_stream(
         written_uris=[],
     )
     schema: pa.Schema | None = None
+    failed = False
     try:
         for batch_schema, batch in batches:
             schema = batch_schema
             if batch is not None and batch.num_rows > 0:
                 state.write_batch(schema, batch)
         _finalize_empty_export(state, schema)
-    except Exception:
+    except BaseException:
+        failed = True
         state.abort_and_cleanup()
         raise
+    finally:
+        close_fn = getattr(batches, 'close', None)
+        if callable(close_fn):
+            if failed:
+                with contextlib.suppress(Exception):
+                    close_fn()
+            else:
+                close_fn()
     ref_path = glob_uri if sharded else clean_uri
     return tuple(state.written_uris), state.total_rows, state.total_bytes, ref_path
 
@@ -1169,7 +1342,7 @@ def _export_dry_run(
 
         normalized = _validate_single_statement(sql)
         pg_sql = _pg_sql()
-        with cast('Any', backend)._cur(commit=False) as cur:
+        with cast('Any', backend)._rollback_cur() as cur:
             cur.execute('SET LOCAL TRANSACTION READ ONLY')
             cur.execute(
                 pg_sql.SQL('EXPLAIN {}').format(pg_sql.SQL(_lit(normalized))),
@@ -1364,6 +1537,8 @@ def _inspect_parquet_sources(
 
 def _arrow_to_pg_type(pa: ModuleType, arrow_type: pa.DataType) -> str:
     t = pa.types
+    if t.is_dictionary(arrow_type):
+        return _arrow_to_pg_type(pa, arrow_type.value_type)
     if t.is_decimal(arrow_type):
         return f'NUMERIC({arrow_type.precision}, {arrow_type.scale})'
     if t.is_timestamp(arrow_type):
@@ -1371,10 +1546,11 @@ def _arrow_to_pg_type(pa: ModuleType, arrow_type: pa.DataType) -> str:
     type_map: tuple[tuple[Callable[[Any], bool], str], ...] = (
         (t.is_date, 'DATE'),
         (t.is_time, 'TIME'),
-        (lambda dt: t.is_int8(dt) or t.is_int16(dt), 'SMALLINT'),
-        (t.is_int32, 'INTEGER'),
-        (t.is_int64, 'BIGINT'),
-        (t.is_float32, 'REAL'),
+        (lambda dt: t.is_int8(dt) or t.is_int16(dt) or t.is_uint8(dt), 'SMALLINT'),
+        (lambda dt: t.is_int32(dt) or t.is_uint16(dt), 'INTEGER'),
+        (lambda dt: t.is_int64(dt) or t.is_uint32(dt), 'BIGINT'),
+        (t.is_uint64, 'NUMERIC(20, 0)'),
+        (lambda dt: t.is_float16(dt) or t.is_float32(dt), 'REAL'),
         (t.is_float64, 'DOUBLE PRECISION'),
         (t.is_boolean, 'BOOLEAN'),
         (
@@ -1383,16 +1559,7 @@ def _arrow_to_pg_type(pa: ModuleType, arrow_type: pa.DataType) -> str:
             ),
             'BYTEA',
         ),
-        (
-            lambda dt: (
-                t.is_list(dt)
-                or t.is_large_list(dt)
-                or t.is_fixed_size_list(dt)
-                or t.is_struct(dt)
-                or t.is_map(dt)
-            ),
-            'JSONB',
-        ),
+        (lambda dt: _is_nested_arrow_type(pa, dt), 'JSONB'),
     )
     return next((pg_t for pred, pg_t in type_map if pred(arrow_type)), 'TEXT')
 
@@ -1408,7 +1575,14 @@ def _pg_types_compatible(
     source_pg_type: str,
     existing_pg_type: str,
 ) -> bool:
-    if pa.types.is_null(arrow_type):
+    t = pa.types
+    if t.is_dictionary(arrow_type):
+        arrow_type = arrow_type.value_type
+    if (
+        t.is_null(arrow_type)
+        or t.is_string(arrow_type)
+        or t.is_large_string(arrow_type)
+    ):
         return True
     src_fam = _pg_type_family(source_pg_type)
     dst_fam = _pg_type_family(existing_pg_type)
@@ -1533,6 +1707,8 @@ def _normalize_array_for_pg_csv(
     pa: ModuleType,
     arr: pa.Array,
 ) -> pa.Array:
+    while pa.types.is_dictionary(arr.type):
+        arr = arr.dictionary_decode()
     t = arr.type
     if pa.types.is_decimal(t):
         return pa.array(
@@ -1548,13 +1724,17 @@ def _normalize_array_for_pg_csv(
             [None if v is None else f'\\x{bytes(v).hex()}' for v in arr.to_pylist()],
             type=pa.string(),
         )
-    if (
-        pa.types.is_list(t)
-        or pa.types.is_large_list(t)
-        or pa.types.is_fixed_size_list(t)
-        or pa.types.is_struct(t)
-        or pa.types.is_map(t)
-    ):
+    if pa.types.is_map(t):
+        return pa.array(
+            [
+                None
+                if v is None
+                else json.dumps({str(k): val for k, val in v}, default=_json_default)
+                for v in arr.to_pylist()
+            ],
+            type=pa.string(),
+        )
+    if _is_nested_arrow_type(pa, t):
         return pa.array(
             [
                 None if v is None else json.dumps(v, default=_json_default)
@@ -1563,6 +1743,8 @@ def _normalize_array_for_pg_csv(
             type=pa.string(),
         )
     if pa.types.is_timestamp(t):
+        if t.unit == 'ns':
+            arr = arr.cast(pa.timestamp('us', tz=t.tz), safe=False)
         return pa.array(
             [None if v is None else v.isoformat() for v in arr.to_pylist()],
             type=pa.string(),
