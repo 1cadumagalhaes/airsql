@@ -20,6 +20,13 @@ if TYPE_CHECKING:
     )
     from airsql.transfers.postgres_bigquery import PostgresToBigQueryOperator
     from airsql.transfers.postgres_gcs import PostgresToGCSOperator
+    from airsql.transfers.watcher import (
+        MultiTransferExecutionMode,
+        MultiTransferTaskGroup,
+        MultiTransferWatcherSensor,
+        MultiTransferWatcherTrigger,
+        build_multi_transfer,
+    )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     'AmbiguousNonIdempotentRetryError': (
@@ -50,9 +57,25 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         'airsql.transfers.multi',
         'MultiTransferCheckpointError',
     ),
+    'MultiTransferExecutionMode': (
+        'airsql.transfers.watcher',
+        'MultiTransferExecutionMode',
+    ),
     'MultiTransferOperator': (
         'airsql.transfers.multi',
         'MultiTransferOperator',
+    ),
+    'MultiTransferTaskGroup': (
+        'airsql.transfers.watcher',
+        'MultiTransferTaskGroup',
+    ),
+    'MultiTransferWatcherSensor': (
+        'airsql.transfers.watcher',
+        'MultiTransferWatcherSensor',
+    ),
+    'MultiTransferWatcherTrigger': (
+        'airsql.transfers.watcher',
+        'MultiTransferWatcherTrigger',
     ),
     'PostgresToBigQueryOperator': (
         'airsql.transfers.postgres_bigquery',
@@ -61,6 +84,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     'PostgresToGCSOperator': (
         'airsql.transfers.postgres_gcs',
         'PostgresToGCSOperator',
+    ),
+    'build_multi_transfer': (
+        'airsql.transfers.watcher',
+        'build_multi_transfer',
     ),
     'lookback_where': (
         'airsql.transfers._predicates',
@@ -76,9 +103,14 @@ __all__ = [
     'CheckpointPlanMismatchError',
     'GCSToPostgresOperator',
     'MultiTransferCheckpointError',
+    'MultiTransferExecutionMode',
     'MultiTransferOperator',
+    'MultiTransferTaskGroup',
+    'MultiTransferWatcherSensor',
+    'MultiTransferWatcherTrigger',
     'PostgresToBigQueryOperator',
     'PostgresToGCSOperator',
+    'build_multi_transfer',
     'lookback_where',
 ]
 
