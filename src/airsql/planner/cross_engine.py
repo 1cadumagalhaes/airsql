@@ -1275,6 +1275,104 @@ def _bounded_local_allowed(policy: PlannerPolicy) -> bool:
     return policy.bounded_local.enabled and policy.bounded_local.is_bounded
 
 
+def _safe_parse_identifier(
+    raw: str,
+    dialect: AnalysisDialect,
+) -> TableIdentifier | None:
+    try:
+        return TableIdentifier.parse(raw, dialect=dialect)
+    except ValueError:
+        return None
+
+
+def _lookup_stats_by_normalized_key(
+    source_stats: Mapping[str, TableStatistics],
+    target_keys: set[tuple[str | None, str | None, str]],
+    dialect: AnalysisDialect,
+) -> TableStatistics | None:
+    if not target_keys:
+        return None
+    for key, value in source_stats.items():
+        parsed = _safe_parse_identifier(key, dialect)
+        if parsed is not None and parsed.normalized_key(dialect) in target_keys:
+            return value
+    return None
+
+
+def _lookup_source_stats(
+    name: str,
+    table: Table,
+    source_stats: Mapping[str, TableStatistics] | None,
+    *,
+    src_dialect: AnalysisDialect | None,
+) -> TableStatistics | None:
+    if not source_stats:
+        return None
+    effective_dialect: AnalysisDialect = src_dialect or (
+        'bigquery' if table.project is not None else 'postgres'
+    )
+    phys_id = _safe_table_identifier(
+        table,
+        table_dialect=src_dialect,
+        query_dialect=effective_dialect,
+    )
+    candidates: list[str] = [name, table.table_name]
+    if phys_id is not None:
+        candidates.extend((phys_id.qualified_name, phys_id.name))
+    lowered = (
+        {key.lower(): value for key, value in source_stats.items()}
+        if effective_dialect == 'postgres'
+        else {}
+    )
+    for candidate in candidates:
+        if candidate in source_stats:
+            return source_stats[candidate]
+        if lowered and candidate.lower() in lowered:
+            return lowered[candidate.lower()]
+    binding_id = _safe_parse_identifier(name, effective_dialect)
+    target_keys = {
+        ident.normalized_key(effective_dialect)
+        for ident in (binding_id, phys_id)
+        if ident is not None
+    }
+    return _lookup_stats_by_normalized_key(source_stats, target_keys, effective_dialect)
+
+
+def _estimate_source_bytes(
+    name: str,
+    table: Table,
+    stats: TableStatistics | None,
+    optimization: QueryOptimizationPlan | None,
+    *,
+    src_dialect: AnalysisDialect | None,
+) -> int | None:
+    if optimization is not None and optimization.sources:
+        matching = [opt for opt in optimization.sources if opt.binding_name == name]
+        if not matching:
+            effective_dialect: AnalysisDialect = src_dialect or (
+                'bigquery' if table.project is not None else 'postgres'
+            )
+            phys_id = _safe_table_identifier(
+                table,
+                table_dialect=src_dialect,
+                query_dialect=effective_dialect,
+            )
+            if phys_id is not None:
+                target_key = phys_id.normalized_key(effective_dialect)
+                matching = [
+                    opt
+                    for opt in optimization.sources
+                    if opt.source.normalized_key(effective_dialect) == target_key
+                ]
+        if matching and all(opt.estimated_bytes_after is not None for opt in matching):
+            return max(
+                opt.estimated_bytes_after
+                for opt in matching
+                if opt.estimated_bytes_after is not None
+            )
+    return stats.total_bytes if stats is not None else None
+
+
 def _evaluate_source_placement(
     name: str,
     table: Table,
@@ -1282,10 +1380,11 @@ def _evaluate_source_placement(
     *,
     src_caps: EffectiveCapabilities,
     execution_caps: EffectiveCapabilities,
-    src_dialect: AnalysisDialect | None,
     policy: PlannerPolicy,
     request: CrossEnginePlanRequest,
+    optimization: QueryOptimizationPlan | None = None,
 ) -> tuple[SourceBindingPlan, bool]:
+    src_dialect = _engine_to_dialect(src_caps.engine_kind)
     used = acc.occurrence_count > 0
     common: dict[str, Any] = {
         'binding_name': name,
@@ -1322,11 +1421,24 @@ def _evaluate_source_placement(
             ),
             src_caps.remote_facts_resolved,
         )
+    stats = _lookup_source_stats(
+        name, table, request.source_stats, src_dialect=src_dialect
+    )
+    estimated_rows = stats.row_count if stats is not None else None
+    estimated_bytes = _estimate_source_bytes(
+        name,
+        table,
+        stats,
+        optimization,
+        src_dialect=src_dialect,
+    )
     decision = evaluate_execution_plan(
         ExecutionRequest(
             sources=(src_caps,),
             execution_engine=execution_caps,
             dry_run=request.dry_run,
+            estimated_rows=estimated_rows,
+            estimated_bytes=estimated_bytes,
             staging_routes=request.staging_routes,
             federation_mappings=request.federation_mappings,
         ),
@@ -1907,9 +2019,9 @@ def plan_cross_engine_sql(request: CrossEnginePlanRequest) -> SQLExecutionPlan:
             accumulators[name],
             src_caps=source_caps_map[name],
             execution_caps=execution_caps,
-            src_dialect=source_dialects[name],
             policy=policy,
             request=request,
+            optimization=optimization,
         )
         source_plans.append(plan_item)
         remote_facts_used = remote_facts_used or item_remote

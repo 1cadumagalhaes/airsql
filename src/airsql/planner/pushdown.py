@@ -278,6 +278,7 @@ class SourceOptimizationPlan:
     binding_name: str | None = None
     dialect: AnalysisDialect
     available_columns: tuple[str, ...] = ()
+    projected_columns: tuple[str, ...] = ()
     required_columns: tuple[str, ...] = ()
     predicate_columns: tuple[str, ...] = ()
     pruned_columns: tuple[str, ...] = ()
@@ -295,6 +296,7 @@ class SourceOptimizationPlan:
             self, 'projection_reason', redact_secrets(self.projection_reason)
         )
         object.__setattr__(self, 'available_columns', tuple(self.available_columns))
+        object.__setattr__(self, 'projected_columns', tuple(self.projected_columns))
         object.__setattr__(self, 'required_columns', tuple(self.required_columns))
         object.__setattr__(self, 'predicate_columns', tuple(self.predicate_columns))
         object.__setattr__(self, 'pruned_columns', tuple(self.pruned_columns))
@@ -308,6 +310,7 @@ class SourceOptimizationPlan:
             'binding_name': self.binding_name,
             'dialect': self.dialect,
             'available_columns': list(self.available_columns),
+            'projected_columns': list(self.projected_columns),
             'required_columns': list(self.required_columns),
             'predicate_columns': list(self.predicate_columns),
             'pruned_columns': list(self.pruned_columns),
@@ -624,9 +627,10 @@ def _build_table_lookup(
 ) -> dict[tuple[str | None, str | None, str], tuple[str, Table]]:
     if not table_bindings:
         return {}
+    is_mapping = isinstance(table_bindings, Mapping)
     items = (
         [(str(name), table) for name, table in table_bindings.items()]
-        if isinstance(table_bindings, Mapping)
+        if is_mapping
         else [(table.table_name, table) for table in table_bindings]
     )
     lookup: dict[tuple[str | None, str | None, str], tuple[str, Table]] = {}
@@ -638,6 +642,19 @@ def _build_table_lookup(
         )
         if resolved is not identifier:
             lookup.setdefault(resolved.normalized_key(dialect), (binding_name, table))
+        if is_mapping:
+            try:
+                logical_id = TableIdentifier.parse(binding_name, dialect=dialect)
+            except ValueError:
+                continue
+            lookup.setdefault(logical_id.normalized_key(dialect), (binding_name, table))
+            resolved_logical = logical_id.with_defaults(
+                default_catalog=default_catalog, default_schema=default_schema
+            )
+            if resolved_logical is not logical_id:
+                lookup.setdefault(
+                    resolved_logical.normalized_key(dialect), (binding_name, table)
+                )
     return lookup
 
 
@@ -1468,6 +1485,7 @@ def _plan_and_rewrite_source(
         binding_name=src.binding_name,
         dialect=src.dialect,
         available_columns=available,
+        projected_columns=projected_cols,
         required_columns=required,
         predicate_columns=pred_cols,
         pruned_columns=pruned,
