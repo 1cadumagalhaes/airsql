@@ -1055,7 +1055,11 @@ def _maybe_run_validate_plan(
     authored: AnalysisDialect,
     execution: AnalysisDialect,
 ) -> tuple[
-    bool | None, dict[str, Any] | None, dict[str, Any] | None, list[dict[str, Any]]
+    bool | None,
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+    list[dict[str, Any]],
+    bool,
 ]:
     definition = resolved.definition
     if (
@@ -1070,8 +1074,10 @@ def _maybe_run_validate_plan(
         try:
             plan = plan_cross_engine_sql(request)
         except SQLAnalysisError as exc:
-            diag, _ = _error_from_analysis(exc)
-            return False, None, None, [diag]
+            diag, exit_code = _error_from_analysis(exc)
+            if exit_code is ExitCode.PLAN_DENIED:
+                return False, None, None, [diag], False
+            return None, None, None, [diag], True
         diags = (
             [
                 _diagnostic(code='plan_denied', severity='error', message=reason)
@@ -1085,12 +1091,14 @@ def _maybe_run_validate_plan(
             plan.fingerprint.to_dict(),
             plan.dialect_guard.to_dict(),
             diags,
+            False,
         )
     if authored != execution:
-        return _run_standalone_dialect_guard(
+        plan_allowed, plan_fp, guard_dict, guard_diags = _run_standalone_dialect_guard(
             inp, resolved, sql, authored=authored, execution=execution
         )
-    return None, None, None, []
+        return plan_allowed, plan_fp, guard_dict, guard_diags, False
+    return None, None, None, [], False
 
 
 def _run_standalone_dialect_guard(
@@ -1207,10 +1215,16 @@ def run_validate(inp: CLICommandInput) -> tuple[dict[str, Any], ExitCode]:
             resolved, diag, status=status, exit_code=exit_code
         )
 
-    plan_allowed, plan_fp, guard_dict, plan_diags = _maybe_run_validate_plan(
+    (
+        plan_allowed,
+        plan_fp,
+        guard_dict,
+        plan_diags,
+        has_plan_validation_error,
+    ) = _maybe_run_validate_plan(
         inp, resolved, sql, authored=authored, execution=execution
     )
-    has_validation_errors = _has_blocking_diagnostics(
+    has_validation_errors = has_plan_validation_error or _has_blocking_diagnostics(
         diags,
         strict_columns=inp.strict_columns,
         strict_stars=inp.strict_stars,
