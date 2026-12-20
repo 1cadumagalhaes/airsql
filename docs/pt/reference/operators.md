@@ -5,9 +5,19 @@ description: "Referência da API para as classes de operadores, para encadear ta
 
 # Referência da API de Operadores
 
+Os operadores do AirSQL compartilham a mesma definição lógica imutável: `op.definition` retorna um `SQLTransformationDefinition` e `op.inspect_static()` retorna um `StaticSQLInspection` sem ler arquivos nem resolver conexões. Operadores diretos aceitam SQL inline, `sql=File(...)` ou `sql_file=...`; arquivos SQL são lidos de forma preguiçosa (*lazy*) em tempo de execução da task.
+
 ## BaseSQLOperator
 
 ::: airsql.operators.BaseSQLOperator
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## SQLToTableOperator
+
+::: airsql.operators.SQLToTableOperator
     options:
       show_root_heading: false
       show_source: false

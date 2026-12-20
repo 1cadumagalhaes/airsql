@@ -20,14 +20,17 @@ df_task = SQLDataFrameOperator(
 df_task.execute(context)
 ```
 
+The decorator and direct operator share the same logical definition (`op.definition` / `op.inspect_static()`); `SQLDataFrameOperator` also accepts `sql_file=...` or `sql=File(...)`, read lazily at task runtime.
+
 ### Parameters
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `task_id` | `str` | Yes | Unique task identifier |
-| `sql` | `str` | Yes | SQL query to execute |
+| `sql` | `str \| File` | No | SQL query to execute or `File` reference read lazily at runtime (required unless `sql_file` is provided) |
+| `sql_file` | `str \| Path` | No | Path to a SQL file read lazily at runtime (alternative to `sql`) |
 | `source_conn` | `str` | Yes | Connection ID for the source database |
-| `location` | `str` | No | BigQuery job location (resolved: `Table.location` / `location` → connection `extra.location` → `'us-central1'`) |
+| `location` | `str` | No | BigQuery job location (resolved: `location` → matching input `Table.location` → connection `extra.location` → `'us-central1'`) |
 | `query_params` | `Mapping[str, Any]` | No | Bind parameters passed to the query |
 | `dynamic_params` | `dict` | No | Parameters for dynamic task mapping |
 
@@ -45,13 +48,15 @@ def get_active_users():
 df_task = get_active_users()
 ```
 
+Calling the decorated function returns an Airflow `XComArg` wrapping a `SQLDataFrameOperator`. The function body or `sql_file` is evaluated once per task attempt at runtime, never during DAG parsing; the function may return a SQL string or an `airsql.File`.
+
 ### Parameters
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `source_conn` | `str` | No | Connection ID for simple queries |
-| `sql_file` | `str` | No | Path to SQL file |
-| `location` | `str` | No | BigQuery job location (resolved: `Table.location` / `location` → connection `extra.location` → `'us-central1'`) |
+| `sql_file` | `str` | No | Path to SQL file read lazily at runtime |
+| `location` | `str` | No | BigQuery job location (resolved: `location` → matching input `Table.location` → connection `extra.location` → `'us-central1'`) |
 | `query_params` | `Mapping[str, Any]` | No | Bind parameters passed to the query |
 | `**template_vars` | `Any` | No | Variables passed to Jinja template |
 
@@ -163,12 +168,13 @@ result = compare_databases(
 
 ## Returns
 
-The decorated function returns an Airflow operator that, when executed, returns a `pandas.DataFrame` containing the query results.
+`@sql.dataframe` returns an Airflow `XComArg` wrapping `SQLDataFrameOperator`, which produces a `pandas.DataFrame` containing the query results at runtime.
 
 ## Important Notes
 
 - The `source_conn` parameter is required for queries without table parameters
 - When using table parameters, the connection is inferred from the `Table` references
-- For BigQuery connections, location resolves in order: `Table.location` / `location` → Airflow connection `extra.location` → `'us-central1'`
+- For BigQuery connections, location resolves in order: explicit `location` → matching input `Table.location` (from `source_table` or table arguments; conflicting locations warn and fall back) → Airflow connection `extra.location` → `'us-central1'`
+- `SQLDataFrameOperator` supports `sql_file` and `sql=File(...)` with lazy runtime resolution; `inspect_static()` reports `sql_status='file'` before execution
 - The DataFrame uses PyArrow as the dtype backend for better performance
 - Results are not cached; each execution runs the query fresh

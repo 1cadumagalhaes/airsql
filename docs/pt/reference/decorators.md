@@ -7,6 +7,8 @@ description: "Referência da API para o objeto sql: cada decorator, seus parâme
 
 O objeto `sql` fornece métodos decorator para operações SQL.
 
+Todos os decorators SQL `@sql.*` são baseados em TaskFlow: chamar uma função decorada retorna um `XComArg` do Airflow encapsulando o operador do AirSQL (use `.operator` para inspecionar o operador encapsulado), e o callable decorado ou `sql_file` é avaliado de forma preguiçosa (*lazy*) uma vez por tentativa da task em tempo de execução, nunca durante o parsing da DAG. Veja as [Notas de Migração](../core-concepts.md#notas-de-migracao) para as mudanças de tipo de retorno e tempo de avaliação.
+
 ## sql.dataframe
 
 ::: airsql.decorators.SQLDecorators.dataframe
@@ -63,6 +65,14 @@ O objeto `sql` fornece métodos decorator para operações SQL.
       show_source: false
       members: false
 
+## sql.merge_dataframe
+
+::: airsql.decorators.SQLDecorators.merge_dataframe
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
 ## sql.records
 
 ::: airsql.decorators.SQLDecorators.records
@@ -90,6 +100,30 @@ O objeto `sql` fornece métodos decorator para operações SQL.
 ## sql.ddl
 
 ::: airsql.decorators.SQLDecorators.ddl
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## sql.extract_and_load
+
+::: airsql.decorators.SQLDecorators.extract_and_load
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## sql.extract_and_merge
+
+::: airsql.decorators.SQLDecorators.extract_and_merge
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## sql.check
+
+::: airsql.decorators.SQLDecorators.check
     options:
       show_root_heading: false
       show_source: false

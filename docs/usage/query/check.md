@@ -4,7 +4,7 @@ description: "@sql.check turns a SQL condition into a data-quality gate: the tas
 
 # Data Quality Checks
 
-The `@sql.check` decorator and `SQLCheckOperator` execute SQL data quality checks that pass if all returned values are truthy.
+The `@sql.check` decorator and `SQLCheckOperator` execute SQL data quality checks that pass if all returned values are truthy. Both share the same logical definition (`op.definition` / `op.inspect_static()`) and accept inline SQL, a `File` object, or `sql_file` resolved lazily at task runtime.
 
 ## Operator Usage
 
@@ -26,12 +26,13 @@ check_task.execute(context)
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `task_id` | `str` | Yes | Unique task identifier |
-| `sql` | `str` | Yes | SQL check query |
+| `sql` | `str \| File` | No | SQL check query or `File` reference, read lazily at runtime (required unless `sql_file` is provided) |
+| `sql_file` | `str \| Path` | No | Path to a SQL file read lazily at runtime (alternative to `sql`) |
 | `source_conn` | `str` | Yes | Connection ID for the database |
 | `retries` | `int` | No | Number of retries (default: 1) |
 | `conn_id` | `str` | No | Alternative connection parameter |
 | `query_params` | `Mapping[str, Any]` | No | Bind parameters forwarded to query execution |
-| `location` | `str` | No | BigQuery job location (resolved: `location` → `hook_params['location']` → `source_table.location` → connection `extra.location` → `'us-central1'`) |
+| `location` | `str` | No | BigQuery job location (resolved: `location` → `hook_params['location']` → matching input `Table.location` → connection `extra.location` → `'us-central1'`) |
 | `maximum_bytes_billed` | `int` | No | BigQuery maximum bytes billed cap |
 | `lock_timeout` | `int \| str` | No | PostgreSQL session `lock_timeout` |
 | `statement_timeout` | `int \| str` | No | PostgreSQL session `statement_timeout` |
@@ -50,15 +51,17 @@ def check_no_nulls():
 check_task = check_no_nulls()
 ```
 
+Calling the decorated function returns an Airflow `XComArg` wrapping a `SQLCheckOperator` (use `.operator` to inspect the wrapped operator). The function body or `sql_file` is evaluated once per task attempt at runtime, never during DAG parsing; the function may return a SQL string or an `airsql.File`.
+
 ### Parameters
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `conn_id` | `str` | No | Connection ID for the database |
 | `source_conn` | `str` | No | Alternative connection parameter |
-| `sql_file` | `str` | No | Path to SQL file |
+| `sql_file` | `str` | No | Path to a SQL file read lazily at runtime |
 | `query_params` | `Mapping[str, Any]` | No | Bind parameters forwarded to query execution |
-| `location` | `str` | No | BigQuery job location (resolved: `location` → `hook_params['location']` → `source_table.location` → connection `extra.location` → `'us-central1'`) |
+| `location` | `str` | No | BigQuery job location (resolved: `location` → matching input `Table.location` → connection `extra.location` → `'us-central1'`) |
 | `maximum_bytes_billed` | `int` | No | BigQuery maximum bytes billed cap |
 | `lock_timeout` | `int \| str` | No | PostgreSQL session `lock_timeout` |
 | `statement_timeout` | `int \| str` | No | PostgreSQL session `statement_timeout` |
@@ -215,27 +218,31 @@ The check fails when:
 
 ## Airflow 3 Backends & Template Fields
 
-- **BigQuery (`google_cloud_platform`)**: `SQLCheckOperator` and `@sql.check` natively support `google_cloud_platform` BigQuery connections on Airflow 3 without calling `get_pandas_df`, and forward `location`, `query_params`, and `maximum_bytes_billed`. BigQuery location resolves in order: `location` → `hook_params['location']` → `source_table.location` → Airflow connection `extra.location` → `'us-central1'`.
+- **BigQuery (`google_cloud_platform`)**: `SQLCheckOperator` and `@sql.check` natively support `google_cloud_platform` BigQuery connections on Airflow 3 without calling `get_pandas_df`, and forward `location`, `query_params`, and `maximum_bytes_billed`. BigQuery location resolves in order: `location` → `hook_params['location']` → matching input `Table.location` (from `source_table` or table arguments) → Airflow connection `extra.location` → `'us-central1'`; conflicting input table locations warn and fall back to the connection/default.
 - **PostgreSQL**: Supports `lock_timeout` and `statement_timeout` per check session.
 - **`template_fields`**: `sql`, `conn_id`, `database`, `hook_params`, `parameters`, `template_vars`, `query_params`.
 
 ## Retries
 
-Add retry logic for transient issues:
+Add retry logic for transient issues by passing Airflow kwargs to `@sql.check(...)`:
 
 ```python
 from datetime import timedelta
 
 
-@sql.check(conn_id='postgres_conn')
+@sql.check(
+    conn_id='postgres_conn',
+    retries=3,
+    retry_delay=timedelta(minutes=5),
+)
 def check_with_retry():
     return 'SELECT COUNT(*) > 0 FROM late_arriving_data'
 
 
 check_task = check_with_retry()
-check_task.retries = 3
-check_task.retry_delay = timedelta(minutes=5)
 ```
+
+You can also override task kwargs per call with `.override(...)`, for example `check_with_retry.override(retries=3, retry_delay=timedelta(minutes=5))()`. Since the decorated function returns an `XComArg`, use `check_task.operator` (not attribute mutation) when you need to inspect or adjust the wrapped operator.
 
 ## Related Operations
 
