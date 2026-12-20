@@ -69,10 +69,19 @@ def _names(requirements: Sequence[str]) -> set[str]:
     return {_requirement_name(requirement) for requirement in requirements}
 
 
-def _uv(args: Sequence[str], *, input_text: str | None = None) -> str:
-    """Run a uv command and return stdout, failing loudly with bounded output."""
+_COLD_OFFLINE_CACHE_MARKERS = (
+    'network was disabled',
+    'network connectivity is disabled',
+    'needs to be downloaded from a registry',
+)
+
+
+def _run_uv(
+    args: Sequence[str], *, input_text: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Execute uv and return the completed process."""
     assert UV is not None, 'uv executable not found on PATH'
-    result = subprocess.run(  # noqa: S603
+    return subprocess.run(  # noqa: S603
         [UV, *args],
         cwd=REPO_ROOT,
         capture_output=True,
@@ -81,11 +90,42 @@ def _uv(args: Sequence[str], *, input_text: str | None = None) -> str:
         timeout=TIMEOUT,
         check=False,
     )
+
+
+def _assert_uv_ok(args: Sequence[str], result: subprocess.CompletedProcess[str]) -> str:
+    """Assert a uv process succeeded and return stdout with bounded diagnostics."""
     assert result.returncode == 0, (
         f'uv {" ".join(args)} failed with {result.returncode}:\n'
         f'{result.stdout[-2500:]}\n{result.stderr[-4000:]}'
     )
     return result.stdout
+
+
+def _uv(args: Sequence[str], *, input_text: str | None = None) -> str:
+    """Run a uv command and return stdout, failing loudly with bounded output."""
+    return _assert_uv_ok(args, _run_uv(args, input_text=input_text))
+
+
+def _is_cold_offline_cache_error(stderr: str) -> bool:
+    """Return whether uv failed offline solely due to a missing cache entry."""
+    lowered = stderr.lower()
+    return any(marker in lowered for marker in _COLD_OFFLINE_CACHE_MARKERS)
+
+
+def _uv_offline_with_fallback(
+    prefix: Sequence[str],
+    args: Sequence[str],
+    *,
+    input_text: str | None = None,
+) -> str:
+    """Try uv with --offline first; retry once online only on cold-cache errors."""
+    offline_args = [*prefix, '--offline', *args]
+    result = _run_uv(offline_args, input_text=input_text)
+    if result.returncode == 0:
+        return result.stdout
+    if not _is_cold_offline_cache_error(result.stderr):
+        return _assert_uv_ok(offline_args, result)
+    return _uv([*prefix, *args], input_text=input_text)
 
 
 def _probe(python: Path, script: str) -> dict[str, Any]:
@@ -133,18 +173,18 @@ def _install(
     no_deps: bool = True,
     constraints: Path | None = None,
 ) -> None:
-    base = ['pip', 'install', '--python', str(venv_python), '--offline']
+    prefix = ('pip', 'install')
+    base_args = ['--python', str(venv_python)]
     constraint_args = (
         ['--constraint', str(constraints)] if constraints is not None else []
     )
     if wheel is not None:
-        _uv([
-            *base,
-            *(['--no-deps'] if no_deps else constraint_args),
-            str(wheel),
-        ])
+        _uv_offline_with_fallback(
+            prefix,
+            [*base_args, *(['--no-deps'] if no_deps else constraint_args), str(wheel)],
+        )
     if requirements:
-        _uv([*base, *constraint_args, *requirements])
+        _uv_offline_with_fallback(prefix, [*base_args, *constraint_args, *requirements])
 
 
 @pytest.fixture(scope='module')
@@ -380,11 +420,9 @@ class TestOfflineDependencyResolution:
             requirements.extend(OPTIONAL_EXTRAS[extra])
         # ``--python`` keeps the resolver on this interpreter's metadata; without it
         # uv needs cross-version data that the offline cache does not carry.
-        stdout = _uv(
+        stdout = _uv_offline_with_fallback(
+            ('pip', 'compile'),
             [
-                'pip',
-                'compile',
-                '--offline',
                 '--python',
                 PYTHON,
                 '--constraint',
@@ -462,6 +500,143 @@ class TestOfflineDependencyResolution:
         leaked = absent & resolved
         assert not missing, f'missing from {list(extras)} resolution: {sorted(missing)}'
         assert not leaked, f'leaked into {list(extras)} resolution: {sorted(leaked)}'
+
+
+class TestUvOfflineFallback:
+    """Verify offline-first uv execution falls back online only on cold caches."""
+
+    def test_warm_cache_succeeds_offline_without_retry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[tuple[list[str], str | None]] = []
+
+        def fake_run_uv(
+            args: Sequence[str], *, input_text: str | None = None
+        ) -> subprocess.CompletedProcess[str]:
+            calls.append((list(args), input_text))
+            return subprocess.CompletedProcess(
+                args=['uv', *args], returncode=0, stdout='ok\n', stderr=''
+            )
+
+        monkeypatch.setattr(sys.modules[__name__], '_run_uv', fake_run_uv)
+        output = _uv_offline_with_fallback(
+            ('pip', 'compile'),
+            ['--constraint', 'constraints.txt', '-'],
+            input_text='minijinja>=3.1.0',
+        )
+        assert output == 'ok\n'
+        assert calls == [
+            (
+                ['pip', 'compile', '--offline', '--constraint', 'constraints.txt', '-'],
+                'minijinja>=3.1.0',
+            )
+        ]
+
+    @pytest.mark.parametrize(
+        'stderr',
+        [
+            'minijinja==3.1.0 needs to be downloaded from a registry',
+            'error: network was disabled',
+            "cause: Network connectivity is disabled, but the requested data wasn't found in the cache",
+        ],
+    )
+    def test_cold_cache_retries_once_online_preserving_args_and_input(
+        self, monkeypatch: pytest.MonkeyPatch, stderr: str
+    ) -> None:
+        calls: list[tuple[list[str], str | None]] = []
+        responses = [
+            subprocess.CompletedProcess(
+                args=['uv'], returncode=2, stdout='', stderr=stderr
+            ),
+            subprocess.CompletedProcess(
+                args=['uv'], returncode=0, stdout='resolved\n', stderr=''
+            ),
+        ]
+
+        def fake_run_uv(
+            args: Sequence[str], *, input_text: str | None = None
+        ) -> subprocess.CompletedProcess[str]:
+            calls.append((list(args), input_text))
+            return responses[len(calls) - 1]
+
+        monkeypatch.setattr(sys.modules[__name__], '_run_uv', fake_run_uv)
+        output = _uv_offline_with_fallback(
+            ('pip', 'compile'),
+            ['--constraint', 'constraints.txt', '-'],
+            input_text='minijinja>=3.1.0',
+        )
+        assert output == 'resolved\n'
+        assert calls == [
+            (
+                ['pip', 'compile', '--offline', '--constraint', 'constraints.txt', '-'],
+                'minijinja>=3.1.0',
+            ),
+            (
+                ['pip', 'compile', '--constraint', 'constraints.txt', '-'],
+                'minijinja>=3.1.0',
+            ),
+        ]
+
+    def test_unrelated_offline_error_fails_without_retry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[tuple[list[str], str | None]] = []
+
+        def fake_run_uv(
+            args: Sequence[str], *, input_text: str | None = None
+        ) -> subprocess.CompletedProcess[str]:
+            calls.append((list(args), input_text))
+            return subprocess.CompletedProcess(
+                args=['uv', *args],
+                returncode=1,
+                stdout='',
+                stderr='error: No solution found when resolving dependencies',
+            )
+
+        monkeypatch.setattr(sys.modules[__name__], '_run_uv', fake_run_uv)
+        with pytest.raises(AssertionError, match='No solution found'):
+            _uv_offline_with_fallback(
+                ('pip', 'compile'),
+                ['--constraint', 'constraints.txt', '-'],
+                input_text='minijinja>=3.1.0',
+            )
+        assert len(calls) == 1
+        assert '--offline' in calls[0][0]
+
+    def test_online_retry_failure_raises_after_two_calls(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[tuple[list[str], str | None]] = []
+        responses = [
+            subprocess.CompletedProcess(
+                args=['uv'],
+                returncode=2,
+                stdout='',
+                stderr='network was disabled',
+            ),
+            subprocess.CompletedProcess(
+                args=['uv'],
+                returncode=1,
+                stdout='',
+                stderr='error: registry unreachable',
+            ),
+        ]
+
+        def fake_run_uv(
+            args: Sequence[str], *, input_text: str | None = None
+        ) -> subprocess.CompletedProcess[str]:
+            calls.append((list(args), input_text))
+            return responses[len(calls) - 1]
+
+        monkeypatch.setattr(sys.modules[__name__], '_run_uv', fake_run_uv)
+        with pytest.raises(AssertionError, match='registry unreachable'):
+            _uv_offline_with_fallback(
+                ('pip', 'install'),
+                ['--python', 'python3', '--constraint', 'constraints.txt', 'pkg'],
+            )
+        assert len(calls) == 2
+        assert '--offline' in calls[0][0]
+        assert '--offline' not in calls[1][0]
 
 
 class TestCleanWheelCoreInstall:
