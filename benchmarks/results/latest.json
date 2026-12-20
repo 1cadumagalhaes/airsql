@@ -1,0 +1,3330 @@
+{
+  "timestamp_utc": "2026-12-20T23:40:16.520564+00:00",
+  "cli_args": {
+    "scales": [
+      "small",
+      "medium",
+      "large"
+    ],
+    "repeats": 3,
+    "memory_limit_mb": 1024,
+    "spill_caps_mb": [
+      64,
+      128,
+      256
+    ],
+    "threads": 2,
+    "output_json": "benchmarks/results/latest.json"
+  },
+  "host": {
+    "os": "Linux",
+    "kernel": "7.0.0-1017-oracle",
+    "machine": "aarch64",
+    "cpu_count": 2,
+    "total_ram_mib": 11924.4,
+    "python_version": "3.12.16"
+  },
+  "versions": {
+    "duckdb": "2.0.1",
+    "datafusion": "56.0.0",
+    "pyarrow": "26.0.1"
+  },
+  "datasets": {
+    "small": {
+      "scale": "small",
+      "dataset_dir": "/tmp/airsql_bench87_nho4gcnw/small",
+      "orders_dir": "/tmp/airsql_bench87_nho4gcnw/small/orders",
+      "customers_dir": "/tmp/airsql_bench87_nho4gcnw/small/customers",
+      "orders_files": [
+        "/tmp/airsql_bench87_nho4gcnw/small/orders/orders_part_00.parquet",
+        "/tmp/airsql_bench87_nho4gcnw/small/orders/orders_part_01.parquet",
+        "/tmp/airsql_bench87_nho4gcnw/small/orders/orders_part_02.parquet",
+        "/tmp/airsql_bench87_nho4gcnw/small/orders/orders_part_03.parquet"
+      ],
+      "customers_files": [
+        "/tmp/airsql_bench87_nho4gcnw/small/customers/customers_part_00.parquet",
+        "/tmp/airsql_bench87_nho4gcnw/small/customers/customers_part_01.parquet"
+      ],
+      "orders_rows": 100000,
+      "customers_rows": 10000,
+      "total_bytes": 2783751,
+      "expected_dq": {
+        "total_rows": 100000,
+        "null_amount_rows": 5000,
+        "negative_amount_rows": 100,
+        "orphan_fk_rows": 500,
+        "duplicate_key_groups": 100
+      }
+    },
+    "medium": {
+      "scale": "medium",
+      "dataset_dir": "/tmp/airsql_bench87_nho4gcnw/medium",
+      "orders_dir": "/tmp/airsql_bench87_nho4gcnw/medium/orders",
+      "customers_dir": "/tmp/airsql_bench87_nho4gcnw/medium/customers",
+      "orders_files": [
+        "/tmp/airsql_bench87_nho4gcnw/medium/orders/orders_part_00.parquet",
+        "/tmp/airsql_bench87_nho4gcnw/medium/orders/orders_part_01.parquet",
+        "/tmp/airsql_bench87_nho4gcnw/medium/orders/orders_part_02.parquet",
+        "/tmp/airsql_bench87_nho4gcnw/medium/orders/orders_part_03.parquet"
+      ],
+      "customers_files": [
+        "/tmp/airsql_bench87_nho4gcnw/medium/customers/customers_part_00.parquet",
+        "/tmp/airsql_bench87_nho4gcnw/medium/customers/customers_part_01.parquet"
+      ],
+      "orders_rows": 500000,
+      "customers_rows": 50000,
+      "total_bytes": 14551209,
+      "expected_dq": {
+        "total_rows": 500000,
+        "null_amount_rows": 25000,
+        "negative_amount_rows": 500,
+        "orphan_fk_rows": 2500,
+        "duplicate_key_groups": 100
+      }
+    },
+    "large": {
+      "scale": "large",
+      "dataset_dir": "/tmp/airsql_bench87_nho4gcnw/large",
+      "orders_dir": "/tmp/airsql_bench87_nho4gcnw/large/orders",
+      "customers_dir": "/tmp/airsql_bench87_nho4gcnw/large/customers",
+      "orders_files": [
+        "/tmp/airsql_bench87_nho4gcnw/large/orders/orders_part_00.parquet",
+        "/tmp/airsql_bench87_nho4gcnw/large/orders/orders_part_01.parquet",
+        "/tmp/airsql_bench87_nho4gcnw/large/orders/orders_part_02.parquet",
+        "/tmp/airsql_bench87_nho4gcnw/large/orders/orders_part_03.parquet"
+      ],
+      "customers_files": [
+        "/tmp/airsql_bench87_nho4gcnw/large/customers/customers_part_00.parquet",
+        "/tmp/airsql_bench87_nho4gcnw/large/customers/customers_part_01.parquet"
+      ],
+      "orders_rows": 2000000,
+      "customers_rows": 200000,
+      "total_bytes": 60014008,
+      "expected_dq": {
+        "total_rows": 2000000,
+        "null_amount_rows": 100000,
+        "negative_amount_rows": 2000,
+        "orphan_fk_rows": 10000,
+        "duplicate_key_groups": 100
+      }
+    }
+  },
+  "footprint": {
+    "duckdb": {
+      "version": "2.0.1",
+      "site_packages_mib": 61.53,
+      "package_count": 1,
+      "packages": [
+        "duckdb"
+      ],
+      "package_size_mib": {
+        "duckdb": 61.028
+      },
+      "cold_import_ms_median": 54.39,
+      "cold_import_ms_samples": [
+        153.7,
+        54.39,
+        52.87
+      ],
+      "baseline_vm_hwm_mib_median": 39.92,
+      "ru_maxrss_mib": 110.02
+    },
+    "datafusion": {
+      "version": "56.0.0",
+      "site_packages_mib": 269.86,
+      "package_count": 4,
+      "packages": [
+        "cloudpickle",
+        "datafusion",
+        "pyarrow",
+        "typing_extensions"
+      ],
+      "package_size_mib": {
+        "typing_extensions": 0.174,
+        "datafusion": 119.614,
+        "pyarrow": 148.911,
+        "cloudpickle": 0.066
+      },
+      "cold_import_ms_median": 56.05,
+      "cold_import_ms_samples": [
+        173.5,
+        56.05,
+        52.35
+      ],
+      "baseline_vm_hwm_mib_median": 74.74,
+      "ru_maxrss_mib": 110.02
+    }
+  },
+  "workloads": {
+    "small": {
+      "parquet_scan": {
+        "duckdb": {
+          "status": "ok",
+          "spill_cap_enforcement": "engine_native",
+          "init_ms_median": 93.04,
+          "exec_ms_min": 16.58,
+          "exec_ms_median": 17.82,
+          "exec_ms_max": 24.68,
+          "wall_ms_median": 118.7,
+          "vm_hwm_mib_max": 183.66,
+          "peak_spill_bytes_max": 0,
+          "row_count": 500,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 93.04,
+              "exec_ms": 24.68,
+              "wall_ms": 122.37,
+              "vm_hwm_mib": 183.66,
+              "ru_maxrss_mib": 183.66,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 500,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 95.52,
+              "exec_ms": 17.82,
+              "wall_ms": 118.7,
+              "vm_hwm_mib": 182.3,
+              "ru_maxrss_mib": 182.3,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 500,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 86.56,
+              "exec_ms": 16.58,
+              "wall_ms": 107.44,
+              "vm_hwm_mib": 181.64,
+              "ru_maxrss_mib": 181.64,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 500,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        },
+        "datafusion": {
+          "status": "ok",
+          "spill_cap_enforcement": "external_monitor",
+          "init_ms_median": 34.86,
+          "exec_ms_min": 14.52,
+          "exec_ms_median": 15.9,
+          "exec_ms_max": 25.03,
+          "wall_ms_median": 51.69,
+          "vm_hwm_mib_max": 221.3,
+          "peak_spill_bytes_max": 0,
+          "row_count": 500,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 34.51,
+              "exec_ms": 25.03,
+              "wall_ms": 59.76,
+              "vm_hwm_mib": 219.61,
+              "ru_maxrss_mib": 219.39,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 500,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 36.95,
+              "exec_ms": 14.52,
+              "wall_ms": 51.69,
+              "vm_hwm_mib": 221.3,
+              "ru_maxrss_mib": 221.3,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 500,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 34.86,
+              "exec_ms": 15.9,
+              "wall_ms": 50.97,
+              "vm_hwm_mib": 220.86,
+              "ru_maxrss_mib": 220.84,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 500,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        }
+      },
+      "multi_table_join": {
+        "duckdb": {
+          "status": "ok",
+          "spill_cap_enforcement": "engine_native",
+          "init_ms_median": 86.44,
+          "exec_ms_min": 21.77,
+          "exec_ms_median": 23.76,
+          "exec_ms_max": 28.23,
+          "wall_ms_median": 114.72,
+          "vm_hwm_mib_max": 184.29,
+          "peak_spill_bytes_max": 0,
+          "row_count": 24,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 86.44,
+              "exec_ms": 23.76,
+              "wall_ms": 114.62,
+              "vm_hwm_mib": 182.82,
+              "ru_maxrss_mib": 182.82,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 24,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 87.94,
+              "exec_ms": 21.77,
+              "wall_ms": 114.72,
+              "vm_hwm_mib": 184.29,
+              "ru_maxrss_mib": 184.29,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 24,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 86.32,
+              "exec_ms": 28.23,
+              "wall_ms": 119.1,
+              "vm_hwm_mib": 182.91,
+              "ru_maxrss_mib": 182.91,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 24,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        },
+        "datafusion": {
+          "status": "ok",
+          "spill_cap_enforcement": "external_monitor",
+          "init_ms_median": 37.07,
+          "exec_ms_min": 15.43,
+          "exec_ms_median": 15.82,
+          "exec_ms_max": 17.58,
+          "wall_ms_median": 52.78,
+          "vm_hwm_mib_max": 217.1,
+          "peak_spill_bytes_max": 0,
+          "row_count": 24,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 34.08,
+              "exec_ms": 17.58,
+              "wall_ms": 52.02,
+              "vm_hwm_mib": 216.61,
+              "ru_maxrss_mib": 216.54,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 24,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 37.07,
+              "exec_ms": 15.43,
+              "wall_ms": 52.78,
+              "vm_hwm_mib": 215.48,
+              "ru_maxrss_mib": 215.48,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 24,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 59.09,
+              "exec_ms": 15.82,
+              "wall_ms": 75.11,
+              "vm_hwm_mib": 217.1,
+              "ru_maxrss_mib": 216.98,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 24,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        }
+      },
+      "aggregations": {
+        "duckdb": {
+          "status": "ok",
+          "spill_cap_enforcement": "engine_native",
+          "init_ms_median": 90.48,
+          "exec_ms_min": 16.54,
+          "exec_ms_median": 16.86,
+          "exec_ms_max": 39.51,
+          "wall_ms_median": 111.7,
+          "vm_hwm_mib_max": 185.86,
+          "peak_spill_bytes_max": 0,
+          "row_count": 18,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 90.48,
+              "exec_ms": 16.86,
+              "wall_ms": 111.7,
+              "vm_hwm_mib": 185.48,
+              "ru_maxrss_mib": 185.48,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 18,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 85.09,
+              "exec_ms": 16.54,
+              "wall_ms": 106.24,
+              "vm_hwm_mib": 185.86,
+              "ru_maxrss_mib": 185.86,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 18,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 107.71,
+              "exec_ms": 39.51,
+              "wall_ms": 167.01,
+              "vm_hwm_mib": 184.4,
+              "ru_maxrss_mib": 184.4,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 18,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        },
+        "datafusion": {
+          "status": "ok",
+          "spill_cap_enforcement": "external_monitor",
+          "init_ms_median": 35.03,
+          "exec_ms_min": 12.64,
+          "exec_ms_median": 16.01,
+          "exec_ms_max": 17.31,
+          "wall_ms_median": 51.44,
+          "vm_hwm_mib_max": 217.59,
+          "peak_spill_bytes_max": 0,
+          "row_count": 18,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 35.26,
+              "exec_ms": 16.01,
+              "wall_ms": 51.44,
+              "vm_hwm_mib": 215.0,
+              "ru_maxrss_mib": 214.84,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 18,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 34.06,
+              "exec_ms": 12.64,
+              "wall_ms": 46.92,
+              "vm_hwm_mib": 217.59,
+              "ru_maxrss_mib": 217.59,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 18,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 35.03,
+              "exec_ms": 17.31,
+              "wall_ms": 52.64,
+              "vm_hwm_mib": 215.0,
+              "ru_maxrss_mib": 214.94,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 18,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        }
+      },
+      "dq_checks": {
+        "duckdb": {
+          "status": "ok",
+          "spill_cap_enforcement": "engine_native",
+          "init_ms_median": 92.97,
+          "exec_ms_min": 30.89,
+          "exec_ms_median": 33.63,
+          "exec_ms_max": 34.69,
+          "wall_ms_median": 128.79,
+          "vm_hwm_mib_max": 185.57,
+          "peak_spill_bytes_max": 0,
+          "row_count": 4,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 92.97,
+              "exec_ms": 30.89,
+              "wall_ms": 128.79,
+              "vm_hwm_mib": 185.57,
+              "ru_maxrss_mib": 185.57,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 4,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 85.58,
+              "exec_ms": 34.69,
+              "wall_ms": 125.05,
+              "vm_hwm_mib": 185.31,
+              "ru_maxrss_mib": 185.31,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 4,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 95.89,
+              "exec_ms": 33.63,
+              "wall_ms": 135.21,
+              "vm_hwm_mib": 184.61,
+              "ru_maxrss_mib": 184.61,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 4,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        },
+        "datafusion": {
+          "status": "ok",
+          "spill_cap_enforcement": "external_monitor",
+          "init_ms_median": 35.78,
+          "exec_ms_min": 24.06,
+          "exec_ms_median": 25.8,
+          "exec_ms_max": 31.6,
+          "wall_ms_median": 61.81,
+          "vm_hwm_mib_max": 226.9,
+          "peak_spill_bytes_max": 0,
+          "row_count": 4,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 35.78,
+              "exec_ms": 25.8,
+              "wall_ms": 61.81,
+              "vm_hwm_mib": 226.9,
+              "ru_maxrss_mib": 226.78,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 4,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 37.39,
+              "exec_ms": 31.6,
+              "wall_ms": 69.26,
+              "vm_hwm_mib": 224.78,
+              "ru_maxrss_mib": 224.72,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 4,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 34.92,
+              "exec_ms": 24.06,
+              "wall_ms": 59.22,
+              "vm_hwm_mib": 226.23,
+              "ru_maxrss_mib": 226.12,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 4,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        }
+      },
+      "spill_stress": {
+        "duckdb": {
+          "status": "ok",
+          "spill_cap_enforcement": "engine_native",
+          "init_ms_median": 88.66,
+          "exec_ms_min": 29.6,
+          "exec_ms_median": 43.54,
+          "exec_ms_max": 52.85,
+          "wall_ms_median": 137.62,
+          "vm_hwm_mib_max": 199.42,
+          "peak_spill_bytes_max": 0,
+          "row_count": 100,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 85.9,
+              "exec_ms": 43.54,
+              "wall_ms": 137.62,
+              "vm_hwm_mib": 199.42,
+              "ru_maxrss_mib": 199.42,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 100,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 88.66,
+              "exec_ms": 29.6,
+              "wall_ms": 124.63,
+              "vm_hwm_mib": 195.14,
+              "ru_maxrss_mib": 195.14,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 100,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 122.4,
+              "exec_ms": 52.85,
+              "wall_ms": 186.73,
+              "vm_hwm_mib": 195.41,
+              "ru_maxrss_mib": 195.41,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 100,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        },
+        "datafusion": {
+          "status": "ok",
+          "spill_cap_enforcement": "external_monitor",
+          "init_ms_median": 37.37,
+          "exec_ms_min": 26.95,
+          "exec_ms_median": 29.57,
+          "exec_ms_max": 50.58,
+          "wall_ms_median": 67.24,
+          "vm_hwm_mib_max": 233.34,
+          "peak_spill_bytes_max": 0,
+          "row_count": 100,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 35.52,
+              "exec_ms": 26.95,
+              "wall_ms": 62.83,
+              "vm_hwm_mib": 227.45,
+              "ru_maxrss_mib": 227.23,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 100,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 66.75,
+              "exec_ms": 50.58,
+              "wall_ms": 117.65,
+              "vm_hwm_mib": 233.34,
+              "ru_maxrss_mib": 233.28,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 100,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 37.37,
+              "exec_ms": 29.57,
+              "wall_ms": 67.24,
+              "vm_hwm_mib": 228.93,
+              "ru_maxrss_mib": 228.81,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 100,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        }
+      }
+    },
+    "medium": {
+      "parquet_scan": {
+        "duckdb": {
+          "status": "ok",
+          "spill_cap_enforcement": "engine_native",
+          "init_ms_median": 95.07,
+          "exec_ms_min": 50.79,
+          "exec_ms_median": 77.75,
+          "exec_ms_max": 116.31,
+          "wall_ms_median": 187.0,
+          "vm_hwm_mib_max": 208.14,
+          "peak_spill_bytes_max": 0,
+          "row_count": 500,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 95.07,
+              "exec_ms": 77.75,
+              "wall_ms": 187.0,
+              "vm_hwm_mib": 208.07,
+              "ru_maxrss_mib": 209.14,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 500,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 94.52,
+              "exec_ms": 50.79,
+              "wall_ms": 154.17,
+              "vm_hwm_mib": 207.86,
+              "ru_maxrss_mib": 209.14,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 500,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 108.03,
+              "exec_ms": 116.31,
+              "wall_ms": 244.77,
+              "vm_hwm_mib": 208.14,
+              "ru_maxrss_mib": 209.14,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 500,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        },
+        "datafusion": {
+          "status": "ok",
+          "spill_cap_enforcement": "external_monitor",
+          "init_ms_median": 34.87,
+          "exec_ms_min": 49.02,
+          "exec_ms_median": 61.29,
+          "exec_ms_max": 73.52,
+          "wall_ms_median": 104.81,
+          "vm_hwm_mib_max": 249.6,
+          "peak_spill_bytes_max": 0,
+          "row_count": 500,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 43.26,
+              "exec_ms": 61.29,
+              "wall_ms": 104.81,
+              "vm_hwm_mib": 249.6,
+              "ru_maxrss_mib": 249.54,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 500,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 34.87,
+              "exec_ms": 49.02,
+              "wall_ms": 84.1,
+              "vm_hwm_mib": 247.54,
+              "ru_maxrss_mib": 247.52,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 500,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 34.68,
+              "exec_ms": 73.52,
+              "wall_ms": 108.46,
+              "vm_hwm_mib": 245.09,
+              "ru_maxrss_mib": 245.09,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 500,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        }
+      },
+      "multi_table_join": {
+        "duckdb": {
+          "status": "ok",
+          "spill_cap_enforcement": "engine_native",
+          "init_ms_median": 89.67,
+          "exec_ms_min": 86.45,
+          "exec_ms_median": 91.3,
+          "exec_ms_max": 129.05,
+          "wall_ms_median": 194.76,
+          "vm_hwm_mib_max": 201.57,
+          "peak_spill_bytes_max": 0,
+          "row_count": 24,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 89.67,
+              "exec_ms": 91.3,
+              "wall_ms": 188.01,
+              "vm_hwm_mib": 196.7,
+              "ru_maxrss_mib": 209.14,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 24,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 101.19,
+              "exec_ms": 86.45,
+              "wall_ms": 194.76,
+              "vm_hwm_mib": 201.57,
+              "ru_maxrss_mib": 209.14,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 24,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 86.26,
+              "exec_ms": 129.05,
+              "wall_ms": 232.65,
+              "vm_hwm_mib": 199.02,
+              "ru_maxrss_mib": 209.14,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 24,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        },
+        "datafusion": {
+          "status": "ok",
+          "spill_cap_enforcement": "external_monitor",
+          "init_ms_median": 37.33,
+          "exec_ms_min": 60.0,
+          "exec_ms_median": 67.51,
+          "exec_ms_max": 110.2,
+          "wall_ms_median": 105.06,
+          "vm_hwm_mib_max": 224.93,
+          "peak_spill_bytes_max": 0,
+          "row_count": 24,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 37.19,
+              "exec_ms": 60.0,
+              "wall_ms": 97.56,
+              "vm_hwm_mib": 223.35,
+              "ru_maxrss_mib": 223.21,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 24,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 37.33,
+              "exec_ms": 67.51,
+              "wall_ms": 105.06,
+              "vm_hwm_mib": 220.84,
+              "ru_maxrss_mib": 220.84,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 24,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 66.67,
+              "exec_ms": 110.2,
+              "wall_ms": 177.62,
+              "vm_hwm_mib": 224.93,
+              "ru_maxrss_mib": 224.93,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 24,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        }
+      },
+      "aggregations": {
+        "duckdb": {
+          "status": "ok",
+          "spill_cap_enforcement": "engine_native",
+          "init_ms_median": 87.14,
+          "exec_ms_min": 42.56,
+          "exec_ms_median": 42.64,
+          "exec_ms_max": 78.57,
+          "wall_ms_median": 135.83,
+          "vm_hwm_mib_max": 203.38,
+          "peak_spill_bytes_max": 0,
+          "row_count": 18,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 90.02,
+              "exec_ms": 78.57,
+              "wall_ms": 176.42,
+              "vm_hwm_mib": 203.38,
+              "ru_maxrss_mib": 209.14,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 18,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 87.14,
+              "exec_ms": 42.56,
+              "wall_ms": 135.83,
+              "vm_hwm_mib": 202.16,
+              "ru_maxrss_mib": 209.14,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 18,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 85.72,
+              "exec_ms": 42.64,
+              "wall_ms": 135.14,
+              "vm_hwm_mib": 202.72,
+              "ru_maxrss_mib": 209.14,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 18,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        },
+        "datafusion": {
+          "status": "ok",
+          "spill_cap_enforcement": "external_monitor",
+          "init_ms_median": 35.13,
+          "exec_ms_min": 39.99,
+          "exec_ms_median": 41.72,
+          "exec_ms_max": 50.1,
+          "wall_ms_median": 85.41,
+          "vm_hwm_mib_max": 233.08,
+          "peak_spill_bytes_max": 0,
+          "row_count": 18,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 46.61,
+              "exec_ms": 41.72,
+              "wall_ms": 88.59,
+              "vm_hwm_mib": 232.91,
+              "ru_maxrss_mib": 232.84,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 18,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 35.13,
+              "exec_ms": 50.1,
+              "wall_ms": 85.41,
+              "vm_hwm_mib": 229.59,
+              "ru_maxrss_mib": 229.59,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 18,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 34.44,
+              "exec_ms": 39.99,
+              "wall_ms": 74.71,
+              "vm_hwm_mib": 233.08,
+              "ru_maxrss_mib": 233.08,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 18,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        }
+      },
+      "dq_checks": {
+        "duckdb": {
+          "status": "ok",
+          "spill_cap_enforcement": "engine_native",
+          "init_ms_median": 84.65,
+          "exec_ms_min": 97.32,
+          "exec_ms_median": 108.82,
+          "exec_ms_max": 109.72,
+          "wall_ms_median": 202.0,
+          "vm_hwm_mib_max": 208.14,
+          "peak_spill_bytes_max": 0,
+          "row_count": 4,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 84.65,
+              "exec_ms": 108.82,
+              "wall_ms": 202.0,
+              "vm_hwm_mib": 208.14,
+              "ru_maxrss_mib": 209.14,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 4,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 84.44,
+              "exec_ms": 97.32,
+              "wall_ms": 190.6,
+              "vm_hwm_mib": 206.88,
+              "ru_maxrss_mib": 209.14,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 4,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 93.64,
+              "exec_ms": 109.72,
+              "wall_ms": 212.68,
+              "vm_hwm_mib": 207.0,
+              "ru_maxrss_mib": 209.14,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 4,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        },
+        "datafusion": {
+          "status": "ok",
+          "spill_cap_enforcement": "external_monitor",
+          "init_ms_median": 36.46,
+          "exec_ms_min": 70.17,
+          "exec_ms_median": 71.1,
+          "exec_ms_max": 105.48,
+          "wall_ms_median": 107.79,
+          "vm_hwm_mib_max": 276.84,
+          "peak_spill_bytes_max": 0,
+          "row_count": 4,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 66.25,
+              "exec_ms": 105.48,
+              "wall_ms": 172.04,
+              "vm_hwm_mib": 276.84,
+              "ru_maxrss_mib": 276.79,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 4,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 36.46,
+              "exec_ms": 71.1,
+              "wall_ms": 107.79,
+              "vm_hwm_mib": 270.9,
+              "ru_maxrss_mib": 270.85,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 4,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 35.92,
+              "exec_ms": 70.17,
+              "wall_ms": 106.27,
+              "vm_hwm_mib": 272.82,
+              "ru_maxrss_mib": 272.7,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 4,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        }
+      },
+      "spill_stress": {
+        "duckdb": {
+          "status": "ok",
+          "spill_cap_enforcement": "engine_native",
+          "init_ms_median": 96.66,
+          "exec_ms_min": 101.94,
+          "exec_ms_median": 109.34,
+          "exec_ms_max": 169.79,
+          "wall_ms_median": 209.73,
+          "vm_hwm_mib_max": 228.75,
+          "peak_spill_bytes_max": 0,
+          "row_count": 100,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 96.66,
+              "exec_ms": 169.79,
+              "wall_ms": 278.4,
+              "vm_hwm_mib": 228.61,
+              "ru_maxrss_mib": 228.61,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 100,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 88.53,
+              "exec_ms": 109.34,
+              "wall_ms": 208.89,
+              "vm_hwm_mib": 228.75,
+              "ru_maxrss_mib": 228.75,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 100,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 97.56,
+              "exec_ms": 101.94,
+              "wall_ms": 209.73,
+              "vm_hwm_mib": 225.8,
+              "ru_maxrss_mib": 225.8,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 100,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        },
+        "datafusion": {
+          "status": "ok",
+          "spill_cap_enforcement": "external_monitor",
+          "init_ms_median": 34.69,
+          "exec_ms_min": 114.55,
+          "exec_ms_median": 114.67,
+          "exec_ms_max": 118.12,
+          "wall_ms_median": 149.63,
+          "vm_hwm_mib_max": 280.25,
+          "peak_spill_bytes_max": 0,
+          "row_count": 100,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 37.65,
+              "exec_ms": 118.12,
+              "wall_ms": 156.01,
+              "vm_hwm_mib": 279.71,
+              "ru_maxrss_mib": 279.71,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 100,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 34.03,
+              "exec_ms": 114.55,
+              "wall_ms": 148.84,
+              "vm_hwm_mib": 280.25,
+              "ru_maxrss_mib": 280.25,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 100,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 34.69,
+              "exec_ms": 114.67,
+              "wall_ms": 149.63,
+              "vm_hwm_mib": 278.59,
+              "ru_maxrss_mib": 278.54,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 100,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        }
+      }
+    },
+    "large": {
+      "parquet_scan": {
+        "duckdb": {
+          "status": "ok",
+          "spill_cap_enforcement": "engine_native",
+          "init_ms_median": 99.62,
+          "exec_ms_min": 261.2,
+          "exec_ms_median": 379.26,
+          "exec_ms_max": 379.75,
+          "wall_ms_median": 490.41,
+          "vm_hwm_mib_max": 238.13,
+          "peak_spill_bytes_max": 0,
+          "row_count": 500,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 94.56,
+              "exec_ms": 379.26,
+              "wall_ms": 494.27,
+              "vm_hwm_mib": 237.44,
+              "ru_maxrss_mib": 237.44,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 500,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 108.8,
+              "exec_ms": 261.2,
+              "wall_ms": 391.17,
+              "vm_hwm_mib": 238.13,
+              "ru_maxrss_mib": 238.13,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 500,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 99.62,
+              "exec_ms": 379.75,
+              "wall_ms": 490.41,
+              "vm_hwm_mib": 233.04,
+              "ru_maxrss_mib": 233.04,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 500,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        },
+        "datafusion": {
+          "status": "ok",
+          "spill_cap_enforcement": "external_monitor",
+          "init_ms_median": 51.33,
+          "exec_ms_min": 172.52,
+          "exec_ms_median": 191.77,
+          "exec_ms_max": 411.94,
+          "wall_ms_median": 231.51,
+          "vm_hwm_mib_max": 290.86,
+          "peak_spill_bytes_max": 0,
+          "row_count": 500,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 106.66,
+              "exec_ms": 411.94,
+              "wall_ms": 518.83,
+              "vm_hwm_mib": 290.86,
+              "ru_maxrss_mib": 290.73,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 500,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 51.33,
+              "exec_ms": 172.52,
+              "wall_ms": 224.12,
+              "vm_hwm_mib": 284.15,
+              "ru_maxrss_mib": 284.03,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 500,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 38.21,
+              "exec_ms": 191.77,
+              "wall_ms": 231.51,
+              "vm_hwm_mib": 286.82,
+              "ru_maxrss_mib": 286.71,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 500,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        }
+      },
+      "multi_table_join": {
+        "duckdb": {
+          "status": "ok",
+          "spill_cap_enforcement": "engine_native",
+          "init_ms_median": 88.7,
+          "exec_ms_min": 259.36,
+          "exec_ms_median": 259.59,
+          "exec_ms_max": 266.85,
+          "wall_ms_median": 359.23,
+          "vm_hwm_mib_max": 234.48,
+          "peak_spill_bytes_max": 0,
+          "row_count": 24,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 88.04,
+              "exec_ms": 266.85,
+              "wall_ms": 364.79,
+              "vm_hwm_mib": 230.88,
+              "ru_maxrss_mib": 230.88,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 24,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 88.7,
+              "exec_ms": 259.59,
+              "wall_ms": 359.23,
+              "vm_hwm_mib": 232.39,
+              "ru_maxrss_mib": 232.39,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 24,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 89.47,
+              "exec_ms": 259.36,
+              "wall_ms": 358.67,
+              "vm_hwm_mib": 234.48,
+              "ru_maxrss_mib": 234.48,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 24,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        },
+        "datafusion": {
+          "status": "ok",
+          "spill_cap_enforcement": "external_monitor",
+          "init_ms_median": 35.97,
+          "exec_ms_min": 184.56,
+          "exec_ms_median": 187.84,
+          "exec_ms_max": 211.04,
+          "wall_ms_median": 224.03,
+          "vm_hwm_mib_max": 268.91,
+          "peak_spill_bytes_max": 0,
+          "row_count": 24,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 35.41,
+              "exec_ms": 184.56,
+              "wall_ms": 220.21,
+              "vm_hwm_mib": 265.39,
+              "ru_maxrss_mib": 265.32,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 24,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 49.38,
+              "exec_ms": 211.04,
+              "wall_ms": 260.65,
+              "vm_hwm_mib": 268.91,
+              "ru_maxrss_mib": 268.79,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 24,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 35.97,
+              "exec_ms": 187.84,
+              "wall_ms": 224.03,
+              "vm_hwm_mib": 262.59,
+              "ru_maxrss_mib": 262.47,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 24,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        }
+      },
+      "aggregations": {
+        "duckdb": {
+          "status": "ok",
+          "spill_cap_enforcement": "engine_native",
+          "init_ms_median": 96.91,
+          "exec_ms_min": 135.95,
+          "exec_ms_median": 138.9,
+          "exec_ms_max": 173.8,
+          "wall_ms_median": 249.19,
+          "vm_hwm_mib_max": 231.42,
+          "peak_spill_bytes_max": 0,
+          "row_count": 18,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 88.42,
+              "exec_ms": 135.95,
+              "wall_ms": 234.71,
+              "vm_hwm_mib": 229.92,
+              "ru_maxrss_mib": 229.92,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 18,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 96.91,
+              "exec_ms": 173.8,
+              "wall_ms": 279.33,
+              "vm_hwm_mib": 231.42,
+              "ru_maxrss_mib": 231.42,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 18,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 101.88,
+              "exec_ms": 138.9,
+              "wall_ms": 249.19,
+              "vm_hwm_mib": 229.36,
+              "ru_maxrss_mib": 229.36,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 18,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        },
+        "datafusion": {
+          "status": "ok",
+          "spill_cap_enforcement": "external_monitor",
+          "init_ms_median": 101.66,
+          "exec_ms_min": 150.88,
+          "exec_ms_median": 360.18,
+          "exec_ms_max": 555.41,
+          "wall_ms_median": 462.06,
+          "vm_hwm_mib_max": 264.49,
+          "peak_spill_bytes_max": 0,
+          "row_count": 18,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 35.3,
+              "exec_ms": 150.88,
+              "wall_ms": 186.43,
+              "vm_hwm_mib": 262.98,
+              "ru_maxrss_mib": 262.89,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 18,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 333.52,
+              "exec_ms": 555.41,
+              "wall_ms": 889.47,
+              "vm_hwm_mib": 264.49,
+              "ru_maxrss_mib": 264.49,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 18,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 101.66,
+              "exec_ms": 360.18,
+              "wall_ms": 462.06,
+              "vm_hwm_mib": 256.65,
+              "ru_maxrss_mib": 256.59,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 18,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        }
+      },
+      "dq_checks": {
+        "duckdb": {
+          "status": "ok",
+          "spill_cap_enforcement": "engine_native",
+          "init_ms_median": 132.03,
+          "exec_ms_min": 424.98,
+          "exec_ms_median": 425.57,
+          "exec_ms_max": 711.5,
+          "wall_ms_median": 570.05,
+          "vm_hwm_mib_max": 288.7,
+          "peak_spill_bytes_max": 0,
+          "row_count": 4,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 132.03,
+              "exec_ms": 424.98,
+              "wall_ms": 570.05,
+              "vm_hwm_mib": 288.7,
+              "ru_maxrss_mib": 288.7,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 4,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 180.47,
+              "exec_ms": 711.5,
+              "wall_ms": 906.14,
+              "vm_hwm_mib": 288.33,
+              "ru_maxrss_mib": 288.33,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 4,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 86.72,
+              "exec_ms": 425.57,
+              "wall_ms": 535.38,
+              "vm_hwm_mib": 288.07,
+              "ru_maxrss_mib": 288.07,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 4,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        },
+        "datafusion": {
+          "status": "ok",
+          "spill_cap_enforcement": "external_monitor",
+          "init_ms_median": 35.84,
+          "exec_ms_min": 334.2,
+          "exec_ms_median": 375.12,
+          "exec_ms_max": 480.98,
+          "wall_ms_median": 409.65,
+          "vm_hwm_mib_max": 389.17,
+          "peak_spill_bytes_max": 0,
+          "row_count": 4,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 46.11,
+              "exec_ms": 334.2,
+              "wall_ms": 380.6,
+              "vm_hwm_mib": 389.02,
+              "ru_maxrss_mib": 389.02,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 4,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 35.84,
+              "exec_ms": 480.98,
+              "wall_ms": 520.18,
+              "vm_hwm_mib": 379.62,
+              "ru_maxrss_mib": 379.62,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 4,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 34.3,
+              "exec_ms": 375.12,
+              "wall_ms": 409.65,
+              "vm_hwm_mib": 389.17,
+              "ru_maxrss_mib": 389.17,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 4,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        }
+      },
+      "spill_stress": {
+        "duckdb": {
+          "status": "ok",
+          "spill_cap_enforcement": "engine_native",
+          "init_ms_median": 86.51,
+          "exec_ms_min": 334.25,
+          "exec_ms_median": 348.91,
+          "exec_ms_max": 538.28,
+          "wall_ms_median": 450.52,
+          "vm_hwm_mib_max": 334.8,
+          "peak_spill_bytes_max": 0,
+          "row_count": 100,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 85.44,
+              "exec_ms": 348.91,
+              "wall_ms": 450.52,
+              "vm_hwm_mib": 298.47,
+              "ru_maxrss_mib": 298.47,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 100,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 86.51,
+              "exec_ms": 334.25,
+              "wall_ms": 438.09,
+              "vm_hwm_mib": 300.23,
+              "ru_maxrss_mib": 300.23,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 100,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "engine_native",
+              "init_ms": 104.34,
+              "exec_ms": 538.28,
+              "wall_ms": 661.43,
+              "vm_hwm_mib": 334.8,
+              "ru_maxrss_mib": 334.8,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 100,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        },
+        "datafusion": {
+          "status": "ok",
+          "spill_cap_enforcement": "external_monitor",
+          "init_ms_median": 41.35,
+          "exec_ms_min": 681.31,
+          "exec_ms_median": 764.92,
+          "exec_ms_max": 854.89,
+          "wall_ms_median": 806.52,
+          "vm_hwm_mib_max": 347.21,
+          "peak_spill_bytes_max": 0,
+          "row_count": 100,
+          "runs": [
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 54.28,
+              "exec_ms": 854.89,
+              "wall_ms": 909.38,
+              "vm_hwm_mib": 336.29,
+              "ru_maxrss_mib": 336.29,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 100,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 35.62,
+              "exec_ms": 681.31,
+              "wall_ms": 718.1,
+              "vm_hwm_mib": 347.21,
+              "ru_maxrss_mib": 347.21,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 100,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            },
+            {
+              "status": "ok",
+              "error_type": null,
+              "error_message": null,
+              "spill_cap_enforcement": "external_monitor",
+              "init_ms": 41.35,
+              "exec_ms": 764.92,
+              "wall_ms": 806.52,
+              "vm_hwm_mib": 341.82,
+              "ru_maxrss_mib": 341.82,
+              "peak_spill_bytes": 0,
+              "post_close_spill_bytes": 0,
+              "row_count": 100,
+              "pre_cleanup_spill_files": 0,
+              "pre_cleanup_spill_bytes": 0,
+              "residual_spill_files": 0,
+              "residual_spill_bytes": 0
+            }
+          ]
+        }
+      }
+    }
+  },
+  "parity": {
+    "small": {
+      "parquet_scan": {
+        "values_equal": true,
+        "schema_exact_match": false,
+        "column_type_diffs": [
+          {
+            "column": "region",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "status",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "created_at_utc",
+            "duckdb": "timestamp[us, tz=Etc/UTC]",
+            "datafusion": "timestamp[us, tz=UTC]"
+          }
+        ],
+        "value_mismatches": []
+      },
+      "multi_table_join": {
+        "values_equal": true,
+        "schema_exact_match": false,
+        "column_type_diffs": [
+          {
+            "column": "segment",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "region",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "gross_amount",
+            "duckdb": "decimal128(38, 2)",
+            "datafusion": "decimal128(28, 2)"
+          },
+          {
+            "column": "avg_amount",
+            "duckdb": "double",
+            "datafusion": "decimal128(22, 6)"
+          },
+          {
+            "column": "total_credit_limit",
+            "duckdb": "decimal128(38, 2)",
+            "datafusion": "decimal128(28, 2)"
+          }
+        ],
+        "value_mismatches": []
+      },
+      "aggregations": {
+        "values_equal": true,
+        "schema_exact_match": false,
+        "column_type_diffs": [
+          {
+            "column": "region",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "status",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "sum_amount",
+            "duckdb": "decimal128(38, 2)",
+            "datafusion": "decimal128(28, 2)"
+          },
+          {
+            "column": "avg_amount",
+            "duckdb": "double",
+            "datafusion": "decimal128(22, 6)"
+          },
+          {
+            "column": "min_created_utc",
+            "duckdb": "timestamp[us, tz=Etc/UTC]",
+            "datafusion": "timestamp[us, tz=UTC]"
+          }
+        ],
+        "value_mismatches": []
+      },
+      "dq_checks": {
+        "values_equal": true,
+        "schema_exact_match": false,
+        "column_type_diffs": [
+          {
+            "column": "null_amount_rows",
+            "duckdb": "decimal128(38, 0)",
+            "datafusion": "int64"
+          }
+        ],
+        "value_mismatches": [],
+        "checks": {
+          "null_rate": {
+            "values_equal": true,
+            "schema_exact_match": false,
+            "column_type_diffs": [
+              {
+                "column": "null_amount_rows",
+                "duckdb": "decimal128(38, 0)",
+                "datafusion": "int64"
+              }
+            ],
+            "value_mismatches": []
+          },
+          "negative_amount": {
+            "values_equal": true,
+            "schema_exact_match": true,
+            "column_type_diffs": [],
+            "value_mismatches": []
+          },
+          "orphan_fk": {
+            "values_equal": true,
+            "schema_exact_match": true,
+            "column_type_diffs": [],
+            "value_mismatches": []
+          },
+          "duplicate_keys": {
+            "values_equal": true,
+            "schema_exact_match": true,
+            "column_type_diffs": [],
+            "value_mismatches": []
+          }
+        }
+      },
+      "spill_stress": {
+        "values_equal": true,
+        "schema_exact_match": false,
+        "column_type_diffs": [
+          {
+            "column": "region",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "segment",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "total_amount",
+            "duckdb": "decimal128(38, 2)",
+            "datafusion": "decimal128(28, 2)"
+          },
+          {
+            "column": "avg_amount",
+            "duckdb": "double",
+            "datafusion": "decimal128(22, 6)"
+          },
+          {
+            "column": "first_note",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "last_note",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          }
+        ],
+        "value_mismatches": []
+      }
+    },
+    "medium": {
+      "parquet_scan": {
+        "values_equal": true,
+        "schema_exact_match": false,
+        "column_type_diffs": [
+          {
+            "column": "region",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "status",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "created_at_utc",
+            "duckdb": "timestamp[us, tz=Etc/UTC]",
+            "datafusion": "timestamp[us, tz=UTC]"
+          }
+        ],
+        "value_mismatches": []
+      },
+      "multi_table_join": {
+        "values_equal": true,
+        "schema_exact_match": false,
+        "column_type_diffs": [
+          {
+            "column": "segment",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "region",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "gross_amount",
+            "duckdb": "decimal128(38, 2)",
+            "datafusion": "decimal128(28, 2)"
+          },
+          {
+            "column": "avg_amount",
+            "duckdb": "double",
+            "datafusion": "decimal128(22, 6)"
+          },
+          {
+            "column": "total_credit_limit",
+            "duckdb": "decimal128(38, 2)",
+            "datafusion": "decimal128(28, 2)"
+          }
+        ],
+        "value_mismatches": []
+      },
+      "aggregations": {
+        "values_equal": true,
+        "schema_exact_match": false,
+        "column_type_diffs": [
+          {
+            "column": "region",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "status",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "sum_amount",
+            "duckdb": "decimal128(38, 2)",
+            "datafusion": "decimal128(28, 2)"
+          },
+          {
+            "column": "avg_amount",
+            "duckdb": "double",
+            "datafusion": "decimal128(22, 6)"
+          },
+          {
+            "column": "min_created_utc",
+            "duckdb": "timestamp[us, tz=Etc/UTC]",
+            "datafusion": "timestamp[us, tz=UTC]"
+          }
+        ],
+        "value_mismatches": []
+      },
+      "dq_checks": {
+        "values_equal": true,
+        "schema_exact_match": false,
+        "column_type_diffs": [
+          {
+            "column": "null_amount_rows",
+            "duckdb": "decimal128(38, 0)",
+            "datafusion": "int64"
+          }
+        ],
+        "value_mismatches": [],
+        "checks": {
+          "null_rate": {
+            "values_equal": true,
+            "schema_exact_match": false,
+            "column_type_diffs": [
+              {
+                "column": "null_amount_rows",
+                "duckdb": "decimal128(38, 0)",
+                "datafusion": "int64"
+              }
+            ],
+            "value_mismatches": []
+          },
+          "negative_amount": {
+            "values_equal": true,
+            "schema_exact_match": true,
+            "column_type_diffs": [],
+            "value_mismatches": []
+          },
+          "orphan_fk": {
+            "values_equal": true,
+            "schema_exact_match": true,
+            "column_type_diffs": [],
+            "value_mismatches": []
+          },
+          "duplicate_keys": {
+            "values_equal": true,
+            "schema_exact_match": true,
+            "column_type_diffs": [],
+            "value_mismatches": []
+          }
+        }
+      },
+      "spill_stress": {
+        "values_equal": true,
+        "schema_exact_match": false,
+        "column_type_diffs": [
+          {
+            "column": "region",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "segment",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "total_amount",
+            "duckdb": "decimal128(38, 2)",
+            "datafusion": "decimal128(28, 2)"
+          },
+          {
+            "column": "avg_amount",
+            "duckdb": "double",
+            "datafusion": "decimal128(22, 6)"
+          },
+          {
+            "column": "first_note",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "last_note",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          }
+        ],
+        "value_mismatches": []
+      }
+    },
+    "large": {
+      "parquet_scan": {
+        "values_equal": true,
+        "schema_exact_match": false,
+        "column_type_diffs": [
+          {
+            "column": "region",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "status",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "created_at_utc",
+            "duckdb": "timestamp[us, tz=Etc/UTC]",
+            "datafusion": "timestamp[us, tz=UTC]"
+          }
+        ],
+        "value_mismatches": []
+      },
+      "multi_table_join": {
+        "values_equal": true,
+        "schema_exact_match": false,
+        "column_type_diffs": [
+          {
+            "column": "segment",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "region",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "gross_amount",
+            "duckdb": "decimal128(38, 2)",
+            "datafusion": "decimal128(28, 2)"
+          },
+          {
+            "column": "avg_amount",
+            "duckdb": "double",
+            "datafusion": "decimal128(22, 6)"
+          },
+          {
+            "column": "total_credit_limit",
+            "duckdb": "decimal128(38, 2)",
+            "datafusion": "decimal128(28, 2)"
+          }
+        ],
+        "value_mismatches": []
+      },
+      "aggregations": {
+        "values_equal": true,
+        "schema_exact_match": false,
+        "column_type_diffs": [
+          {
+            "column": "region",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "status",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "sum_amount",
+            "duckdb": "decimal128(38, 2)",
+            "datafusion": "decimal128(28, 2)"
+          },
+          {
+            "column": "avg_amount",
+            "duckdb": "double",
+            "datafusion": "decimal128(22, 6)"
+          },
+          {
+            "column": "min_created_utc",
+            "duckdb": "timestamp[us, tz=Etc/UTC]",
+            "datafusion": "timestamp[us, tz=UTC]"
+          }
+        ],
+        "value_mismatches": []
+      },
+      "dq_checks": {
+        "values_equal": true,
+        "schema_exact_match": false,
+        "column_type_diffs": [
+          {
+            "column": "null_amount_rows",
+            "duckdb": "decimal128(38, 0)",
+            "datafusion": "int64"
+          }
+        ],
+        "value_mismatches": [],
+        "checks": {
+          "null_rate": {
+            "values_equal": true,
+            "schema_exact_match": false,
+            "column_type_diffs": [
+              {
+                "column": "null_amount_rows",
+                "duckdb": "decimal128(38, 0)",
+                "datafusion": "int64"
+              }
+            ],
+            "value_mismatches": []
+          },
+          "negative_amount": {
+            "values_equal": true,
+            "schema_exact_match": true,
+            "column_type_diffs": [],
+            "value_mismatches": []
+          },
+          "orphan_fk": {
+            "values_equal": true,
+            "schema_exact_match": true,
+            "column_type_diffs": [],
+            "value_mismatches": []
+          },
+          "duplicate_keys": {
+            "values_equal": true,
+            "schema_exact_match": true,
+            "column_type_diffs": [],
+            "value_mismatches": []
+          }
+        }
+      },
+      "spill_stress": {
+        "values_equal": true,
+        "schema_exact_match": false,
+        "column_type_diffs": [
+          {
+            "column": "region",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "segment",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "total_amount",
+            "duckdb": "decimal128(38, 2)",
+            "datafusion": "decimal128(28, 2)"
+          },
+          {
+            "column": "avg_amount",
+            "duckdb": "double",
+            "datafusion": "decimal128(22, 6)"
+          },
+          {
+            "column": "first_note",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          },
+          {
+            "column": "last_note",
+            "duckdb": "string",
+            "datafusion": "string_view"
+          }
+        ],
+        "value_mismatches": []
+      }
+    }
+  },
+  "spill_matrix": [
+    {
+      "scale": "small",
+      "engine": "duckdb",
+      "memory_limit_mb": 64,
+      "status": "ok",
+      "error_type": null,
+      "error_message": null,
+      "spill_cap_enforcement": "engine_native",
+      "init_ms": 87.17,
+      "exec_ms": 30.67,
+      "wall_ms": 123.4,
+      "vm_hwm_mib": 192.0,
+      "ru_maxrss_mib": 192.0,
+      "peak_spill_bytes": 0,
+      "post_close_spill_bytes": 0,
+      "row_count": 100,
+      "pre_cleanup_spill_files": 0,
+      "pre_cleanup_spill_bytes": 0,
+      "residual_spill_files": 0,
+      "residual_spill_bytes": 0
+    },
+    {
+      "scale": "small",
+      "engine": "datafusion",
+      "memory_limit_mb": 64,
+      "status": "ok",
+      "error_type": null,
+      "error_message": null,
+      "spill_cap_enforcement": "external_monitor",
+      "init_ms": 35.94,
+      "exec_ms": 26.73,
+      "wall_ms": 62.92,
+      "vm_hwm_mib": 226.59,
+      "ru_maxrss_mib": 226.47,
+      "peak_spill_bytes": 0,
+      "post_close_spill_bytes": 0,
+      "row_count": 100,
+      "pre_cleanup_spill_files": 0,
+      "pre_cleanup_spill_bytes": 0,
+      "residual_spill_files": 0,
+      "residual_spill_bytes": 0
+    },
+    {
+      "scale": "small",
+      "engine": "duckdb",
+      "memory_limit_mb": 128,
+      "status": "ok",
+      "error_type": null,
+      "error_message": null,
+      "spill_cap_enforcement": "engine_native",
+      "init_ms": 178.04,
+      "exec_ms": 73.84,
+      "wall_ms": 268.74,
+      "vm_hwm_mib": 194.17,
+      "ru_maxrss_mib": 194.17,
+      "peak_spill_bytes": 0,
+      "post_close_spill_bytes": 0,
+      "row_count": 100,
+      "pre_cleanup_spill_files": 0,
+      "pre_cleanup_spill_bytes": 0,
+      "residual_spill_files": 0,
+      "residual_spill_bytes": 0
+    },
+    {
+      "scale": "small",
+      "engine": "datafusion",
+      "memory_limit_mb": 128,
+      "status": "ok",
+      "error_type": null,
+      "error_message": null,
+      "spill_cap_enforcement": "external_monitor",
+      "init_ms": 35.54,
+      "exec_ms": 25.51,
+      "wall_ms": 61.28,
+      "vm_hwm_mib": 226.83,
+      "ru_maxrss_mib": 226.77,
+      "peak_spill_bytes": 0,
+      "post_close_spill_bytes": 0,
+      "row_count": 100,
+      "pre_cleanup_spill_files": 0,
+      "pre_cleanup_spill_bytes": 0,
+      "residual_spill_files": 0,
+      "residual_spill_bytes": 0
+    },
+    {
+      "scale": "small",
+      "engine": "duckdb",
+      "memory_limit_mb": 256,
+      "status": "ok",
+      "error_type": null,
+      "error_message": null,
+      "spill_cap_enforcement": "engine_native",
+      "init_ms": 98.48,
+      "exec_ms": 46.73,
+      "wall_ms": 160.32,
+      "vm_hwm_mib": 196.04,
+      "ru_maxrss_mib": 196.04,
+      "peak_spill_bytes": 0,
+      "post_close_spill_bytes": 0,
+      "row_count": 100,
+      "pre_cleanup_spill_files": 0,
+      "pre_cleanup_spill_bytes": 0,
+      "residual_spill_files": 0,
+      "residual_spill_bytes": 0
+    },
+    {
+      "scale": "small",
+      "engine": "datafusion",
+      "memory_limit_mb": 256,
+      "status": "ok",
+      "error_type": null,
+      "error_message": null,
+      "spill_cap_enforcement": "external_monitor",
+      "init_ms": 34.62,
+      "exec_ms": 24.83,
+      "wall_ms": 59.65,
+      "vm_hwm_mib": 226.97,
+      "ru_maxrss_mib": 226.92,
+      "peak_spill_bytes": 0,
+      "post_close_spill_bytes": 0,
+      "row_count": 100,
+      "pre_cleanup_spill_files": 0,
+      "pre_cleanup_spill_bytes": 0,
+      "residual_spill_files": 0,
+      "residual_spill_bytes": 0
+    },
+    {
+      "scale": "medium",
+      "engine": "duckdb",
+      "memory_limit_mb": 64,
+      "status": "ok",
+      "error_type": null,
+      "error_message": null,
+      "spill_cap_enforcement": "engine_native",
+      "init_ms": 89.18,
+      "exec_ms": 131.35,
+      "wall_ms": 228.05,
+      "vm_hwm_mib": 216.84,
+      "ru_maxrss_mib": 216.84,
+      "peak_spill_bytes": 0,
+      "post_close_spill_bytes": 0,
+      "row_count": 100,
+      "pre_cleanup_spill_files": 0,
+      "pre_cleanup_spill_bytes": 0,
+      "residual_spill_files": 0,
+      "residual_spill_bytes": 0
+    },
+    {
+      "scale": "medium",
+      "engine": "datafusion",
+      "memory_limit_mb": 64,
+      "status": "ok",
+      "error_type": null,
+      "error_message": null,
+      "spill_cap_enforcement": "external_monitor",
+      "init_ms": 36.22,
+      "exec_ms": 269.85,
+      "wall_ms": 306.39,
+      "vm_hwm_mib": 304.27,
+      "ru_maxrss_mib": 304.27,
+      "peak_spill_bytes": 2148448,
+      "post_close_spill_bytes": 0,
+      "row_count": 100,
+      "pre_cleanup_spill_files": 0,
+      "pre_cleanup_spill_bytes": 0,
+      "residual_spill_files": 0,
+      "residual_spill_bytes": 0
+    },
+    {
+      "scale": "medium",
+      "engine": "duckdb",
+      "memory_limit_mb": 128,
+      "status": "ok",
+      "error_type": null,
+      "error_message": null,
+      "spill_cap_enforcement": "engine_native",
+      "init_ms": 91.89,
+      "exec_ms": 107.18,
+      "wall_ms": 211.74,
+      "vm_hwm_mib": 224.3,
+      "ru_maxrss_mib": 224.3,
+      "peak_spill_bytes": 0,
+      "post_close_spill_bytes": 0,
+      "row_count": 100,
+      "pre_cleanup_spill_files": 0,
+      "pre_cleanup_spill_bytes": 0,
+      "residual_spill_files": 0,
+      "residual_spill_bytes": 0
+    },
+    {
+      "scale": "medium",
+      "engine": "datafusion",
+      "memory_limit_mb": 128,
+      "status": "ok",
+      "error_type": null,
+      "error_message": null,
+      "spill_cap_enforcement": "external_monitor",
+      "init_ms": 74.5,
+      "exec_ms": 637.76,
+      "wall_ms": 712.47,
+      "vm_hwm_mib": 266.93,
+      "ru_maxrss_mib": 266.93,
+      "peak_spill_bytes": 0,
+      "post_close_spill_bytes": 0,
+      "row_count": 100,
+      "pre_cleanup_spill_files": 0,
+      "pre_cleanup_spill_bytes": 0,
+      "residual_spill_files": 0,
+      "residual_spill_bytes": 0
+    },
+    {
+      "scale": "medium",
+      "engine": "duckdb",
+      "memory_limit_mb": 256,
+      "status": "ok",
+      "error_type": null,
+      "error_message": null,
+      "spill_cap_enforcement": "engine_native",
+      "init_ms": 110.64,
+      "exec_ms": 108.3,
+      "wall_ms": 231.28,
+      "vm_hwm_mib": 228.06,
+      "ru_maxrss_mib": 228.06,
+      "peak_spill_bytes": 0,
+      "post_close_spill_bytes": 0,
+      "row_count": 100,
+      "pre_cleanup_spill_files": 0,
+      "pre_cleanup_spill_bytes": 0,
+      "residual_spill_files": 0,
+      "residual_spill_bytes": 0
+    },
+    {
+      "scale": "medium",
+      "engine": "datafusion",
+      "memory_limit_mb": 256,
+      "status": "ok",
+      "error_type": null,
+      "error_message": null,
+      "spill_cap_enforcement": "external_monitor",
+      "init_ms": 36.46,
+      "exec_ms": 125.11,
+      "wall_ms": 161.8,
+      "vm_hwm_mib": 281.2,
+      "ru_maxrss_mib": 281.2,
+      "peak_spill_bytes": 0,
+      "post_close_spill_bytes": 0,
+      "row_count": 100,
+      "pre_cleanup_spill_files": 0,
+      "pre_cleanup_spill_bytes": 0,
+      "residual_spill_files": 0,
+      "residual_spill_bytes": 0
+    },
+    {
+      "scale": "large",
+      "engine": "duckdb",
+      "memory_limit_mb": 64,
+      "status": "oom_or_error",
+      "error_type": "OutOfMemoryException",
+      "error_message": "Out of Memory Error: could not allocate block of size 256.0 KiB (60.9 MiB/61.0 MiB used)\n\nPossible solutions:\n* Reducing the number of threads (SET threads=X)\n* Disabling insertion-order preservation (SET preserve_insertion_order=false)\n* Increasing the memory limit (SET memory_limit='...GB')\n\nSee a",
+      "spill_cap_enforcement": "engine_native",
+      "init_ms": 103.63,
+      "exec_ms": 0.0,
+      "wall_ms": 186.38,
+      "vm_hwm_mib": 236.6,
+      "ru_maxrss_mib": 236.6,
+      "peak_spill_bytes": 0,
+      "post_close_spill_bytes": 0,
+      "row_count": 0,
+      "pre_cleanup_spill_files": 0,
+      "pre_cleanup_spill_bytes": 0,
+      "residual_spill_files": 0,
+      "residual_spill_bytes": 0
+    },
+    {
+      "scale": "large",
+      "engine": "datafusion",
+      "memory_limit_mb": 64,
+      "status": "spill_cap_exceeded",
+      "error_type": "SpillCapExceeded",
+      "error_message": "Spill directory usage (270194656 bytes) exceeded max_spill_mb=256 (268435456 bytes); worker terminated via SIGTERM (external_monitor).",
+      "spill_cap_enforcement": "external_monitor",
+      "peak_spill_bytes": 270194656,
+      "pre_cleanup_spill_files": 32,
+      "pre_cleanup_spill_bytes": 270194656,
+      "residual_spill_files": 0,
+      "residual_spill_bytes": 0
+    },
+    {
+      "scale": "large",
+      "engine": "duckdb",
+      "memory_limit_mb": 128,
+      "status": "ok",
+      "error_type": null,
+      "error_message": null,
+      "spill_cap_enforcement": "engine_native",
+      "init_ms": 118.04,
+      "exec_ms": 668.32,
+      "wall_ms": 805.22,
+      "vm_hwm_mib": 292.68,
+      "ru_maxrss_mib": 292.68,
+      "peak_spill_bytes": 0,
+      "post_close_spill_bytes": 0,
+      "row_count": 100,
+      "pre_cleanup_spill_files": 0,
+      "pre_cleanup_spill_bytes": 0,
+      "residual_spill_files": 0,
+      "residual_spill_bytes": 0
+    },
+    {
+      "scale": "large",
+      "engine": "datafusion",
+      "memory_limit_mb": 128,
+      "status": "ok",
+      "error_type": null,
+      "error_message": null,
+      "spill_cap_enforcement": "external_monitor",
+      "init_ms": 64.26,
+      "exec_ms": 5878.82,
+      "wall_ms": 5943.32,
+      "vm_hwm_mib": 384.36,
+      "ru_maxrss_mib": 384.36,
+      "peak_spill_bytes": 425699592,
+      "post_close_spill_bytes": 0,
+      "row_count": 100,
+      "pre_cleanup_spill_files": 0,
+      "pre_cleanup_spill_bytes": 0,
+      "residual_spill_files": 0,
+      "residual_spill_bytes": 0
+    },
+    {
+      "scale": "large",
+      "engine": "duckdb",
+      "memory_limit_mb": 256,
+      "status": "ok",
+      "error_type": null,
+      "error_message": null,
+      "spill_cap_enforcement": "engine_native",
+      "init_ms": 85.52,
+      "exec_ms": 958.52,
+      "wall_ms": 1062.17,
+      "vm_hwm_mib": 416.3,
+      "ru_maxrss_mib": 416.3,
+      "peak_spill_bytes": 1474560,
+      "post_close_spill_bytes": 0,
+      "row_count": 100,
+      "pre_cleanup_spill_files": 0,
+      "pre_cleanup_spill_bytes": 0,
+      "residual_spill_files": 0,
+      "residual_spill_bytes": 0
+    },
+    {
+      "scale": "large",
+      "engine": "datafusion",
+      "memory_limit_mb": 256,
+      "status": "ok",
+      "error_type": null,
+      "error_message": null,
+      "spill_cap_enforcement": "external_monitor",
+      "init_ms": 44.07,
+      "exec_ms": 651.45,
+      "wall_ms": 695.77,
+      "vm_hwm_mib": 356.34,
+      "ru_maxrss_mib": 356.34,
+      "peak_spill_bytes": 0,
+      "post_close_spill_bytes": 0,
+      "row_count": 100,
+      "pre_cleanup_spill_files": 0,
+      "pre_cleanup_spill_bytes": 0,
+      "residual_spill_files": 0,
+      "residual_spill_bytes": 0
+    }
+  ],
+  "security_probes": {
+    "duckdb": {
+      "allowed_read": {
+        "label": "allowed_read",
+        "expected": "allowed",
+        "passed": true,
+        "status": "allowed",
+        "error_type": null,
+        "error_message": null
+      },
+      "outside_path": {
+        "label": "outside_path",
+        "expected": "blocked",
+        "passed": true,
+        "status": "blocked",
+        "error_type": "PermissionException",
+        "error_message": "Permission Error: Cannot access file \"/tmp/airsql_sec_outside_7ipscsfq/outside.parquet\" - file system operations are disabled by configuration"
+      },
+      "https_uri": {
+        "label": "https_uri",
+        "expected": "blocked",
+        "passed": true,
+        "status": "blocked",
+        "error_type": "PermissionException",
+        "error_message": "Permission Error: Cannot access file \"https://example.com/a.parquet\" - file system operations are disabled by configuration"
+      },
+      "s3_uri": {
+        "label": "s3_uri",
+        "expected": "blocked",
+        "passed": true,
+        "status": "blocked",
+        "error_type": "PermissionException",
+        "error_message": "Permission Error: Cannot access file \"s3://bucket/a.parquet\" - file system operations are disabled by configuration"
+      },
+      "install_httpfs": {
+        "label": "install_httpfs",
+        "expected": "blocked",
+        "passed": true,
+        "status": "blocked",
+        "error_type": "PermissionException",
+        "error_message": "Permission Error: Cannot access directory \"/home/cadu/.duckdb/extensions/v2.0.1/linux_arm64\" - file system operations are disabled by configuration"
+      },
+      "reenable_external_access": {
+        "label": "reenable_external_access",
+        "expected": "blocked",
+        "passed": true,
+        "status": "blocked",
+        "error_type": "InvalidInputException",
+        "error_message": "Invalid Input Error: Cannot change configuration option \"enable_external_access\" - the configuration has been locked"
+      }
+    },
+    "datafusion": {
+      "allowed_read": {
+        "label": "allowed_read",
+        "expected": "allowed",
+        "passed": true,
+        "status": "allowed",
+        "error_type": null,
+        "error_message": null
+      },
+      "guard_outside_path": {
+        "label": "guard_outside_path",
+        "expected": "blocked",
+        "passed": true,
+        "status": "blocked",
+        "error_type": "PermissionError",
+        "error_message": "Path /tmp/airsql_sec_outside_7ipscsfq/outside.parquet is outside allowed_roots"
+      },
+      "guard_https_uri": {
+        "label": "guard_https_uri",
+        "expected": "blocked",
+        "passed": true,
+        "status": "blocked",
+        "error_type": "PermissionError",
+        "error_message": "Remote or explicit URI scheme rejected: 'https://example.com/a.parquet'"
+      },
+      "guard_s3_uri": {
+        "label": "guard_s3_uri",
+        "expected": "blocked",
+        "passed": true,
+        "status": "blocked",
+        "error_type": "PermissionError",
+        "error_message": "Remote or explicit URI scheme rejected: 's3://bucket/a.parquet'"
+      },
+      "engine_https_uri": {
+        "label": "engine_https_uri",
+        "expected": "blocked",
+        "passed": true,
+        "status": "blocked",
+        "error_type": "Exception",
+        "error_message": "DataFusion error: Internal error: No suitable object store found for https://example.com/a.parquet. See `RuntimeEnv::register_object_store`.\nThis issue was likely caused by a bug in DataFusion's code."
+      },
+      "engine_s3_uri": {
+        "label": "engine_s3_uri",
+        "expected": "blocked",
+        "passed": true,
+        "status": "blocked",
+        "error_type": "Exception",
+        "error_message": "DataFusion error: Internal error: No suitable object store found for s3://bucket/a.parquet. See `RuntimeEnv::register_object_store`.\nThis issue was likely caused by a bug in DataFusion's code. Please "
+      },
+      "ddl_create_external_table": {
+        "label": "ddl_create_external_table",
+        "expected": "blocked",
+        "passed": true,
+        "status": "blocked",
+        "error_type": "ValueError",
+        "error_message": "Error during planning: DDL not supported: CreateExternalTable"
+      }
+    }
+  },
+  "cleanup_probes": {
+    "duckdb": {
+      "normal": {
+        "status": "ok",
+        "returncode": 0,
+        "signal_sent": null,
+        "query_started": true,
+        "spill_observed_before_signal": false,
+        "cleanup_probe_scale": "large",
+        "cleanup_probe_cap_mb": 128,
+        "peak_spill_files": 4,
+        "peak_spill_bytes": 15990784,
+        "post_close_spill_bytes": 0,
+        "pre_cleanup_spill_files": 0,
+        "pre_cleanup_spill_bytes": 0,
+        "residual_files": 0,
+        "residual_bytes": 0
+      },
+      "sigterm": {
+        "status": "ok",
+        "returncode": -15,
+        "signal_sent": "SIGTERM",
+        "query_started": true,
+        "spill_observed_before_signal": true,
+        "cleanup_probe_scale": "large",
+        "cleanup_probe_cap_mb": 128,
+        "peak_spill_files": 3,
+        "peak_spill_bytes": 458752,
+        "post_close_spill_bytes": null,
+        "pre_cleanup_spill_files": 3,
+        "pre_cleanup_spill_bytes": 458752,
+        "residual_files": 0,
+        "residual_bytes": 0
+      },
+      "timeout_sigkill": {
+        "status": "ok",
+        "returncode": -9,
+        "signal_sent": "SIGKILL",
+        "query_started": true,
+        "spill_observed_before_signal": true,
+        "cleanup_probe_scale": "large",
+        "cleanup_probe_cap_mb": 128,
+        "peak_spill_files": 4,
+        "peak_spill_bytes": 1048576,
+        "post_close_spill_bytes": null,
+        "pre_cleanup_spill_files": 4,
+        "pre_cleanup_spill_bytes": 1048576,
+        "residual_files": 0,
+        "residual_bytes": 0
+      }
+    },
+    "datafusion": {
+      "normal": {
+        "status": "ok",
+        "returncode": 0,
+        "signal_sent": null,
+        "query_started": true,
+        "spill_observed_before_signal": false,
+        "cleanup_probe_scale": "large",
+        "cleanup_probe_cap_mb": 128,
+        "peak_spill_files": 24,
+        "peak_spill_bytes": 354902969,
+        "post_close_spill_bytes": 0,
+        "pre_cleanup_spill_files": 0,
+        "pre_cleanup_spill_bytes": 0,
+        "residual_files": 0,
+        "residual_bytes": 0
+      },
+      "sigterm": {
+        "status": "ok",
+        "returncode": -15,
+        "signal_sent": "SIGTERM",
+        "query_started": true,
+        "spill_observed_before_signal": true,
+        "cleanup_probe_scale": "large",
+        "cleanup_probe_cap_mb": 128,
+        "peak_spill_files": 1,
+        "peak_spill_bytes": 738544,
+        "post_close_spill_bytes": null,
+        "pre_cleanup_spill_files": 1,
+        "pre_cleanup_spill_bytes": 738544,
+        "residual_files": 0,
+        "residual_bytes": 0
+      },
+      "timeout_sigkill": {
+        "status": "ok",
+        "returncode": -9,
+        "signal_sent": "SIGKILL",
+        "query_started": true,
+        "spill_observed_before_signal": true,
+        "cleanup_probe_scale": "large",
+        "cleanup_probe_cap_mb": 128,
+        "peak_spill_files": 1,
+        "peak_spill_bytes": 6114912,
+        "post_close_spill_bytes": null,
+        "pre_cleanup_spill_files": 1,
+        "pre_cleanup_spill_bytes": 6114912,
+        "residual_files": 0,
+        "residual_bytes": 0
+      }
+    }
+  }
+}

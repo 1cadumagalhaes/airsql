@@ -71,7 +71,9 @@ ENGINES: tuple[str, ...] = ('duckdb', 'datafusion')
 _BYTES_PER_MIB = 1024 * 1024
 _SPILL_POLL_INTERVAL = 0.025
 _TERMINATE_GRACE_SECONDS = 2.0
-_CLEANUP_PROBE_CAP_MB = 64
+_CLEANUP_PROBE_CAP_MB_SMALL = 64
+_CLEANUP_PROBE_CAP_MB_LARGE = 128
+_LARGE_CLEANUP_ROWS_THRESHOLD = 1_000_000
 _DEFAULT_MEMORY_LIMIT_MB = 1024
 _DEFAULT_THREADS = 4
 _DEFAULT_REPEATS = 3
@@ -92,7 +94,8 @@ WORKLOAD_SQL: dict[str, str] = {
         'FROM orders '
         "WHERE status = 'completed' AND amount IS NOT NULL AND amount >= 100.00 "
         "AND region IN ('us-east', 'eu-west', 'sa-east') "
-        'ORDER BY order_id ASC LIMIT 500'
+        'ORDER BY order_id ASC, customer_id ASC, created_at_utc ASC, '
+        'amount ASC NULLS LAST LIMIT 500'
     ),
     'multi_table_join': (
         'SELECT c.segment, o.region, COUNT(*) AS order_count, '
@@ -830,11 +833,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if manifests and not args.skip_security:
             report['security_probes'] = run_security_probes(script_path, manifests[0])
         if manifests and not args.skip_cleanup:
+            cleanup_manifest = max(manifests, key=lambda m: m.orders_rows)
+            cleanup_cap_mb = (
+                _CLEANUP_PROBE_CAP_MB_LARGE
+                if cleanup_manifest.orders_rows >= _LARGE_CLEANUP_ROWS_THRESHOLD
+                else _CLEANUP_PROBE_CAP_MB_SMALL
+            )
             report['cleanup_probes'] = run_cleanup_probes(
                 script_path,
-                manifests[0],
-                memory_limit_mb=_CLEANUP_PROBE_CAP_MB,
-                max_spill_mb=_CLEANUP_PROBE_CAP_MB * 4,
+                cleanup_manifest,
+                memory_limit_mb=cleanup_cap_mb,
+                max_spill_mb=cleanup_cap_mb * 4,
                 threads=args.threads,
             )
 

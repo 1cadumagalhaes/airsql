@@ -29,7 +29,9 @@ _PROBE_MEMORY_MB = 128
 _PROBE_MAX_SPILL_MB = 128
 _PROBE_THREADS = 2
 _READY_WAIT_SECONDS = 5.0
-_ACTIVE_EXEC_WAIT_SECONDS = 0.05
+_ACTIVE_EXEC_WAIT_SECONDS_SMALL = 0.15
+_ACTIVE_EXEC_WAIT_SECONDS_LARGE = 2.5
+_LARGE_DATASET_ROWS_THRESHOLD = 1_000_000
 _CLEANUP_POLL_INTERVAL = 0.01
 
 
@@ -295,6 +297,11 @@ def _run_signal_cleanup_probe(
         }
         stdout_path = Path(tmp_dir) / 'probe.stdout'
         stderr_path = Path(tmp_dir) / 'probe.stderr'
+        active_exec_wait = (
+            _ACTIVE_EXEC_WAIT_SECONDS_LARGE
+            if manifest.orders_rows >= _LARGE_DATASET_ROWS_THRESHOLD
+            else _ACTIVE_EXEC_WAIT_SECONDS_SMALL
+        )
         with (
             stdout_path.open('w', encoding='utf-8') as stdout_fh,
             stderr_path.open('w', encoding='utf-8') as stderr_fh,
@@ -325,9 +332,7 @@ def _run_signal_cleanup_probe(
                 if sig is not None and not sent_signal:
                     should_signal = (
                         ready_at is not None
-                        and (
-                            cur_bytes > 0 or now - ready_at >= _ACTIVE_EXEC_WAIT_SECONDS
-                        )
+                        and (cur_bytes > 0 or now - ready_at >= active_exec_wait)
                     ) or (not query_started and now - start >= _READY_WAIT_SECONDS)
                     if should_signal:
                         spill_observed_before_signal = cur_bytes > 0
@@ -350,6 +355,8 @@ def _run_signal_cleanup_probe(
             'signal_sent': sig.name if sig is not None and sent_signal else None,
             'query_started': query_started,
             'spill_observed_before_signal': spill_observed_before_signal,
+            'cleanup_probe_scale': manifest.scale,
+            'cleanup_probe_cap_mb': memory_limit_mb,
             'peak_spill_files': peak_files,
             'peak_spill_bytes': max(
                 peak_bytes, int(str(worker_json.get('peak_spill_bytes', 0)))
