@@ -4,7 +4,7 @@ description: "@sql.extract_and_merge makes the same cross-connection hop, merged
 
 # Extract and Merge
 
-The `@sql.extract_and_merge` decorator combines SQL extraction and DataFrame merging into a single TaskFlow-compatible task.
+The `@sql.extract_and_merge` decorator combines SQL extraction and streaming merge into a single TaskFlow-compatible task. Results stream across connections in bounded Arrow batches and merge directly into the destination table without materializing a pandas DataFrame.
 
 ## Usage
 
@@ -40,6 +40,15 @@ merge_task = sync_users()
 | `sql_file` | `str` | No | Path to SQL file |
 | `update_where` | `str` | No | Optional `DO UPDATE ... WHERE` predicate to filter updates |
 | `dry_run` | `bool` | No | If True, simulate without writing |
+| `batch_size` | `int` | No | Rows fetched per streaming batch (keyword-only; default `50_000`) |
+| `staging_path` | `StoragePathLike \| None` | No | Jinja-templated optional object-storage staging location (keyword-only) |
+| `staging_routes` | `Sequence[StagingRoute]` | No | Configured object-storage staging routes (keyword-only; default `()`) |
+| `planner_policy` | `PlannerPolicy \| None` | No | Override execution routing policy (keyword-only) |
+| `schema_contract` | `SchemaContract \| None` | No | Schema contract for validation or additive evolution (keyword-only) |
+| `source_capabilities` | `ConnectorCapabilities \| None` | No | Declared source capability overrides (keyword-only) |
+| `target_capabilities` | `ConnectorCapabilities \| None` | No | Declared target capability overrides (keyword-only) |
+| `estimated_rows` | `int \| None` | No | Estimated source row count for routing decisions (keyword-only) |
+| `estimated_bytes` | `int \| None` | No | Estimated source size in bytes for routing decisions (keyword-only) |
 | `**template_vars` | `Any` | No | Variables passed to Jinja template |
 
 ## Examples
@@ -150,11 +159,27 @@ def preview_merge():
 ## How It Works
 
 1. Extracts data from the source database using SQL
-2. Loads results into a pandas DataFrame
-3. Performs a merge/upsert operation:
+2. Streams bounded PyArrow record batches (`batch_size` rows per batch, default `50_000`) without loading the full result into a pandas DataFrame
+3. Stages the batches and performs the merge/upsert in one logical publish:
    - If conflict columns match: UPDATE specified columns
    - If no match: INSERT new row
 4. Returns the destination table reference as a string
+
+When `source_conn` and `output_table.conn_id` differ, the operator routes the write automatically; see [Automatic Cross-Connection Strategy Routing](index.md#automatic-cross-connection-strategy-routing).
+
+### Bounded Multi-Batch Staged Merge (#41)
+
+Cross-connection merges stream batches into staging and deduplicate them before touching the target:
+
+- **Last-row-wins deduplication**: Each staged row receives a monotonically increasing `_airsql_seq` value across batches. Before the upsert, duplicate keys are collapsed to the last row seen:
+  - PostgreSQL: `SELECT DISTINCT ON (conflict_columns) ... ORDER BY conflict_columns, _airsql_seq DESC`
+  - BigQuery: `QUALIFY ROW_NUMBER() OVER (PARTITION BY conflict_columns ORDER BY _airsql_seq DESC) = 1`
+- **Reserved column**: `_airsql_seq` is reserved for merge staging. Source query results containing `_airsql_seq` and existing target tables with an `_airsql_seq` column are rejected with `ValueError`.
+- **`pre_truncate`**: Available on `@sql.merge`, `SQLMergeOperator`, and `modes.Merge` (`@sql.extract_and_merge` has no `pre_truncate` parameter). When enabled, the target is truncated inside the same transaction before the merge. With a 0-row source, `pre_truncate=True` raises `ValueError` (`Refusing to pre_truncate target with 0 rows in source`) instead of wiping the target.
+- **Schema evolution**: With `schema_contract=SchemaContract.evolve()`, new source columns are added to PostgreSQL via `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` and to BigQuery via schema update before merge. An empty source skips target `ADD COLUMN` entirely. When columns are being added, any `conflict_columns` missing from the existing target table raise `ValueError` before staging; `conflict_columns` must already exist on the target table.
+- **Atomic rollback and cleanup**: PostgreSQL stages into a `TEMP` table (`ON COMMIT DROP`) and merges in one transaction, rolling back on any mid-stream failure. BigQuery loads batches into an attempt-scoped staging table (`<dst>_airsql_stg_<hex>` with a 24-hour `expires` safety net), publishes once, and deletes the staging table in a `finally` block (logging a warning if cleanup fails).
+
+`SQLToTableOperator` and the table-writing decorators (including `@sql.extract_and_merge`) accept these keyword-only options: `batch_size`, `staging_path`, `staging_routes`, `planner_policy`, `source_capabilities`, `target_capabilities`, `schema_contract`, `estimated_rows`, and `estimated_bytes`.
 
 ## TaskFlow Integration
 

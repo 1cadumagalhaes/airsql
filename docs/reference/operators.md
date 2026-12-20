@@ -269,3 +269,91 @@ See the [Query Guide](../usage/query/index.md#backend-capabilities-and-execution
       show_root_heading: false
       show_source: false
       members: false
+
+### RouteCostProfile
+
+::: airsql.planner.RouteCostProfile
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### DirectArrowReadiness
+
+::: airsql.planner.DirectArrowReadiness
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### describe_direct_arrow_readiness
+
+::: airsql.planner.describe_direct_arrow_readiness
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### ExecutionStrategyKind
+
+::: airsql.planner.ExecutionStrategyKind
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### TransferRoutingRequest
+
+::: airsql.planner.TransferRoutingRequest
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### StrategyCandidateEvaluation
+
+::: airsql.planner.StrategyCandidateEvaluation
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### TransferRoutingDecision
+
+::: airsql.planner.TransferRoutingDecision
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### TransferRoutingError
+
+::: airsql.planner.TransferRoutingError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### default_operator_routing_policy
+
+::: airsql.planner.default_operator_routing_policy
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### plan_transfer_execution
+
+::: airsql.planner.plan_transfer_execution
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### select_transfer_strategy
+
+::: airsql.planner.select_transfer_strategy
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false

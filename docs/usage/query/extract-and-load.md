@@ -4,7 +4,7 @@ description: "@sql.extract_and_load copies a query's result from one connection 
 
 # Extract and Load
 
-The `@sql.extract_and_load` decorator combines SQL extraction and DataFrame loading into a single TaskFlow-compatible task.
+The `@sql.extract_and_load` decorator combines SQL extraction and streaming loading into a single TaskFlow-compatible task. Results stream across connections in bounded Arrow batches and publish to the destination table without materializing a pandas DataFrame.
 
 ## Usage
 
@@ -42,6 +42,15 @@ load_task = extract_daily_summary()
 | `timestamp_column` | `str` | No | Column to populate with current timestamp |
 | `sql_file` | `str` | No | Path to SQL file |
 | `dry_run` | `bool` | No | If True, simulate without writing |
+| `batch_size` | `int` | No | Rows fetched per streaming batch (keyword-only; default `50_000`) |
+| `staging_path` | `StoragePathLike \| None` | No | Jinja-templated optional object-storage staging location (keyword-only) |
+| `staging_routes` | `Sequence[StagingRoute]` | No | Configured object-storage staging routes (keyword-only; default `()`) |
+| `planner_policy` | `PlannerPolicy \| None` | No | Override execution routing policy (keyword-only) |
+| `source_capabilities` | `ConnectorCapabilities \| None` | No | Declared source capability overrides (keyword-only) |
+| `target_capabilities` | `ConnectorCapabilities \| None` | No | Declared target capability overrides (keyword-only) |
+| `schema_contract` | `SchemaContract \| None` | No | Schema contract for validation or additive evolution (keyword-only) |
+| `estimated_rows` | `int \| None` | No | Estimated source row count for routing decisions (keyword-only) |
+| `estimated_bytes` | `int \| None` | No | Estimated source size in bytes for routing decisions (keyword-only) |
 | `**template_vars` | `Any` | No | Variables passed to Jinja template |
 
 ## Examples
@@ -144,9 +153,34 @@ def preview_data():
 ## How It Works
 
 1. Extracts data from the source database using the SQL query
-2. Loads results into a pandas DataFrame
-3. Writes the DataFrame to the destination table
+2. Streams bounded PyArrow record batches (`batch_size` rows per batch, default `50_000`) without loading the full result into a pandas DataFrame
+3. Stages the batches and publishes them to the destination table in a single logical write
 4. Returns a summary string with row count
+
+When `source_conn` and `output_table.conn_id` differ, the operator routes the write automatically; see [Automatic Cross-Connection Strategy Routing](index.md#automatic-cross-connection-strategy-routing).
+
+### Bounded Cross-Connection Streaming (#41)
+
+Cross-connection writes (`source_conn != output_table.conn_id`) stream with bounded memory instead of building a full DataFrame:
+
+- **Source readers**: PostgreSQL reads through a read-only connection with a server-side named cursor (`fetchmany(batch_size)`); BigQuery reads paged Arrow record batches (`to_arrow_iterable`) sliced to `batch_size`, never calling `.to_dataframe()`.
+- **PostgreSQL target**: Batches load into a `TEMP` staging table (`ON COMMIT DROP`) with `COPY ... FROM STDIN` per batch, then publish atomically inside one transaction. Any mid-stream failure rolls back the transaction and drops the staging table; the destination is left untouched.
+- **BigQuery target**: Batches load from Parquet into an attempt-scoped staging table (`<dst>_airsql_stg_<hex>`), then publish once with `copy_table`, `MERGE`, or transactional DML. On first load the staging table receives a 24-hour `expires` timestamp so an orphaned table self-expires; the staging table is deleted in a `finally` block, and a failed cleanup logs a warning without masking the original error.
+- **Staged single logical publish**: All modes (`append`, `replace`, `truncate`, `merge`, `fail`, `delete_insert`) stream into staging first and update the target only after all batches are read.
+
+`SQLToTableOperator` and the table-writing decorators (including `@sql.extract_and_load` and `@sql.extract_and_merge`) accept these keyword-only cross-connection options: `batch_size`, `staging_path`, `staging_routes`, `planner_policy`, `source_capabilities`, `target_capabilities`, `schema_contract`, `estimated_rows`, and `estimated_bytes`.
+
+#### Fresh-Process PostgreSQL 16 Peak RSS Scaling
+
+Measured in a single representative run using fresh Python subprocesses against PostgreSQL 16.16 with `batch_size=5_000` and `payload_bytes_per_row=495.4` (up to 200,000 rows, roughly 99 MB of raw payload). Absolute values vary run-to-run. `VmHWM` from `/proc/self/status` is reported as the primary peak RSS metric because Linux `fork+exec` inherits the parent `pytest` process's `ru_maxrss`, making subprocess `ru_maxrss` unsuitable for measuring child-only memory growth.
+
+| Rows | `VmHWM` (MiB) | Wall time (s) |
+| ---: | ---: | ---: |
+| 10,000 | 290.87 | 0.867 |
+| 50,000 | 305.09 | 4.461 |
+| 200,000 | 296.95 | 6.469 |
+
+Across a 20x row increase (10,000 to 200,000 rows), peak RSS grows by only `+6.08 MiB` (`1.021x`), staying roughly flat (bounded by `batch_size`).
 
 ## TaskFlow Integration
 
@@ -191,7 +225,7 @@ Use `@sql.export` and `@sql.load` to move large SQL query results between separa
 | Pattern | Best For | Memory & XCom Profile |
 |---------|----------|-----------------------|
 | `@sql.export` + `@sql.load` | Large cross-database or multi-task pipelines on `file://`, `gs://`, `s3://`, `abfs://`, or `memory://` | Bounded O(`batch_size`) streaming memory; **zero rows in XCom** (works on Airflow's default XCom backend) |
-| `@sql.extract_and_load` | Simpler single-task SQL-to-table copy when decoupling extract and load retries is not needed | Single task executing extract and pandas DataFrame load together |
+| `@sql.extract_and_load` | Simpler single-task SQL-to-table copy when decoupling extract and load retries is not needed | Single task streaming bounded Arrow batches with staged publish; no pandas DataFrame |
 | `@sql.dataframe` | Small or medium datasets needing Python/pandas transformation before loading | Materializes the full DataFrame in memory and passes it via XCom |
 
 ### Quick Example

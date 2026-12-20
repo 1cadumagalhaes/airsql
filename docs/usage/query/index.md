@@ -224,6 +224,40 @@ Opt in to remote connection inspection only when needed via `resolve_remote=True
 - **Bounded local fallback**: `BoundedLocalPolicy` defaults to `enabled=False` and requires `max_rows` or `max_bytes` (otherwise `LOCAL_EXECUTION_UNBOUNDED`). Set `require_known_estimate=True` to require matching request estimates.
 - **Secret-safe explanations**: `decision.explain()` and `ExecutionPolicyError` sanitize output with `redact_secrets()` (PEM blocks, auth headers, bearer tokens, secret key-value pairs, and credentials). URI credential redaction intentionally stops before `?` and `#`, leaving query strings and fragments intact.
 
+### Automatic Cross-Connection Strategy Routing
+
+`SQLToTableOperator` and the `@sql.*` table-write decorators (`query`, `append`, `replace`, `truncate`, `merge`, `delete_insert`, `extract_and_load`, `extract_and_merge`) plan cross-connection writes through the capability planner before execution:
+
+- `op.plan_execution()` calls `plan_transfer_execution()` and returns a `TransferRoutingDecision` without side effects.
+- During task execution, the selected decision is stored on `op.last_routing_decision` and logged as a secret-redacted strategy line.
+- `select_transfer_strategy()` returns an eligible decision or raises `TransferRoutingError` (an `ExecutionPolicyError`).
+
+When `planner_policy` is not provided, operators use `default_operator_routing_policy()`: `MovementMode.ALLOW`, direct streaming and staging enabled, and bounded local fallback enabled up to `DEFAULT_BOUNDED_LOCAL_MAX_ROWS = 10_000_000` rows (`BoundedLocalPolicy(require_known_estimate=False)`). Strategies are evaluated deterministically in `ExecutionStrategyKind` precedence order:
+
+| Precedence | `ExecutionStrategyKind` | Planner route | Selected when |
+| ---: | --- | --- | --- |
+| 1 | `same_connection_sql` | `same_engine_sql` | Source and destination use the same `conn_id` and the engine supports the write mode. |
+| 2 | `bq_to_pg_direct_arrow` | `direct_arrow_stream` | BigQuery source to PostgreSQL/AlloyDB destination, `DirectArrowReadiness` is eligible, and the write mode/feature constraints are met. |
+| 3 | `bq_to_pg_gcs_staging` | `staged_object_storage` | BigQuery source to PostgreSQL/AlloyDB destination with a supported write mode, a `gs` staging route supporting `parquet` (and matching `conn_id` when declared), and direct Arrow ineligible or out of the recommended size bound. |
+| 4 | `pg_to_bq_gcs_staging` | `staged_object_storage` | PostgreSQL/AlloyDB source to BigQuery destination with a supported write mode and a `gs` staging route supporting `csv` (and matching `conn_id` when declared). |
+| 5 | `object_storage_staged` | `staged_object_storage` | Distinct connections with a supported write mode, `pyarrow` available, and a configured staging route supporting `parquet` (any scheme). |
+| 6 | `bounded_generic` | `bounded_local_fallback` | Distinct connections, `pyarrow` available, non-DDL write mode, not `deferrable`, and within the bounded local policy limits. |
+
+Direct Arrow readiness is described by `RouteCostProfile` and `DirectArrowReadiness` via `describe_direct_arrow_readiness()`, including required modules (`google.cloud.bigquery_storage`, `pyarrow`, `psycopg`, optional `adbc_driver_postgresql`), permissions, and the recommended 2 GiB size bound.
+
+#### Staging Paths and Routes
+
+- `staging_path` is a Jinja-templated template field. It is rendered at task runtime before planning; planning with an unrendered Jinja template raises `ValueError`. Planning parses the rendered location into a derived `StagingRoute(bucket, scheme, formats=('parquet',), conn_id=...)` when an equivalent route is not already present; the path prefix is applied only when the selected staging route matches that derived `(scheme, bucket)`.
+- `staging_routes` accepts a sequence of `StagingRoute` entries. BigQuery-to-PostgreSQL GCS staging requires the `parquet` format and a `gs` scheme; PostgreSQL-to-BigQuery GCS staging requires `csv` and `gs`; generic `object_storage_staged` requires `parquet` and can use any configured scheme (`gs`, `s3`, `abfs`, `file`, and so on). A route's `conn_id`, when set, must match the BigQuery connection involved in the GCS staging route.
+- `source_capabilities` and `target_capabilities` accept `ConnectorCapabilities` overrides. The override `conn_id` must match the endpoint connection; an override engine that disagrees with the resolved connection dialect raises `ValueError`, while `alloydb` is permitted on a `postgres` dialect connection. Staging routes cannot bypass connector-level staging allowlists.
+
+#### Routing Guarantees
+
+- **No silent write-mode downgrade**: If the requested write mode is unsupported by a strategy it is rejected; for example `reader_safe` toward BigQuery selects no strategy and fails closed rather than falling back to a destructive replace.
+- **No unconfigured storage**: Staging strategies require a configured `staging_routes` entry or an explicit `staging_path`; AirSQL never invents a bucket or route. Bounded generic execution requires distinct source and destination connections.
+- **`dry_run=True` moves zero data**: `decision.dry_run` is `True` and `decision.will_move_data` is `False`, while route eligibility is still evaluated fail-closed against the capabilities and configured routes.
+- **Secret-safe artifacts**: `decision.explain()`, `decision.format_log_message()`, `decision.to_dict()`, strategy candidate reasons, and routing errors redact credentials via `redact_secrets()`.
+
 ### Example
 
 ```python
