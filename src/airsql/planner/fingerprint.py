@@ -211,19 +211,17 @@ def _is_sha256_hex(value: object) -> TypeGuard[str]:
     )
 
 
+def _is_valid_plan_digest(value: str) -> bool:
+    normalized = value.strip().lower()
+    return len(normalized) in _ALLOWED_PLAN_DIGEST_LENS and _is_hex_string(normalized)
+
+
 def _exact_digest_match(expected: str | None, actual: str | None) -> bool:
     if expected is None or actual is None:
         return False
-    left = expected.strip().lower()
-    right = actual.strip().lower()
-    if (
-        len(left) not in _ALLOWED_PLAN_DIGEST_LENS
-        or len(right) not in _ALLOWED_PLAN_DIGEST_LENS
-    ):
+    if not (_is_valid_plan_digest(expected) and _is_valid_plan_digest(actual)):
         return False
-    if not (_is_hex_string(left) and _is_hex_string(right)):
-        return False
-    return left == right
+    return expected.strip().lower() == actual.strip().lower()
 
 
 def _component_digests_match(expected: str | None, actual: str | None) -> bool:
@@ -2297,10 +2295,7 @@ def compare_plan_fingerprints(
             component_diffs=diffs,
             reason=f'fingerprint_version_mismatch: expected v{exp_ver}, got v{act_ver}',
         )
-    if not (
-        _is_hex_string(exp_digest.strip().lower())
-        and _is_hex_string(act_digest.strip().lower())
-    ):
+    if not (_is_valid_plan_digest(exp_digest) and _is_valid_plan_digest(act_digest)):
         return PlanComparison(
             matched=False,
             expected_digest=exp_digest,
