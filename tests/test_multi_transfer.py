@@ -9,11 +9,12 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from airflow.sdk import DAG, Asset
+from airflow.sdk import DAG, Asset, BaseOperator
 from airflow.sdk.exceptions import AirflowSkipException, TaskDeferred
 
 import airsql
 import airsql.transfers as transfers_pkg
+import airsql.transfers.multi as multi_module
 from airsql.modes import OperationSummary
 from airsql.transfers._common import lookback_where
 from airsql.transfers._pg_copy import ExportResult
@@ -23,7 +24,12 @@ from airsql.transfers.bigquery_ops import (
 )
 from airsql.transfers.bigquery_postgres import BigQueryToPostgresOperator
 from airsql.transfers.gcs_postgres import GCSToPostgresOperator
-from airsql.transfers.multi import MultiTransferOperator
+from airsql.transfers.multi import (
+    AmbiguousNonIdempotentRetryError,
+    CheckpointPlanMismatchError,
+    MultiTransferCheckpointError,
+    MultiTransferOperator,
+)
 from airsql.transfers.postgres_bigquery import PostgresToBigQueryOperator
 from airsql.transfers.postgres_gcs import PostgresToGCSOperator
 
@@ -104,6 +110,29 @@ class TestWaveExports:
         with pytest.raises(AttributeError):
             _ = getattr(transfers_pkg, missing_attr)
 
+    def test_checkpoint_exception_exports_and_inheritance(self) -> None:
+        assert transfers_pkg.MultiTransferCheckpointError is (
+            multi_module.MultiTransferCheckpointError
+        )
+        assert transfers_pkg.CheckpointPlanMismatchError is (
+            multi_module.CheckpointPlanMismatchError
+        )
+        assert transfers_pkg.AmbiguousNonIdempotentRetryError is (
+            multi_module.AmbiguousNonIdempotentRetryError
+        )
+        assert issubclass(MultiTransferCheckpointError, RuntimeError)
+        assert issubclass(CheckpointPlanMismatchError, MultiTransferCheckpointError)
+        assert issubclass(
+            AmbiguousNonIdempotentRetryError, MultiTransferCheckpointError
+        )
+        for symbol in (
+            'MultiTransferCheckpointError',
+            'CheckpointPlanMismatchError',
+            'AmbiguousNonIdempotentRetryError',
+        ):
+            assert symbol in transfers_pkg.__all__
+            assert symbol in multi_module.__all__
+
 
 class TestMultiTransferValidation:
     """Verify parse-time validation, DAG isolation, warnings, and asset lineage."""
@@ -128,6 +157,19 @@ class TestMultiTransferValidation:
             MultiTransferOperator(
                 task_id='bad_item_type',
                 transfers=[cast('Any', 'not_a_mapping')],
+            )
+
+    def test_rejects_xcom_arg_transfers(self) -> None:
+        class _XComSource(BaseOperator):
+            def execute(self, context: Any) -> None:
+                _ = context
+
+        with DAG('xcom_arg_dag', schedule=None):
+            source = _XComSource(task_id='source')
+        with pytest.raises(ValueError, match='XComArg is not supported'):
+            MultiTransferOperator(
+                task_id='xcom_transfers',
+                transfers=cast('Any', source.output),
             )
 
     def test_rejects_invalid_on_item_failure(self) -> None:
@@ -292,6 +334,236 @@ class TestMultiTransferValidation:
                         gcs_temp_path='temp/shared/data.parquet',
                     ),
                 ],
+            )
+
+    def test_rejects_duplicate_gcs_temp_path_with_leading_slash(self) -> None:
+        with pytest.raises(ValueError, match='Duplicate gcs_temp_path'):
+            MultiTransferOperator(
+                task_id='dup_tmp_slash',
+                transfers=[
+                    _sample_bq_to_pg(
+                        destination_table='public.a',
+                        gcs_temp_path='/temp/a.parquet',
+                    ),
+                    _sample_pg_to_bq(
+                        destination_project_dataset_table='proj.ds.b',
+                        gcs_temp_path='temp/a.parquet',
+                    ),
+                ],
+            )
+
+    def test_pg_identifier_normalization_collisions_and_quoting(self) -> None:
+        with pytest.raises(ValueError, match='Duplicate destination'):
+            MultiTransferOperator(
+                task_id='pg_case_fold',
+                postgres_conn_id='pg_conn',
+                transfers=[
+                    _sample_bq_to_pg(destination_table='public.Users'),
+                    _sample_gcs_to_pg(target_table_name='users'),
+                ],
+            )
+        with pytest.raises(ValueError, match='Duplicate destination'):
+            MultiTransferOperator(
+                task_id='pg_quoted_same',
+                postgres_conn_id='pg_conn',
+                transfers=[
+                    _sample_bq_to_pg(destination_table='public."users"'),
+                    _sample_gcs_to_pg(target_table_name='users'),
+                ],
+            )
+        distinct = MultiTransferOperator(
+            task_id='pg_quoted_distinct',
+            postgres_conn_id='pg_conn',
+            transfers=[
+                _sample_bq_to_pg(destination_table='public."Users"'),
+                _sample_gcs_to_pg(target_table_name='users'),
+            ],
+        )
+        assert len(distinct._resolved_items) == 2
+
+    def test_rejects_duplicate_bq_destination_with_backticks(self) -> None:
+        with pytest.raises(ValueError, match='Duplicate destination'):
+            MultiTransferOperator(
+                task_id='dup_bq_ticks',
+                transfers=[
+                    _sample_pg_to_bq(
+                        source_project_dataset_table='public.a',
+                        destination_project_dataset_table='`proj.ds.tbl`',
+                    ),
+                    _sample_pg_to_bq(
+                        source_project_dataset_table='public.b',
+                        destination_project_dataset_table='proj.ds.tbl',
+                    ),
+                ],
+            )
+
+    def test_rejects_cross_kind_gcs_write_collisions_at_parse_time(self) -> None:
+        with pytest.raises(ValueError, match='GCS path collision'):
+            MultiTransferOperator(
+                task_id='gcs_obj_schema_collision',
+                postgres_conn_id='pg_conn',
+                transfers=[
+                    _sample_pg_to_gcs(
+                        source_table='public.a',
+                        bucket_name='shared-bkt',
+                        object_name='shared/file.csv',
+                    ),
+                    _sample_pg_to_gcs(
+                        source_table='public.b',
+                        bucket_name='shared-bkt',
+                        object_name='other.csv',
+                        schema_filename='shared/file.csv',
+                    ),
+                ],
+            )
+        with pytest.raises(ValueError, match='GCS path collision'):
+            MultiTransferOperator(
+                task_id='gcs_object_staging_collision',
+                postgres_conn_id='pg_conn',
+                transfers=[
+                    _sample_pg_to_gcs(
+                        source_table='public.a',
+                        bucket_name='shared-bkt',
+                        object_name='shared/stage.parquet',
+                    ),
+                    _sample_bq_to_pg(
+                        destination_table='public.b',
+                        gcs_bucket='shared-bkt',
+                        gcs_temp_path='/shared/stage.parquet',
+                    ),
+                ],
+            )
+
+    def test_rejects_cross_kind_gcs_collisions_at_runtime(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        executed: list[str] = []
+
+        def fake_pg_gcs_exec(self_op: PostgresToGCSOperator, ctx: Any) -> str:
+            _ = ctx, self_op
+            executed.append(self_op.task_id)
+            return 'ok'
+
+        def fake_bq_pg_exec(self_op: BigQueryToPostgresOperator, ctx: Any) -> str:
+            _ = ctx, self_op
+            executed.append(self_op.task_id)
+            return 'ok'
+
+        monkeypatch.setattr(PostgresToGCSOperator, 'execute', fake_pg_gcs_exec)
+        monkeypatch.setattr(BigQueryToPostgresOperator, 'execute', fake_bq_pg_exec)
+        op = MultiTransferOperator(
+            task_id='gcs_runtime_collision',
+            postgres_conn_id='pg_conn',
+            transfers=[
+                _sample_pg_to_gcs(
+                    source_table='public.a',
+                    bucket_name='shared-bkt',
+                    object_name='stage/{{ ds }}.parquet',
+                ),
+                _sample_bq_to_pg(
+                    destination_table='public.b',
+                    gcs_bucket='shared-bkt',
+                    gcs_temp_path='stage/20260115.parquet',
+                ),
+            ],
+        )
+        with pytest.raises(ValueError, match='GCS path collision'):
+            op.execute({'ds': '20260115'})
+        assert executed == []
+
+    def test_rejects_object_name_schema_filename_collision_at_runtime(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        executed: list[str] = []
+
+        def fake_pg_gcs_exec(self_op: PostgresToGCSOperator, ctx: Any) -> str:
+            _ = ctx, self_op
+            executed.append(self_op.task_id)
+            return 'ok'
+
+        monkeypatch.setattr(PostgresToGCSOperator, 'execute', fake_pg_gcs_exec)
+        op = MultiTransferOperator(
+            task_id='gcs_schema_runtime_collision',
+            postgres_conn_id='pg_conn',
+            transfers=[
+                _sample_pg_to_gcs(
+                    source_table='public.a',
+                    bucket_name='shared-bkt',
+                    object_name='shared/{{ ds }}.csv',
+                ),
+                _sample_pg_to_gcs(
+                    source_table='public.b',
+                    bucket_name='shared-bkt',
+                    object_name='other.csv',
+                    schema_filename='shared/20260115.csv',
+                ),
+            ],
+        )
+        with pytest.raises(ValueError, match='GCS path collision'):
+            op.execute({'ds': '20260115'})
+        assert executed == []
+
+    def test_item_id_validation_and_injection(self) -> None:
+        op = MultiTransferOperator(
+            task_id='item_ids',
+            transfers=[
+                _sample_gcs_to_pg(item_id='load-users.v1'),
+                _sample_pg_to_gcs(),
+            ],
+        )
+        assert op._explicit_item_ids == {0: 'load-users.v1'}
+        for cfg in (item[1] for item in op._resolved_items):
+            assert 'item_id' not in cfg
+        prepared = op._prepare_runtime_items({'try_number': 1})
+        assert prepared[0].item_id == 'load-users.v1'
+        assert not hasattr(prepared[0].op, 'item_id')
+
+        with pytest.raises(ValueError, match='Duplicate item_id'):
+            MultiTransferOperator(
+                task_id='dup_item_ids',
+                transfers=[
+                    _sample_gcs_to_pg(target_table_name='public.a', item_id='same'),
+                    _sample_pg_to_gcs(item_id='same'),
+                ],
+            )
+
+    @pytest.mark.parametrize(
+        'bad_item_id',
+        ['', 'has space', 'slash/path', 'x' * 65, 'bad*char', cast('Any', 7)],
+    )
+    def test_rejects_invalid_item_id_values(self, bad_item_id: Any) -> None:
+        with pytest.raises(ValueError, match='Invalid item_id'):
+            MultiTransferOperator(
+                task_id='bad_item_id',
+                transfers=[_sample_gcs_to_pg(item_id=bad_item_id)],
+            )
+
+    def test_rejects_item_id_in_shared_defaults(self) -> None:
+        with pytest.raises(ValueError, match='item_id'):
+            MultiTransferOperator(
+                task_id='shared_item_id',
+                transfers=[_sample_gcs_to_pg()],
+                item_id='from-defaults',
+            )
+
+    @pytest.mark.parametrize(
+        'bad_workers',
+        [0, -1, True, False, '4'],
+    )
+    def test_rejects_invalid_max_workers(self, bad_workers: Any) -> None:
+        with pytest.raises(ValueError, match='max_workers'):
+            MultiTransferOperator(
+                task_id='bad_workers',
+                transfers=[_sample_gcs_to_pg()],
+                max_workers=bad_workers,
+            )
+
+    def test_rejects_invalid_non_idempotent_retry_policy(self) -> None:
+        with pytest.raises(ValueError, match='non_idempotent_retry_policy'):
+            MultiTransferOperator(
+                task_id='bad_retry_policy',
+                transfers=[_sample_gcs_to_pg()],
+                non_idempotent_retry_policy=cast('Any', 'replay-all'),
             )
 
     def test_assigns_distinct_templated_gcs_temp_paths_and_preserves_explicit(
@@ -479,7 +751,7 @@ class TestMultiTransferExecution:
         def fake_bq_pg_exec(self_op: BigQueryToPostgresOperator, ctx: Any) -> str:
             _ = ctx
             op_any = cast('Any', self_op)
-            seen_dry_runs.append(('bigquery_to_postgres', bool(op_any.dry_run)))
+            seen_dry_runs.append(('bigquery_to_postgres', bool(op_any._dry_run)))
             return str(op_any.destination_table)
 
         def fake_gcs_pg_exec(self_op: GCSToPostgresOperator, ctx: Any) -> str:
@@ -672,6 +944,66 @@ class TestMultiTransferExecution:
         with pytest.raises(ValueError, match='boom on item 0'):
             op.execute({})
         assert executed_tasks == ['ff_multi_item_0']
+
+    def test_rows_loaded_field_and_batch_summary_log(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fake_gcs_pg_exec(self_op: GCSToPostgresOperator, ctx: Any) -> str:
+            _ = ctx
+            self_op.last_summary = OperationSummary(
+                operation_type='gcs_to_postgres',
+                rows_extracted=5,
+                rows_loaded=5,
+                duration_seconds=0.1,
+                format_used='parquet',
+            )
+            return str(self_op.target_table_name)
+
+        def fake_pg_gcs_exec(self_op: PostgresToGCSOperator, ctx: Any) -> str:
+            _ = ctx
+            self_op.last_summary = None
+            return f'gs://{self_op.bucket_name}/{self_op.object_name}'
+
+        class _RecordingLog:
+            def __init__(self) -> None:
+                self.messages: list[str] = []
+
+            def info(self, msg: str, *args: Any, **kwargs: Any) -> None:
+                _ = kwargs
+                self.messages.append(msg % args if args else msg)
+
+            def warning(self, msg: str, *args: Any, **kwargs: Any) -> None:
+                _ = kwargs
+                self.messages.append(msg % args if args else msg)
+
+            def error(self, msg: str, *args: Any, **kwargs: Any) -> None:
+                _ = kwargs
+                self.messages.append(msg % args if args else msg)
+
+        monkeypatch.setattr(GCSToPostgresOperator, 'execute', fake_gcs_pg_exec)
+        monkeypatch.setattr(PostgresToGCSOperator, 'execute', fake_pg_gcs_exec)
+
+        op = MultiTransferOperator(
+            task_id='rows_logged',
+            transfers=[_sample_gcs_to_pg(), _sample_pg_to_gcs()],
+        )
+        rec_log = _RecordingLog()
+        monkeypatch.setattr(
+            MultiTransferOperator,
+            'log',
+            property(lambda _self: rec_log),
+        )
+        results = op.execute({})
+        assert results[0]['rows_loaded'] == 5
+        assert results[1]['rows_loaded'] is None
+        summary_lines = [
+            msg for msg in rec_log.messages if 'MultiTransferOperator summary:' in msg
+        ]
+        assert len(summary_lines) == 1
+        assert re.search(
+            r'succeeded=2 skipped=0 failed=0 resumed=0 elapsed=\d+\.\d{2}s',
+            summary_lines[0],
+        )
 
     def test_continue_runs_all_items_and_raises_aggregated_runtime_error(
         self, monkeypatch: pytest.MonkeyPatch

@@ -2,18 +2,34 @@
 
 from __future__ import annotations
 
+import collections
+import concurrent.futures
 import contextlib
 import inspect
 import logging
+import math
+import re
+import threading
 import time
+import types
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from airflow.sdk import Asset, BaseOperator
-from airflow.sdk.exceptions import AirflowSkipException, TaskDeferred
+from airflow.sdk import Asset, BaseOperator, XComArg
+from airflow.sdk.exceptions import AirflowException, AirflowSkipException, TaskDeferred
 
 from airsql import enums
 from airsql._lineage import build_openlineage_facets
+from airsql._recovery import (
+    DEFAULT_CHECKPOINT_PREFIX,
+    CheckpointPrimitive,
+    JobCheckpoint,
+    RecoveryPhase,
+    TaskStateCheckpointStore,
+    compute_operation_fingerprint,
+    extract_task_identity,
+)
 from airsql.operators import split_operator_kwargs
 from airsql.transfers import _common as cmn
 from airsql.transfers.bigquery_postgres import BigQueryToPostgresOperator
@@ -23,6 +39,7 @@ from airsql.transfers.postgres_gcs import PostgresToGCSOperator
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Generator
+    from concurrent.futures import Future
 
     from airflow.sdk import Context
 
@@ -36,6 +53,19 @@ try:
 except ImportError:
     _DagContext = None
 
+
+class MultiTransferCheckpointError(RuntimeError):
+    """Raised when multi-transfer checkpoint state is missing or invalid."""
+
+
+class CheckpointPlanMismatchError(MultiTransferCheckpointError):
+    """Raised when stored checkpoint state does not match the runtime plan."""
+
+
+class AmbiguousNonIdempotentRetryError(MultiTransferCheckpointError):
+    """Raised when retrying a non-idempotent item with an ambiguous prior state."""
+
+
 _logger = logging.getLogger(__name__)
 _DAG_SLUG = "{{ dag_id | default('default_dag') }}"
 _RUN_SLUG = "{{ run_id | default('no_run') | replace(':', '_') | replace('+', '_') }}"
@@ -43,6 +73,75 @@ _MAP_SLUG = 'map_{{ map_index | default(-1) }}'
 _TRY_SLUG = 'try_{{ try_number | default(1) }}'
 _STAGING_DIRECTIONS = frozenset({'bigquery_to_postgres', 'postgres_to_bigquery'})
 _VALID_FAILURE_MODES = frozenset({'fail_fast', 'continue'})
+_VALID_RETRY_POLICIES = frozenset({'fail', 'replay', 'skip'})
+_ITEM_ID_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+_MAX_ITEM_ID_LEN = 64
+_MAX_ERROR_LEN = 1024
+_MAX_REASON_LEN = 512
+_MAX_RESULT_STR_LEN = 1024
+_MIN_QUOTED_LEN = 2
+_SIMPLE_LOWER_PG_ID_RE = re.compile(r'^[a-z_][a-z0-9_]*$')
+_DRAIN_TIMEOUT_SECONDS = 0.1
+_DEFERRABLE_CONCURRENCY_MSG = (
+    'deferrable transfers are not supported with max_workers > 1; '
+    'use max_workers=1 or disable deferrable'
+)
+_AMBIGUOUS_PHASES = frozenset({'preparing', 'failed', 'deferred'})
+_RESERVED_ITEM_KEYS = frozenset({'direction', 'item_id'})
+_COORDINATOR_ONLY_CONTEXT_KEYS = frozenset({
+    'ti',
+    'task_instance',
+    'task_state_store',
+    'outlet_events',
+    'inlet_events',
+    'outlets',
+    'inlets',
+    'dag',
+    'dag_run',
+    'task',
+    'on_execute_callback',
+    'on_failure_callback',
+    'on_retry_callback',
+    'on_skipped_callback',
+    'on_success_callback',
+    'callbacks',
+})
+_IDENTITY_SCALAR_KEYS = ('dag_id', 'task_id', 'run_id', 'map_index', 'try_number')
+_PRIVATE_KEY_RE = re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----')
+_BEARER_RE = re.compile(r'\bbearer\s+\S+', re.IGNORECASE)
+_URI_CRED_RE = re.compile(r'://[^/\s:@]+:[^/\s@]+@')
+_CHECKPOINT_BACKEND = 'multi_transfer'
+_PLAN_PHASE_KEY = 'plan'
+_FINGERPRINT_ATTR_FIELDS = (
+    'source_project_dataset_table',
+    'source_table',
+    'sql',
+    'where',
+    'bucket_name',
+    'object_name',
+    'schema_filename',
+    'source_table_check_sql',
+    'postgres_conn_id',
+    'gcp_conn_id',
+    'gcs_bucket',
+    'replace',
+    'replace_mode',
+    'replace_writer_lock',
+    'allow_empty_snapshot',
+    'conflict_columns',
+    'partition_column',
+    'delete_where',
+    'update_where',
+    'write_disposition',
+    'create_disposition',
+    'create_if_empty',
+    'create_if_missing',
+    'evolve_schema',
+    'export_format',
+    'primary_key',
+    'schema_overrides',
+    'postgres_type_overrides',
+)
 
 _DIRECTION_REGISTRY: dict[str, type[BaseOperator]] = {
     'bigquery_to_postgres': BigQueryToPostgresOperator,
@@ -68,6 +167,49 @@ _ACCEPTED_PARAMS: dict[str, frozenset[str]] = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedItem:
+    index: int
+    item_id: str
+    item_fingerprint: str
+    direction: str
+    op: BaseOperator
+    destination: str
+    dry_run: bool
+    idempotent: bool
+    isolated_temp: bool
+
+    def __getitem__(self, pos: int) -> int | str | BaseOperator | bool:
+        return (
+            self.index,
+            self.direction,
+            self.op,
+            self.destination,
+            self.dry_run,
+        )[pos]
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkerOutcome:
+    index: int
+    status: Literal['success', 'skipped', 'failed', 'deferred', 'cancelled']
+    duration: float
+    summary: dict[str, Any] | None
+    result: object
+    error: str | None
+    reason: str | None
+    exc: BaseException | None
+
+
+@dataclass(frozen=True, slots=True)
+class _RunState:
+    store: TaskStateCheckpointStore
+    plan_fingerprint: str
+    generations: dict[int, int]
+    results_by_index: dict[int, dict[str, Any]]
+    resumed_count: int = 0
+
+
 @contextlib.contextmanager
 def _detached_dag_context() -> Generator[None]:
     """Prevent child operator instantiation from auto-registering onto an active DAG."""
@@ -91,22 +233,66 @@ def _dedup_assets(assets: Sequence[Asset]) -> list[Asset]:
     return unique
 
 
+def _validate_item_id(
+    idx: int,
+    raw_item: Mapping[str, object],
+    seen_item_ids: set[str],
+) -> str | None:
+    if 'item_id' not in raw_item or raw_item['item_id'] is None:
+        return None
+    val = raw_item['item_id']
+    if (
+        not isinstance(val, str)
+        or not val
+        or len(val) > _MAX_ITEM_ID_LEN
+        or _ITEM_ID_RE.fullmatch(val) is None
+    ):
+        raise ValueError(
+            f'Invalid item_id {val!r} at item {idx}; '
+            f'expected non-empty string up to {_MAX_ITEM_ID_LEN} chars matching '
+            f'{_ITEM_ID_RE.pattern!r}'
+        )
+    if val in seen_item_ids:
+        raise ValueError(f'Duplicate item_id {val!r} at item {idx}')
+    seen_item_ids.add(val)
+    return val
+
+
 def _validate_transfers_arg(
     transfers: object,
     on_item_failure: str,
-) -> list[Mapping[str, object]]:
+    max_workers: object,
+    non_idempotent_retry_policy: str,
+) -> tuple[list[Mapping[str, object]], dict[int, str]]:
     if (
-        not isinstance(transfers, Sequence)
+        isinstance(transfers, XComArg)
+        or not isinstance(transfers, Sequence)
         or isinstance(transfers, (str, bytes, bytearray, Mapping))
         or len(transfers) == 0
     ):
-        raise ValueError('transfers must be a non-empty sequence of transfer mappings')
+        raise ValueError(
+            'transfers must be a non-empty sequence of transfer mappings '
+            '(XComArg is not supported)'
+        )
     if on_item_failure not in _VALID_FAILURE_MODES:
         raise ValueError(
             f'Invalid on_item_failure {on_item_failure!r}; '
             f'expected one of {sorted(_VALID_FAILURE_MODES)}'
         )
+    if (
+        isinstance(max_workers, bool)
+        or not isinstance(max_workers, int)
+        or max_workers < 1
+    ):
+        raise ValueError('max_workers must be a positive integer')
+    if non_idempotent_retry_policy not in _VALID_RETRY_POLICIES:
+        raise ValueError(
+            f'Invalid non_idempotent_retry_policy {non_idempotent_retry_policy!r}; '
+            f'expected one of {sorted(_VALID_RETRY_POLICIES)}'
+        )
     items: list[Mapping[str, object]] = []
+    explicit_item_ids: dict[int, str] = {}
+    seen_item_ids: set[str] = set()
     for idx, raw_item in enumerate(transfers):
         if not isinstance(raw_item, Mapping):
             raise TypeError(f'Transfer item {idx} must be a mapping')
@@ -116,8 +302,11 @@ def _validate_transfers_arg(
                 f'Unknown transfer direction {direction!r} at item {idx}; '
                 f'expected one of {sorted(_DIRECTION_REGISTRY)}'
             )
+        explicit_id = _validate_item_id(idx, raw_item, seen_item_ids)
+        if explicit_id is not None:
+            explicit_item_ids[idx] = explicit_id
         items.append(raw_item)
-    return items
+    return items, explicit_item_ids
 
 
 def _validate_shared_defaults(
@@ -143,12 +332,12 @@ def _build_item_config(
 ) -> dict[str, Any]:
     accepted = _ACCEPTED_PARAMS[direction]
     for key in raw_item:
-        if key != 'direction' and key not in accepted:
+        if key not in _RESERVED_ITEM_KEYS and key not in accepted:
             raise ValueError(
                 f'Unknown parameter {key!r} for direction {direction!r} at item {idx}'
             )
     defaults = {k: v for k, v in transfer_defaults.items() if k in accepted}
-    overrides = {k: v for k, v in raw_item.items() if k != 'direction'}
+    overrides = {k: v for k, v in raw_item.items() if k not in _RESERVED_ITEM_KEYS}
     return {**defaults, **overrides}
 
 
@@ -159,6 +348,10 @@ def _item_export_format(direction: str, cfg: Mapping[str, Any]) -> str:
         else enums.PostgresExportFormat.CSV
     )
     return str(cfg.get('export_format', default_fmt)).lower()
+
+
+def _normalize_gcs_path(value: object) -> str:
+    return str(value or '').strip().lstrip('/')
 
 
 def _apply_temp_path(
@@ -172,11 +365,13 @@ def _apply_temp_path(
         return False
     explicit = cfg.get('gcs_temp_path')
     if explicit:
-        path_str = str(explicit)
-        if path_str in seen_temp_paths:
-            raise ValueError(f'Duplicate gcs_temp_path {path_str!r} at item {idx}')
-        seen_temp_paths.add(path_str)
-        return True
+        path_str = _normalize_gcs_path(explicit)
+        if path_str:
+            if path_str in seen_temp_paths:
+                raise ValueError(f'Duplicate gcs_temp_path {path_str!r} at item {idx}')
+            seen_temp_paths.add(path_str)
+            cfg['gcs_temp_path'] = path_str
+            return True
     fmt = _item_export_format(direction, cfg)
     safe_task = cmn.sanitize_gcs_segment(task_id, 'default_task')
     cfg['gcs_temp_path'] = (
@@ -184,6 +379,20 @@ def _apply_temp_path(
         f'{_MAP_SLUG}/{_TRY_SLUG}/item_{idx:03d}/data.{fmt}'
     )
     return False
+
+
+def _normalize_pg_part(part: str) -> str:
+    stripped = part.strip()
+    if (
+        len(stripped) >= _MIN_QUOTED_LEN
+        and stripped.startswith('"')
+        and stripped.endswith('"')
+    ):
+        inner = stripped[1:-1]
+        if _SIMPLE_LOWER_PG_ID_RE.fullmatch(inner):
+            return inner
+        return stripped
+    return stripped.lower()
 
 
 def _normalize_destination(
@@ -200,12 +409,15 @@ def _normalize_destination(
         if not raw:
             return None
         schema, table = cmn.parse_pg_table(raw)
-        return ('postgres', conn_id, f'{schema}.{table}'), raw
+        norm_schema = _normalize_pg_part(schema)
+        norm_table = _normalize_pg_part(table)
+        return ('postgres', conn_id, f'{norm_schema}.{norm_table}'), raw
     if direction == 'postgres_to_bigquery':
         raw = bq_table.strip()
-        if not raw:
+        normalized = raw.strip('`')
+        if not normalized:
             return None
-        return ('bigquery', conn_id or 'google_cloud_default', raw), raw
+        return ('bigquery', conn_id or 'google_cloud_default', normalized), raw
     bkt = bucket.strip()
     obj = object_name.strip().lstrip('/')
     if not bkt or not obj:
@@ -242,42 +454,144 @@ def _resolve_destination(
     )
 
 
+def _register_gcs_write_paths(
+    idx: int,
+    paths: Sequence[tuple[str, str, str]],
+    seen_gcs_writes: dict[tuple[str, str], tuple[int, str]],
+) -> None:
+    for bucket, obj_path, kind in paths:
+        norm_bucket = bucket.strip()
+        norm_path = _normalize_gcs_path(obj_path)
+        if not norm_bucket or not norm_path:
+            continue
+        key = (norm_bucket, norm_path)
+        existing = seen_gcs_writes.get(key)
+        if existing is not None:
+            owner_idx, owner_kind = existing
+            raise ValueError(
+                f'GCS path collision gs://{norm_bucket}/{norm_path} at item {idx} '
+                f'(already used by item {owner_idx} {owner_kind})'
+            )
+        seen_gcs_writes[key] = (idx, kind)
+
+
+def _config_gcs_write_paths(
+    direction: str,
+    cfg: Mapping[str, Any],
+    *,
+    is_explicit_temp: bool,
+) -> list[tuple[str, str, str]]:
+    if direction == 'postgres_to_gcs':
+        bucket = str(cfg.get('bucket_name') or cfg.get('bucket') or '')
+        obj = str(cfg.get('object_name') or cfg.get('filename') or '')
+        paths = [(bucket, obj, 'object_name')]
+        schema_file = str(cfg.get('schema_filename') or '')
+        if schema_file:
+            paths.append((bucket, schema_file, 'schema_filename'))
+        return paths
+    if direction in _STAGING_DIRECTIONS:
+        bucket = str(cfg.get('gcs_bucket') or '')
+        paths = []
+        if is_explicit_temp:
+            temp_path = str(cfg.get('gcs_temp_path') or '')
+            if temp_path:
+                paths.append((bucket, temp_path, 'gcs_temp_path'))
+        if direction == 'postgres_to_bigquery':
+            schema_file = str(cfg.get('schema_filename') or '')
+            if schema_file:
+                paths.append((bucket, schema_file, 'schema_filename'))
+        return paths
+    return []
+
+
+def _rendered_gcs_write_paths(
+    direction: str,
+    op: BaseOperator,
+) -> list[tuple[str, str, str]]:
+    if direction == 'postgres_to_gcs':
+        bucket = str(getattr(op, 'bucket_name', '') or '')
+        obj = str(getattr(op, 'object_name', '') or '')
+        paths = [(bucket, obj, 'object_name')]
+        schema_file = str(getattr(op, 'schema_filename', '') or '')
+        if schema_file:
+            paths.append((bucket, schema_file, 'schema_filename'))
+        return paths
+    if direction in _STAGING_DIRECTIONS:
+        bucket = str(getattr(op, 'gcs_bucket', '') or '')
+        paths = []
+        temp_path = str(getattr(op, 'gcs_temp_path', '') or '')
+        if temp_path:
+            paths.append((bucket, temp_path, 'gcs_temp_path'))
+        if direction == 'postgres_to_bigquery':
+            schema_file = str(getattr(op, 'schema_filename', '') or '')
+            if schema_file:
+                paths.append((bucket, schema_file, 'schema_filename'))
+        return paths
+    return []
+
+
+def _is_item_idempotent(direction: str, cfg: Mapping[str, Any]) -> bool:
+    if direction in {'bigquery_to_postgres', 'gcs_to_postgres'}:
+        default_replace = direction == 'bigquery_to_postgres'
+        return bool(
+            cfg.get('replace', default_replace)
+            or cfg.get('conflict_columns')
+            or cfg.get('partition_column')
+            or cfg.get('delete_where')
+        )
+    if direction == 'postgres_to_bigquery':
+        wd = str(
+            cfg.get('write_disposition', enums.WriteDisposition.WRITE_TRUNCATE)
+        ).upper()
+        return wd != enums.WriteDisposition.WRITE_APPEND
+    return True
+
+
+def _is_rendered_item_idempotent(direction: str, op: BaseOperator) -> bool:
+    if direction in {'bigquery_to_postgres', 'gcs_to_postgres'}:
+        return bool(
+            getattr(op, 'replace', False)
+            or getattr(op, 'conflict_columns', None)
+            or getattr(op, 'partition_column', None)
+            or getattr(op, 'delete_where', None)
+        )
+    if direction == 'postgres_to_bigquery':
+        wd = str(
+            getattr(op, 'write_disposition', None)
+            or enums.WriteDisposition.WRITE_TRUNCATE
+        ).upper()
+        return wd != enums.WriteDisposition.WRITE_APPEND
+    return True
+
+
 def _warn_if_non_idempotent(
     idx: int,
     direction: str,
     cfg: Mapping[str, Any],
     destination: str,
 ) -> None:
-    if direction in {'bigquery_to_postgres', 'gcs_to_postgres'}:
-        default_replace = direction == 'bigquery_to_postgres'
-        is_replace = bool(cfg.get('replace', default_replace))
-        has_guard = bool(
-            is_replace
-            or cfg.get('conflict_columns')
-            or cfg.get('partition_column')
-            or cfg.get('delete_where')
-        )
-        if not has_guard:
-            _logger.warning(
-                'Item %d (%s -> %s) uses non-idempotent append semantics; '
-                'retries may duplicate rows.',
-                idx,
-                direction,
-                destination,
-            )
+    if _is_item_idempotent(direction, cfg):
         return
     if direction == 'postgres_to_bigquery':
-        wd = str(
-            cfg.get('write_disposition', enums.WriteDisposition.WRITE_TRUNCATE)
-        ).upper()
-        if wd == enums.WriteDisposition.WRITE_APPEND:
-            _logger.warning(
-                'Item %d (%s -> %s) uses non-idempotent WRITE_APPEND semantics; '
-                'retries may duplicate rows.',
-                idx,
-                direction,
-                destination,
-            )
+        _logger.warning(
+            'Item %d (%s -> %s) uses non-idempotent WRITE_APPEND semantics; '
+            'retries may duplicate rows.',
+            idx,
+            direction,
+            destination,
+        )
+        return
+    _logger.warning(
+        'Item %d (%s -> %s) uses non-idempotent append semantics; '
+        'retries may duplicate rows.',
+        idx,
+        direction,
+        destination,
+    )
+
+
+def _is_op_deferrable(op: BaseOperator) -> bool:
+    return bool(getattr(op, 'deferrable', False))
 
 
 def _instantiate_item_operator(
@@ -326,25 +640,128 @@ def _validate_rendered_item(
     fallback_dest: str,
     seen_dests: set[tuple[str, ...]],
     seen_temp_paths: set[str],
-) -> str:
+    seen_gcs_writes: dict[tuple[str, str], tuple[int, str]],
+) -> tuple[tuple[str, ...] | None, str]:
     dest_info = _rendered_destination_info(direction, op)
+    dest_key = dest_info[0] if dest_info is not None else None
     dest_label = dest_info[1] if dest_info is not None else fallback_dest
-    if dest_info is not None:
-        dest_key = dest_info[0]
+    if dest_key is not None:
         if dest_key in seen_dests:
             raise ValueError(f'Duplicate destination {dest_label!r} at item {idx}')
         seen_dests.add(dest_key)
     if direction in _STAGING_DIRECTIONS:
-        temp_path = str(getattr(op, 'gcs_temp_path', '') or '').strip().lstrip('/')
+        temp_path = _normalize_gcs_path(getattr(op, 'gcs_temp_path', ''))
         if temp_path:
             if temp_path in seen_temp_paths:
                 raise ValueError(f'Duplicate gcs_temp_path {temp_path!r} at item {idx}')
             seen_temp_paths.add(temp_path)
-    return dest_label
+    _register_gcs_write_paths(
+        idx,
+        _rendered_gcs_write_paths(direction, op),
+        seen_gcs_writes,
+    )
+    return dest_key, dest_label
+
+
+def _json_safe_value(value: object) -> object:
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, Mapping):
+        return {
+            str(k): _json_safe_value(v)
+            for k, v in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_value(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted(
+            (_json_safe_value(v) for v in value),
+            key=str,
+        )
+    return str(value)
+
+
+def _compute_item_fingerprint(
+    idx: int,
+    direction: str,
+    explicit_item_id: str | None,
+    dest_key: tuple[str, ...] | None,
+    op: BaseOperator,
+    *,
+    effective_dry_run: bool,
+    isolated_temp: bool,
+) -> str:
+    payload: dict[str, object] = {
+        'direction': direction,
+        'explicit_item_id': explicit_item_id,
+        'destination_key': list(dest_key) if dest_key is not None else None,
+        'dry_run': effective_dry_run,
+        'explicit_gcs_temp_path': (
+            _normalize_gcs_path(getattr(op, 'gcs_temp_path', '')) or None
+            if direction in _STAGING_DIRECTIONS and not isolated_temp
+            else None
+        ),
+    }
+    for attr in _FINGERPRINT_ATTR_FIELDS:
+        if hasattr(op, attr):
+            payload[attr] = _json_safe_value(getattr(op, attr))
+    return compute_operation_fingerprint('multi_transfer_item', idx, payload)
+
+
+def _resolve_item_id(
+    idx: int,
+    direction: str,
+    explicit_item_id: str | None,
+    dest_key: tuple[str, ...] | None,
+) -> str:
+    if explicit_item_id is not None:
+        return explicit_item_id
+    digest = compute_operation_fingerprint(direction, dest_key or ())[:8]
+    return f'item_{idx:03d}_{digest}'
+
+
+def _compute_plan_fingerprint(prepared: Sequence[_PreparedItem]) -> str:
+    entries = tuple((p.index, p.item_id, p.item_fingerprint) for p in prepared)
+    return compute_operation_fingerprint('multi_transfer_plan', len(prepared), entries)
+
+
+def _build_checkpoint_prefix(task_id: str, context: Mapping[str, Any]) -> str:
+    identity = extract_task_identity(context, fallback_task_id=task_id)
+    if identity is not None:
+        scope = compute_operation_fingerprint(
+            identity.dag_id,
+            identity.run_id,
+            identity.task_id,
+            identity.map_index,
+        )[:16]
+        return f'{DEFAULT_CHECKPOINT_PREFIX}:multi_transfer:{scope}'
+    safe_task = cmn.sanitize_gcs_segment(task_id, 'task')[:32]
+    return f'{DEFAULT_CHECKPOINT_PREFIX}:multi_transfer:{safe_task}'
+
+
+def _sanitize_bounded_text(value: str, max_len: int) -> str:
+    redacted = _PRIVATE_KEY_RE.sub('[REDACTED_KEY]', value)
+    redacted = _BEARER_RE.sub('[REDACTED]', redacted)
+    redacted = _URI_CRED_RE.sub('://[REDACTED]@', redacted)
+    if len(redacted) > max_len:
+        return redacted[:max_len]
+    return redacted
+
+
+def _extract_rows_loaded(summary: object) -> int | None:
+    if not isinstance(summary, Mapping):
+        return None
+    val = summary.get('rows_loaded')
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    return None
 
 
 def _base_item_result(
     idx: int,
+    item_id: str,
     direction: str,
     task_id: str,
     destination: str,
@@ -352,19 +769,387 @@ def _base_item_result(
     duration: float,
     *,
     dry_run: bool,
+    rows_loaded: int | None = None,
 ) -> dict[str, Any]:
     return {
         'index': idx,
+        'item_id': item_id,
         'direction': direction,
         'task_id': task_id,
         'destination': destination,
         'status': status,
         'duration_seconds': duration,
         'dry_run': dry_run,
+        'rows_loaded': rows_loaded,
         'summary': None,
         'result': None,
         'error': None,
     }
+
+
+def _encode_result_metadata(value: object) -> dict[str, CheckpointPrimitive]:
+    encoded: dict[str, CheckpointPrimitive]
+    if value is None:
+        encoded = {'result_kind': 'none'}
+    elif isinstance(value, bool):
+        encoded = {'result_kind': 'bool', 'result_bool': value}
+    elif isinstance(value, int):
+        encoded = {'result_kind': 'int', 'result_int': value}
+    elif isinstance(value, float) and math.isfinite(value):
+        encoded = {'result_kind': 'float', 'result_float': value}
+    elif isinstance(value, str):
+        encoded = {
+            'result_kind': 'str',
+            'result_str': _sanitize_bounded_text(value, _MAX_RESULT_STR_LEN),
+        }
+    else:
+        encoded = {'result_kind': 'omitted'}
+    return encoded
+
+
+def _decode_result_metadata(meta: Mapping[str, CheckpointPrimitive]) -> object:
+    kind = meta.get('result_kind')
+    if kind == 'bool':
+        val = meta.get('result_bool')
+        return val if isinstance(val, bool) else None
+    if kind == 'int':
+        val = meta.get('result_int')
+        return val if isinstance(val, int) and not isinstance(val, bool) else None
+    if kind == 'float':
+        val = meta.get('result_float')
+        return (
+            val if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+        )
+    if kind == 'str':
+        val = meta.get('result_str')
+        return val if isinstance(val, str) else None
+    return None
+
+
+def _as_optional_int(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _as_optional_float(value: object) -> float | None:
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    ):
+        return float(value)
+    return None
+
+
+def _encode_summary_metadata(
+    status: str,
+    summary: Mapping[str, Any] | None,
+    reason: str | None,
+) -> dict[str, CheckpointPrimitive]:
+    if status == 'skipped':
+        safe_reason = _sanitize_bounded_text(reason or '', _MAX_REASON_LEN)
+        return {'has_summary': True, 'reason': safe_reason}
+    if summary is None:
+        return {'has_summary': False}
+    return {
+        'has_summary': True,
+        'summary_operation_type': str(summary.get('operation_type') or ''),
+        'summary_rows_extracted': _as_optional_int(summary.get('rows_extracted')) or 0,
+        'summary_rows_loaded': _as_optional_int(summary.get('rows_loaded')) or 0,
+        'summary_rows_skipped': _as_optional_int(summary.get('rows_skipped')) or 0,
+        'summary_duration_seconds': (
+            _as_optional_float(summary.get('duration_seconds')) or 0.0
+        ),
+        'summary_file_size_mb': _as_optional_float(summary.get('file_size_mb')),
+        'summary_format_used': str(summary.get('format_used') or ''),
+        'summary_dry_run': bool(summary.get('dry_run', False)),
+        'summary_bytes_processed': _as_optional_int(summary.get('bytes_processed')),
+    }
+
+
+def _decode_summary_metadata(
+    status: str,
+    meta: Mapping[str, CheckpointPrimitive],
+) -> tuple[dict[str, Any] | None, str | None]:
+    if status == 'skipped':
+        raw_reason = meta.get('reason')
+        reason = raw_reason if isinstance(raw_reason, str) else ''
+        return {'reason': reason}, reason
+    if not meta.get('has_summary'):
+        return None, None
+    return {
+        'operation_type': str(meta.get('summary_operation_type') or ''),
+        'rows_extracted': _as_optional_int(meta.get('summary_rows_extracted')) or 0,
+        'rows_loaded': _as_optional_int(meta.get('summary_rows_loaded')) or 0,
+        'rows_skipped': _as_optional_int(meta.get('summary_rows_skipped')) or 0,
+        'duration_seconds': (
+            _as_optional_float(meta.get('summary_duration_seconds')) or 0.0
+        ),
+        'file_size_mb': _as_optional_float(meta.get('summary_file_size_mb')),
+        'format_used': str(meta.get('summary_format_used') or ''),
+        'validation_errors': [],
+        'validation_warnings': [],
+        'dry_run': bool(meta.get('summary_dry_run', False)),
+        'bytes_processed': _as_optional_int(meta.get('summary_bytes_processed')),
+    }, None
+
+
+def _item_phase_key(item_id: str) -> str:
+    return f'item:{item_id}'
+
+
+def _build_item_checkpoint(
+    item: _PreparedItem,
+    plan_fingerprint: str,
+    phase: RecoveryPhase,
+    generation: int,
+    *,
+    result_dict: Mapping[str, Any] | None = None,
+    error_text: str | None = None,
+    deferred_method_name: str | None = None,
+    deferred_gcs_temp_path: str | None = None,
+) -> JobCheckpoint:
+    meta: dict[str, CheckpointPrimitive] = {
+        'index': item.index,
+        'item_id': item.item_id,
+        'item_fingerprint': item.item_fingerprint,
+        'direction': item.direction,
+        'item_task_id': item.op.task_id,
+        'destination': item.destination,
+        'dry_run': item.dry_run,
+    }
+    if result_dict is not None:
+        status = str(result_dict['status'])
+        raw_summary = result_dict.get('summary')
+        summary_map = raw_summary if isinstance(raw_summary, Mapping) else None
+        raw_reason = result_dict.get('reason')
+        reason = raw_reason if isinstance(raw_reason, str) else None
+        meta['status'] = status
+        meta['duration_seconds'] = round(
+            _as_optional_float(result_dict.get('duration_seconds')) or 0.0, 4
+        )
+        meta['rows_loaded'] = _as_optional_int(result_dict.get('rows_loaded'))
+        raw_err = result_dict.get('error')
+        meta['error'] = (
+            _sanitize_bounded_text(str(raw_err), _MAX_ERROR_LEN)
+            if raw_err is not None
+            else None
+        )
+        meta.update(_encode_summary_metadata(status, summary_map, reason))
+        meta.update(_encode_result_metadata(result_dict.get('result')))
+    elif error_text is not None:
+        meta['status'] = 'failed'
+        meta['error'] = _sanitize_bounded_text(error_text, _MAX_ERROR_LEN)
+    if deferred_method_name is not None:
+        meta['deferred_method_name'] = deferred_method_name
+    if deferred_gcs_temp_path:
+        meta['deferred_gcs_temp_path'] = _sanitize_bounded_text(
+            deferred_gcs_temp_path, _MAX_ERROR_LEN
+        )
+    return JobCheckpoint(
+        backend=_CHECKPOINT_BACKEND,
+        operation=item.direction,
+        phase=phase,
+        job_id=f'{item.item_id}_{item.item_fingerprint[:12]}',
+        fingerprint=plan_fingerprint,
+        phase_key=_item_phase_key(item.item_id),
+        generation=generation,
+        metadata=meta,
+    )
+
+
+def _save_plan_checkpoint(
+    store: TaskStateCheckpointStore,
+    plan_fingerprint: str,
+    phase: RecoveryPhase,
+    *,
+    item_count: int,
+    on_item_failure: str,
+    dry_run: bool,
+    generation: int = 0,
+    deferred_item_index: int | None = None,
+    deferred_item_id: str | None = None,
+) -> None:
+    meta: dict[str, CheckpointPrimitive] = {
+        'item_count': item_count,
+        'on_item_failure': on_item_failure,
+        'dry_run': dry_run,
+    }
+    if deferred_item_index is not None:
+        meta['deferred_item_index'] = deferred_item_index
+    if deferred_item_id is not None:
+        meta['deferred_item_id'] = deferred_item_id
+    store.save(
+        JobCheckpoint(
+            backend=_CHECKPOINT_BACKEND,
+            operation='plan',
+            phase=phase,
+            job_id=f'plan_{plan_fingerprint[:16]}',
+            fingerprint=plan_fingerprint,
+            phase_key=_PLAN_PHASE_KEY,
+            generation=generation,
+            metadata=meta,
+        )
+    )
+
+
+def _restore_completed_result(
+    item: _PreparedItem,
+    checkpoint: JobCheckpoint,
+) -> dict[str, Any]:
+    meta = checkpoint.metadata
+    status = str(meta.get('status') or 'success')
+    duration = _as_optional_float(meta.get('duration_seconds')) or 0.0
+    rows_loaded = _as_optional_int(meta.get('rows_loaded'))
+    summary, reason = _decode_summary_metadata(status, meta)
+    res = _base_item_result(
+        item.index,
+        item.item_id,
+        item.direction,
+        str(meta.get('item_task_id') or item.op.task_id),
+        str(meta.get('destination') or item.destination),
+        status,
+        duration,
+        dry_run=bool(meta.get('dry_run', item.dry_run)),
+        rows_loaded=rows_loaded,
+    )
+    res['summary'] = summary
+    res['result'] = _decode_result_metadata(meta)
+    raw_err = meta.get('error')
+    res['error'] = raw_err if isinstance(raw_err, str) else None
+    if status == 'skipped' and reason is not None:
+        res['reason'] = reason
+    return res
+
+
+def _verify_item_checkpoint(
+    item: _PreparedItem,
+    prior: JobCheckpoint,
+    plan_fingerprint: str,
+) -> None:
+    if (
+        prior.fingerprint != plan_fingerprint
+        or prior.metadata.get('item_fingerprint') != item.item_fingerprint
+    ):
+        raise CheckpointPlanMismatchError(
+            f'Checkpoint mismatch for item {item.index} ({item.item_id!r}); '
+            'transfer plan changed since checkpoint was recorded'
+        )
+
+
+def _extract_scalar_identity(context: Mapping[str, Any]) -> dict[str, object]:
+    sources: list[object] = [
+        context,
+        context.get('ti') or context.get('task_instance'),
+        context.get('dag'),
+        context.get('dag_run'),
+    ]
+    extracted: dict[str, object] = {}
+    for key in _IDENTITY_SCALAR_KEYS:
+        for src in sources:
+            val = src.get(key) if isinstance(src, Mapping) else getattr(src, key, None)
+            if val is None:
+                continue
+            if isinstance(val, (str, int, bool)) or (
+                isinstance(val, float) and math.isfinite(val)
+            ):
+                extracted[key] = val
+                break
+    return extracted
+
+
+def _build_worker_context(context: Context) -> Mapping[str, Any]:
+    if not isinstance(context, Mapping):
+        return types.MappingProxyType({})
+    safe: dict[str, Any] = {
+        k: v for k, v in context.items() if k not in _COORDINATOR_ONLY_CONTEXT_KEYS
+    }
+    for key, val in _extract_scalar_identity(context).items():
+        safe.setdefault(key, val)
+    return types.MappingProxyType(safe)
+
+
+def _extract_child_summary(op: BaseOperator) -> dict[str, Any] | None:
+    raw_summary = getattr(op, 'last_summary', None)
+    to_dict = getattr(raw_summary, 'to_dict', None)
+    if callable(to_dict):
+        rendered = to_dict()
+        return dict(rendered) if isinstance(rendered, Mapping) else None
+    return None
+
+
+def _run_worker_item(
+    item: _PreparedItem,
+    worker_context: Mapping[str, Any],
+    active_ops: dict[int, BaseOperator],
+    ops_lock: threading.RLock,
+    cancel_event: threading.Event,
+) -> _WorkerOutcome:
+    t0 = time.monotonic()
+    with ops_lock:
+        active_ops[item.index] = item.op
+    try:
+        if cancel_event.is_set():
+            return _WorkerOutcome(
+                index=item.index,
+                status='cancelled',
+                duration=0.0,
+                summary=None,
+                result=None,
+                error=None,
+                reason=None,
+                exc=None,
+            )
+        exec_result = item.op.execute(cast('Any', worker_context))
+    except TaskDeferred as exc:
+        return _WorkerOutcome(
+            index=item.index,
+            status='deferred',
+            duration=round(time.monotonic() - t0, 4),
+            summary=None,
+            result=None,
+            error=None,
+            reason=None,
+            exc=exc,
+        )
+    except AirflowSkipException as exc:
+        reason = str(exc).strip() or 'Transfer item skipped'
+        return _WorkerOutcome(
+            index=item.index,
+            status='skipped',
+            duration=round(time.monotonic() - t0, 4),
+            summary={'reason': reason},
+            result=None,
+            error=None,
+            reason=reason,
+            exc=None,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _WorkerOutcome(
+            index=item.index,
+            status='failed',
+            duration=round(time.monotonic() - t0, 4),
+            summary=None,
+            result=None,
+            error=str(exc),
+            reason=None,
+            exc=exc,
+        )
+    else:
+        return _WorkerOutcome(
+            index=item.index,
+            status='success',
+            duration=round(time.monotonic() - t0, 4),
+            summary=_extract_child_summary(item.op),
+            result=exec_result,
+            error=None,
+            reason=None,
+            exc=None,
+        )
+    finally:
+        with ops_lock:
+            active_ops.pop(item.index, None)
 
 
 def _push_failure_results_xcom(
@@ -379,8 +1164,100 @@ def _push_failure_results_xcom(
         xcom_push(key='multi_transfer_results', value=results)
 
 
+def _validate_resume_payload(
+    raw: Mapping[str, Any] | None,
+) -> tuple[str, int, str, str, dict[str, Any], str | None]:
+    if not isinstance(raw, Mapping):
+        raise MultiTransferCheckpointError(
+            'execute_complete requires a valid multi_transfer_resume mapping'
+        )
+    plan_fp = raw.get('plan_fingerprint')
+    item_index = raw.get('item_index')
+    item_id = raw.get('item_id')
+    method_name = raw.get('child_method_name')
+    if (
+        not isinstance(plan_fp, str)
+        or not plan_fp
+        or isinstance(item_index, bool)
+        or not isinstance(item_index, int)
+        or not isinstance(item_id, str)
+        or not item_id
+        or not isinstance(method_name, str)
+        or not method_name
+    ):
+        raise MultiTransferCheckpointError(
+            'Invalid multi_transfer_resume payload; missing required fields'
+        )
+    child_kwargs_raw = raw.get('child_kwargs')
+    child_kwargs = (
+        dict(child_kwargs_raw) if isinstance(child_kwargs_raw, Mapping) else {}
+    )
+    raw_temp = raw.get('gcs_temp_path')
+    temp_path = raw_temp if isinstance(raw_temp, str) and raw_temp else None
+    return plan_fp, item_index, item_id, method_name, child_kwargs, temp_path
+
+
+def _call_child_complete(
+    op: BaseOperator,
+    method_name: str,
+    context: Context,
+    event: dict[str, Any] | None,
+    child_kwargs: dict[str, Any],
+) -> object:
+    child_method = getattr(op, method_name, None)
+    if not callable(child_method):
+        raise MultiTransferCheckpointError(
+            f'Child operator {op.task_id!r} has no callable method {method_name!r}'
+        )
+    params = inspect.signature(child_method).parameters
+    event_param = params.get('event')
+    if (
+        event_param is not None
+        and event_param.kind == inspect.Parameter.POSITIONAL_ONLY
+    ):
+        return child_method(context, event, **child_kwargs)
+    has_var_kwargs = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if event_param is not None or has_var_kwargs:
+        return child_method(context, event=event, **child_kwargs)
+    return child_method(context, event, **child_kwargs)
+
+
+def _format_item_log_suffix(rows_loaded: int | None) -> str:
+    return f' (rows_loaded={rows_loaded})' if rows_loaded is not None else ''
+
+
+def _make_deferred_concurrency_error(item: _PreparedItem) -> RuntimeError:
+    return RuntimeError(
+        f'Deferred transfer encountered at item {item.index} ({item.destination}) '
+        'while max_workers > 1; use max_workers=1 or disable deferrable'
+    )
+
+
+def _outcome_to_result(item: _PreparedItem, outcome: _WorkerOutcome) -> dict[str, Any]:
+    rows_loaded = _extract_rows_loaded(outcome.summary)
+    res = _base_item_result(
+        item.index,
+        item.item_id,
+        item.direction,
+        item.op.task_id,
+        item.destination,
+        outcome.status,
+        outcome.duration,
+        dry_run=item.dry_run,
+        rows_loaded=rows_loaded,
+    )
+    res['summary'] = outcome.summary
+    res['result'] = outcome.result
+    res['error'] = outcome.error
+    if outcome.status == 'skipped' and outcome.reason is not None:
+        res['reason'] = outcome.reason
+    return res
+
+
 class MultiTransferOperator(BaseOperator):
-    """Execute a sequence of heterogeneous transfers in a single Airflow task."""
+    """Execute a batch of heterogeneous transfers in a single Airflow task."""
 
     template_fields: Collection[str] = ()
     ui_color = '#2b5b84'
@@ -391,20 +1268,39 @@ class MultiTransferOperator(BaseOperator):
         on_item_failure: Literal['fail_fast', 'continue'] = 'fail_fast',
         dry_run: bool = False,
         emit_asset: bool = True,
+        max_workers: int = 1,
+        durable: bool = True,
+        non_idempotent_retry_policy: Literal['fail', 'replay', 'skip'] = 'fail',
         **shared_defaults: object,
     ) -> None:
-        items = _validate_transfers_arg(transfers, on_item_failure)
+        items, explicit_item_ids = _validate_transfers_arg(
+            transfers,
+            on_item_failure,
+            max_workers,
+            non_idempotent_retry_policy,
+        )
         op_kw, transfer_defaults = split_operator_kwargs(shared_defaults)
         _validate_shared_defaults(transfer_defaults, items)
+        if max_workers > 1 and bool(transfer_defaults.get('deferrable')):
+            raise ValueError(_DEFERRABLE_CONCURRENCY_MSG)
         super().__init__(**op_kw)
 
         self.transfers = [dict(item) for item in items]
         self.on_item_failure: Literal['fail_fast', 'continue'] = on_item_failure
         self.is_dry_run = dry_run
         self.emit_asset = emit_asset
+        self.max_workers = max_workers
+        self.durable = durable
+        self.non_idempotent_retry_policy: Literal['fail', 'replay', 'skip'] = (
+            non_idempotent_retry_policy
+        )
         self.shared_defaults = dict(transfer_defaults)
         self.last_results: list[dict[str, Any]] = []
         self._explicit_temp_indices: set[int] = set()
+        self._explicit_item_ids: dict[int, str] = explicit_item_ids
+        self._active_cancel_event: threading.Event | None = None
+        self._active_ops_lock: threading.RLock | None = None
+        self._active_ops: dict[int, BaseOperator] | None = None
 
         resolved, inlets, outlets = self._prepare_items(items, transfer_defaults)
         self._resolved_items = resolved
@@ -421,14 +1317,20 @@ class MultiTransferOperator(BaseOperator):
     ) -> tuple[list[tuple[str, dict[str, Any], str]], list[Asset], list[Asset]]:
         seen_dests: set[tuple[str, ...]] = set()
         seen_temp_paths: set[str] = set()
+        seen_gcs_writes: dict[tuple[str, str], tuple[int, str]] = {}
         resolved: list[tuple[str, dict[str, Any], str]] = []
         inlets: list[Asset] = []
         outlets: list[Asset] = []
 
         for idx, raw_item in enumerate(items):
+            if self.max_workers > 1 and bool(raw_item.get('deferrable')):
+                raise ValueError(_DEFERRABLE_CONCURRENCY_MSG)
             direction = str(raw_item['direction'])
             cfg = _build_item_config(idx, direction, raw_item, transfer_defaults)
-            if _apply_temp_path(idx, self.task_id, direction, cfg, seen_temp_paths):
+            is_explicit_temp = _apply_temp_path(
+                idx, self.task_id, direction, cfg, seen_temp_paths
+            )
+            if is_explicit_temp:
                 self._explicit_temp_indices.add(idx)
             dest_info = _resolve_destination(direction, cfg)
             dest_label = dest_info[1] if dest_info is not None else ''
@@ -439,8 +1341,17 @@ class MultiTransferOperator(BaseOperator):
                         f'Duplicate destination {dest_label!r} at item {idx}'
                     )
                 seen_dests.add(dest_key)
+            _register_gcs_write_paths(
+                idx,
+                _config_gcs_write_paths(
+                    direction, cfg, is_explicit_temp=is_explicit_temp
+                ),
+                seen_gcs_writes,
+            )
             _warn_if_non_idempotent(idx, direction, cfg, dest_label)
             op = _instantiate_item_operator(idx, self.task_id, direction, cfg)
+            if self.max_workers > 1 and _is_op_deferrable(op):
+                raise ValueError(_DEFERRABLE_CONCURRENCY_MSG)
             inlets.extend(op.inlets or ())
             outlets.extend(op.outlets or ())
             resolved.append((direction, cfg, dest_label))
@@ -458,14 +1369,12 @@ class MultiTransferOperator(BaseOperator):
         _ = task_instance
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
-    def _prepare_runtime_items(
-        self,
-        context: Context,
-    ) -> list[tuple[int, str, BaseOperator, str, bool]]:
+    def _prepare_runtime_items(self, context: Context) -> list[_PreparedItem]:
         ctx_map: Mapping[str, Any] = context if isinstance(context, Mapping) else {}
         seen_dests: set[tuple[str, ...]] = set()
         seen_temp_paths: set[str] = set()
-        prepared: list[tuple[int, str, BaseOperator, str, bool]] = []
+        seen_gcs_writes: dict[tuple[str, str], tuple[int, str]] = {}
+        prepared: list[_PreparedItem] = []
         op_dag_id = getattr(self, 'dag_id', None)
 
         for idx, (direction, cfg, fallback_dest) in enumerate(self._resolved_items):
@@ -490,122 +1399,583 @@ class MultiTransferOperator(BaseOperator):
             if isolated_temp and isinstance(op, BigQueryToPostgresOperator):
                 op._temp_path_isolated = True
             op.render_template_fields(context)
-            dest_label = _validate_rendered_item(
+            if self.max_workers > 1:
+                render_hints = getattr(op, '_render_hints', None)
+                if isinstance(render_hints, dict):
+                    cast('Any', op)._render_hints = _extract_scalar_identity(ctx_map)
+            if self.max_workers > 1 and _is_op_deferrable(op):
+                raise ValueError(_DEFERRABLE_CONCURRENCY_MSG)
+            dest_key, dest_label = _validate_rendered_item(
                 idx,
                 direction,
                 op,
                 fallback_dest,
                 seen_dests,
                 seen_temp_paths,
+                seen_gcs_writes,
             )
-            prepared.append((idx, direction, op, dest_label, effective_dry_run))
-        return prepared
-
-    def _execute_item(
-        self,
-        idx: int,
-        direction: str,
-        op: BaseOperator,
-        dest: str,
-        effective_dry_run: bool,
-        context: Context,
-    ) -> dict[str, Any]:
-        item_task_id = op.task_id
-        t0 = time.monotonic()
-        try:
-            exec_result = op.execute(context)
-        except TaskDeferred:
-            raise
-        except AirflowSkipException as exc:
-            duration = round(time.monotonic() - t0, 4)
-            reason = str(exc).strip() or 'Transfer item skipped'
-            self.log.info(
-                'Item %d (%s) -> %s skipped in %.2fs: %s',
+            explicit_id = self._explicit_item_ids.get(idx)
+            item_id = _resolve_item_id(idx, direction, explicit_id, dest_key)
+            item_fp = _compute_item_fingerprint(
                 idx,
                 direction,
-                dest,
-                duration,
+                explicit_id,
+                dest_key,
+                op,
+                effective_dry_run=effective_dry_run,
+                isolated_temp=isolated_temp,
+            )
+            prepared.append(
+                _PreparedItem(
+                    index=idx,
+                    item_id=item_id,
+                    item_fingerprint=item_fp,
+                    direction=direction,
+                    op=op,
+                    destination=dest_label,
+                    dry_run=effective_dry_run,
+                    idempotent=_is_rendered_item_idempotent(direction, op),
+                    isolated_temp=isolated_temp,
+                )
+            )
+        return prepared
+
+    def _init_checkpoint_store(
+        self,
+        context: Context,
+        plan_fingerprint: str,
+    ) -> tuple[TaskStateCheckpointStore, int]:
+        ctx_map: Mapping[str, Any] = context if isinstance(context, Mapping) else {}
+        prefix = _build_checkpoint_prefix(self.task_id, ctx_map)
+        store = TaskStateCheckpointStore(
+            ctx_map,
+            durable=self.durable,
+            prefix=prefix,
+        )
+        prior_plan = store.load(_PLAN_PHASE_KEY)
+        if prior_plan is not None and prior_plan.fingerprint != plan_fingerprint:
+            raise CheckpointPlanMismatchError(
+                'Stored multi-transfer plan checkpoint does not match current items'
+            )
+        next_gen = prior_plan.generation + 1 if prior_plan is not None else 0
+        return store, next_gen
+
+    def _handle_ambiguous_item(
+        self,
+        item: _PreparedItem,
+        prior: JobCheckpoint,
+        store: TaskStateCheckpointStore,
+        plan_fingerprint: str,
+        results_by_index: dict[int, dict[str, Any]],
+    ) -> bool:
+        """Handle ambiguous non-idempotent retry; return True if item should run."""
+        policy = self.non_idempotent_retry_policy
+        if policy == 'fail':
+            raise AmbiguousNonIdempotentRetryError(
+                f'Ambiguous retry for non-idempotent item {item.index} '
+                f'(item_id={item.item_id!r}, destination={item.destination!r}, '
+                f'prior_phase={prior.phase!r}); set '
+                "non_idempotent_retry_policy='replay' to re-run or 'skip' to skip"
+            )
+        if policy == 'skip':
+            reason = (
+                f'Skipped ambiguous non-idempotent retry (prior phase: {prior.phase})'
+            )
+            self.log.warning(
+                'Item %d (%s) -> %s skipped: %s',
+                item.index,
+                item.direction,
+                item.destination,
                 reason,
             )
             res = _base_item_result(
-                idx,
-                direction,
-                item_task_id,
-                dest,
+                item.index,
+                item.item_id,
+                item.direction,
+                item.op.task_id,
+                item.destination,
                 'skipped',
-                duration,
-                dry_run=effective_dry_run,
+                0.0,
+                dry_run=item.dry_run,
             )
             res['summary'] = {'reason': reason}
             res['reason'] = reason
-            return res
-        except Exception as exc:
-            duration = round(time.monotonic() - t0, 4)
-            self.log.exception(
-                'Item %d (%s) -> %s failed in %.2fs',
-                idx,
-                direction,
-                dest,
-                duration,
+            store.save(
+                _build_item_checkpoint(
+                    item,
+                    plan_fingerprint,
+                    'completed',
+                    prior.generation + 1,
+                    result_dict=res,
+                )
             )
-            if self.on_item_failure == 'fail_fast':
-                raise
-            res = _base_item_result(
-                idx,
-                direction,
-                item_task_id,
-                dest,
-                'failed',
-                duration,
-                dry_run=effective_dry_run,
+            results_by_index[item.index] = res
+            return False
+        self.log.warning(
+            'REPLAYING non-idempotent item %d (item_id=%r, destination=%r) '
+            'after ambiguous prior phase %r; duplicates may occur.',
+            item.index,
+            item.item_id,
+            item.destination,
+            prior.phase,
+        )
+        return True
+
+    def _resolve_items_for_run(
+        self,
+        prepared: Sequence[_PreparedItem],
+        store: TaskStateCheckpointStore,
+        plan_fingerprint: str,
+    ) -> tuple[list[_PreparedItem], dict[int, dict[str, Any]], dict[int, int], int]:
+        to_run: list[_PreparedItem] = []
+        results_by_index: dict[int, dict[str, Any]] = {}
+        generations: dict[int, int] = {}
+        resumed = 0
+
+        for item in prepared:
+            prior = store.load(_item_phase_key(item.item_id))
+            if prior is None:
+                generations[item.index] = 0
+                to_run.append(item)
+                continue
+            _verify_item_checkpoint(item, prior, plan_fingerprint)
+            if prior.phase == 'completed':
+                results_by_index[item.index] = _restore_completed_result(item, prior)
+                generations[item.index] = prior.generation
+                resumed += 1
+                self.log.info(
+                    'Item %d (%s) -> %s restored from checkpoint',
+                    item.index,
+                    item.direction,
+                    item.destination,
+                )
+                continue
+            if prior.phase in _AMBIGUOUS_PHASES and not item.idempotent:
+                should_run = self._handle_ambiguous_item(
+                    item,
+                    prior,
+                    store,
+                    plan_fingerprint,
+                    results_by_index,
+                )
+                if not should_run:
+                    generations[item.index] = prior.generation + 1
+                    continue
+            generations[item.index] = prior.generation + 1
+            to_run.append(item)
+
+        return to_run, results_by_index, generations, resumed
+
+    def _defer_item(
+        self,
+        item: _PreparedItem,
+        deferred_exc: TaskDeferred,
+        state: _RunState,
+        plan_gen: int,
+        item_count: int,
+    ) -> None:
+        saved_temp: str | None = None
+        if item.direction in _STAGING_DIRECTIONS:
+            raw_temp = str(getattr(item.op, 'gcs_temp_path', '') or '')
+            saved_temp = raw_temp or None
+        state.store.save(
+            _build_item_checkpoint(
+                item,
+                state.plan_fingerprint,
+                'deferred',
+                state.generations.get(item.index, 0),
+                deferred_method_name=deferred_exc.method_name,
+                deferred_gcs_temp_path=saved_temp,
             )
-            res['error'] = str(exc)
-            return res
-
-        duration = round(time.monotonic() - t0, 4)
-        raw_summary = getattr(op, 'last_summary', None)
-        to_dict = getattr(raw_summary, 'to_dict', None)
-        summary_dict = to_dict() if callable(to_dict) else None
-        self.log.info(
-            'Item %d (%s) -> %s succeeded in %.2fs',
-            idx,
-            direction,
-            dest,
-            duration,
         )
-        res = _base_item_result(
-            idx,
-            direction,
-            item_task_id,
-            dest,
-            'success',
-            duration,
-            dry_run=effective_dry_run,
+        _save_plan_checkpoint(
+            state.store,
+            state.plan_fingerprint,
+            'deferred',
+            item_count=item_count,
+            on_item_failure=self.on_item_failure,
+            dry_run=self.is_dry_run,
+            generation=plan_gen,
+            deferred_item_index=item.index,
+            deferred_item_id=item.item_id,
         )
-        res['summary'] = summary_dict
-        res['result'] = exec_result
-        return res
+        self.last_results = [
+            state.results_by_index[idx] for idx in sorted(state.results_by_index)
+        ]
+        self.defer(
+            trigger=deferred_exc.trigger,
+            method_name='execute_complete',
+            kwargs={
+                'multi_transfer_resume': {
+                    'plan_fingerprint': state.plan_fingerprint,
+                    'item_index': item.index,
+                    'item_id': item.item_id,
+                    'child_method_name': deferred_exc.method_name,
+                    'child_kwargs': dict(deferred_exc.kwargs or {}),
+                    'gcs_temp_path': saved_temp,
+                }
+            },
+            timeout=deferred_exc.timeout,
+        )
 
-    def execute(self, context: Context) -> list[dict[str, Any]]:
-        """Execute all configured transfers and return per-item result summaries."""
-        results: list[dict[str, Any]] = []
-        try:
-            prepared_ops = self._prepare_runtime_items(context)
-            for idx, direction, op, dest, effective_dry_run in prepared_ops:
-                results.append(
-                    self._execute_item(
-                        idx,
-                        direction,
-                        op,
-                        dest,
-                        effective_dry_run,
-                        context,
+    def _record_item_outcome(
+        self,
+        item: _PreparedItem,
+        outcome: _WorkerOutcome,
+        state: _RunState,
+    ) -> dict[str, Any] | None:
+        gen = state.generations.get(item.index, 0)
+        if outcome.status == 'deferred':
+            state.store.save(
+                _build_item_checkpoint(
+                    item,
+                    state.plan_fingerprint,
+                    'deferred',
+                    gen,
+                )
+            )
+            return None
+        if outcome.status == 'failed':
+            err_text = outcome.error or ''
+            res = _outcome_to_result(item, outcome)
+            try:
+                state.store.save(
+                    _build_item_checkpoint(
+                        item,
+                        state.plan_fingerprint,
+                        'failed',
+                        gen,
+                        result_dict=res,
                     )
                 )
-        finally:
-            self.last_results = results
+            except ValueError:
+                fallback_error = 'Transfer item failed (error message redacted)'
+                res = {
+                    **res,
+                    'error': fallback_error,
+                    'summary': None,
+                    'result': None,
+                }
+                state.store.save(
+                    _build_item_checkpoint(
+                        item,
+                        state.plan_fingerprint,
+                        'failed',
+                        gen,
+                        error_text=fallback_error,
+                    )
+                )
+            self.log.error(
+                'Item %d (%s) -> %s failed in %.2fs: %s',
+                item.index,
+                item.direction,
+                item.destination,
+                outcome.duration,
+                err_text,
+                exc_info=outcome.exc,
+            )
+            if self.on_item_failure == 'fail_fast':
+                return None
+            state.results_by_index[item.index] = res
+            return res
+        res = _outcome_to_result(item, outcome)
+        try:
+            state.store.save(
+                _build_item_checkpoint(
+                    item,
+                    state.plan_fingerprint,
+                    'completed',
+                    gen,
+                    result_dict=res,
+                )
+            )
+        except ValueError:
+            safe_res = _base_item_result(
+                item.index,
+                item.item_id,
+                item.direction,
+                item.op.task_id,
+                item.destination,
+                outcome.status,
+                outcome.duration,
+                dry_run=item.dry_run,
+                rows_loaded=_extract_rows_loaded(outcome.summary),
+            )
+            state.store.save(
+                _build_item_checkpoint(
+                    item,
+                    state.plan_fingerprint,
+                    'completed',
+                    gen,
+                    result_dict=safe_res,
+                )
+            )
+        state.results_by_index[item.index] = res
+        if outcome.status == 'skipped':
+            self.log.info(
+                'Item %d (%s) -> %s skipped in %.2fs: %s',
+                item.index,
+                item.direction,
+                item.destination,
+                outcome.duration,
+                outcome.reason or '',
+            )
+        else:
+            self.log.info(
+                'Item %d (%s) -> %s succeeded in %.2fs%s',
+                item.index,
+                item.direction,
+                item.destination,
+                outcome.duration,
+                _format_item_log_suffix(res['rows_loaded']),
+            )
+        return res
 
+    def _run_sequential_item(
+        self,
+        item: _PreparedItem,
+        context: Context,
+        state: _RunState,
+        plan_gen: int,
+        item_count: int,
+        active_ops: dict[int, BaseOperator],
+        ops_lock: threading.RLock,
+        cancel_event: threading.Event,
+    ) -> bool:
+        state.store.save(
+            _build_item_checkpoint(
+                item,
+                state.plan_fingerprint,
+                'preparing',
+                state.generations.get(item.index, 0),
+            )
+        )
+        t0 = time.monotonic()
+        with ops_lock:
+            active_ops[item.index] = item.op
+        try:
+            if cancel_event.is_set():
+                if state.generations.get(item.index, 0) == 0:
+                    state.store.delete(_item_phase_key(item.item_id))
+                return False
+            exec_result = item.op.execute(context)
+        except TaskDeferred as deferred_exc:
+            self._defer_item(item, deferred_exc, state, plan_gen, item_count)
+            raise
+        except AirflowSkipException as exc:
+            reason = str(exc).strip() or 'Transfer item skipped'
+            outcome = _WorkerOutcome(
+                item.index,
+                'skipped',
+                round(time.monotonic() - t0, 4),
+                {'reason': reason},
+                None,
+                None,
+                reason,
+                None,
+            )
+            self._record_item_outcome(item, outcome, state)
+        except Exception as exc:
+            outcome = _WorkerOutcome(
+                item.index,
+                'failed',
+                round(time.monotonic() - t0, 4),
+                None,
+                None,
+                str(exc),
+                None,
+                exc,
+            )
+            self._record_item_outcome(item, outcome, state)
+            if self.on_item_failure == 'fail_fast':
+                raise
+        else:
+            outcome = _WorkerOutcome(
+                item.index,
+                'success',
+                round(time.monotonic() - t0, 4),
+                _extract_child_summary(item.op),
+                exec_result,
+                None,
+                None,
+                None,
+            )
+            self._record_item_outcome(item, outcome, state)
+        finally:
+            with ops_lock:
+                active_ops.pop(item.index, None)
+        return True
+
+    def _cancel_active_ops(self) -> None:
+        lock = getattr(self, '_active_ops_lock', None)
+        active_ops = getattr(self, '_active_ops', None)
+        if lock is None or active_ops is None:
+            return
+        with lock:
+            ops_snapshot = list(active_ops.values())
+        for op in ops_snapshot:
+            on_kill = getattr(op, 'on_kill', None)
+            if not callable(on_kill):
+                continue
+            try:
+                on_kill()
+            except Exception as exc:  # noqa: BLE001
+                _logger.warning(
+                    'Failed to call on_kill on child operator %r: %s',
+                    getattr(op, 'task_id', '<unknown>'),
+                    exc,
+                )
+
+    def on_kill(self) -> None:
+        """Signal cooperative cancellation and propagate on_kill to active children."""
+        cancel_event = getattr(self, '_active_cancel_event', None)
+        if cancel_event is not None:
+            cancel_event.set()
+        self._cancel_active_ops()
+
+    def _process_finished_futures(
+        self,
+        done: set[Future[_WorkerOutcome]],
+        in_flight: dict[Future[_WorkerOutcome], _PreparedItem],
+        state: _RunState,
+        first_error: BaseException | None,
+    ) -> tuple[bool, BaseException | None]:
+        stop_scheduling = False
+        for fut in sorted(done, key=lambda f: in_flight[f].index):
+            item = in_flight.pop(fut)
+            outcome = fut.result()
+            if outcome.status == 'cancelled':
+                stop_scheduling = True
+                if state.generations.get(item.index, 0) == 0:
+                    state.store.delete(_item_phase_key(item.item_id))
+                continue
+            self._record_item_outcome(item, outcome, state)
+            if outcome.status == 'deferred':
+                stop_scheduling = True
+                if first_error is None:
+                    first_error = _make_deferred_concurrency_error(item)
+            elif outcome.status == 'failed' and self.on_item_failure == 'fail_fast':
+                stop_scheduling = True
+                if first_error is None and outcome.exc is not None:
+                    first_error = outcome.exc
+        return stop_scheduling, first_error
+
+    def _run_concurrent(
+        self,
+        to_run: Sequence[_PreparedItem],
+        context: Context,
+        state: _RunState,
+    ) -> BaseException | None:
+        if not to_run:
+            return None
+        worker_context = _build_worker_context(context)
+        cancel_event = threading.Event()
+        ops_lock = threading.RLock()
+        active_ops: dict[int, BaseOperator] = {}
+        self._active_cancel_event = cancel_event
+        self._active_ops_lock = ops_lock
+        self._active_ops = active_ops
+
+        pending = collections.deque(to_run)
+        in_flight: dict[Future[_WorkerOutcome], _PreparedItem] = {}
+        limit = min(self.max_workers, len(pending))
+        stop_scheduling = False
+        first_error: BaseException | None = None
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=limit)
+        try:
+            while pending or in_flight:
+                while (
+                    pending
+                    and not stop_scheduling
+                    and not cancel_event.is_set()
+                    and len(in_flight) < limit
+                ):
+                    item = pending.popleft()
+                    state.store.save(
+                        _build_item_checkpoint(
+                            item,
+                            state.plan_fingerprint,
+                            'preparing',
+                            state.generations.get(item.index, 0),
+                        )
+                    )
+                    fut = executor.submit(
+                        _run_worker_item,
+                        item,
+                        worker_context,
+                        active_ops,
+                        ops_lock,
+                        cancel_event,
+                    )
+                    in_flight[fut] = item
+                if not in_flight:
+                    break
+                done, _ = concurrent.futures.wait(
+                    list(in_flight),
+                    timeout=_DRAIN_TIMEOUT_SECONDS,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                if done:
+                    stop_now, first_error = self._process_finished_futures(
+                        done, in_flight, state, first_error
+                    )
+                    stop_scheduling = stop_scheduling or stop_now
+                if cancel_event.is_set():
+                    stop_scheduling = True
+        except BaseException:
+            stop_scheduling = True
+            cancel_event.set()
+            self._cancel_active_ops()
+            if in_flight:
+                done, _ = concurrent.futures.wait(list(in_flight))
+                self._process_finished_futures(done, in_flight, state, first_error)
+            raise
+        finally:
+            executor.shutdown(wait=True)
+            self._active_cancel_event = None
+            self._active_ops_lock = None
+            self._active_ops = None
+
+        if first_error is None and cancel_event.is_set():
+            return AirflowException(
+                'MultiTransferOperator cancelled before all items completed'
+            )
+        return first_error
+
+    def _finalize_run(
+        self,
+        context: Context,
+        state: _RunState,
+        plan_gen: int,
+        item_count: int,
+        started_at: float,
+    ) -> list[dict[str, Any]]:
+        results = [
+            state.results_by_index[idx] for idx in sorted(state.results_by_index)
+        ]
+        self.last_results = results
+        succeeded = sum(1 for r in results if r['status'] == 'success')
+        skipped = sum(1 for r in results if r['status'] == 'skipped')
         failures = [r for r in results if r['status'] == 'failed']
+        elapsed = time.monotonic() - started_at
+        _save_plan_checkpoint(
+            state.store,
+            state.plan_fingerprint,
+            'failed' if failures else 'completed',
+            item_count=item_count,
+            on_item_failure=self.on_item_failure,
+            dry_run=self.is_dry_run,
+            generation=plan_gen + 1,
+        )
+        self.log.info(
+            'MultiTransferOperator summary: succeeded=%d skipped=%d failed=%d '
+            'resumed=%d elapsed=%.2fs',
+            succeeded,
+            skipped,
+            len(failures),
+            state.resumed_count,
+            elapsed,
+        )
         if failures:
             if self.on_item_failure == 'continue':
                 _push_failure_results_xcom(context, results)
@@ -618,5 +1988,371 @@ class MultiTransferOperator(BaseOperator):
             )
         return results
 
+    def _finalize_failure(
+        self,
+        state: _RunState,
+        plan_gen: int,
+        item_count: int,
+        started_at: float,
+    ) -> None:
+        results = [
+            state.results_by_index[idx] for idx in sorted(state.results_by_index)
+        ]
+        self.last_results = results
+        _save_plan_checkpoint(
+            state.store,
+            state.plan_fingerprint,
+            'failed',
+            item_count=item_count,
+            on_item_failure=self.on_item_failure,
+            dry_run=self.is_dry_run,
+            generation=plan_gen + 1,
+        )
+        succeeded = sum(1 for r in results if r['status'] == 'success')
+        skipped = sum(1 for r in results if r['status'] == 'skipped')
+        failed_count = max(1, sum(1 for r in results if r['status'] == 'failed'))
+        self.log.info(
+            'MultiTransferOperator summary: succeeded=%d skipped=%d failed=%d '
+            'resumed=%d elapsed=%.2fs',
+            succeeded,
+            skipped,
+            failed_count,
+            state.resumed_count,
+            time.monotonic() - started_at,
+        )
 
-__all__ = ['MultiTransferOperator']
+    def _run_sequential_batch(
+        self,
+        to_run: Sequence[_PreparedItem],
+        context: Context,
+        state: _RunState,
+        plan_gen: int,
+        item_count: int,
+    ) -> BaseException | None:
+        cancel_event = threading.Event()
+        ops_lock = threading.RLock()
+        active_ops: dict[int, BaseOperator] = {}
+        self._active_cancel_event = cancel_event
+        self._active_ops_lock = ops_lock
+        self._active_ops = active_ops
+        fatal: BaseException | None = None
+        try:
+            for item in to_run:
+                if cancel_event.is_set():
+                    fatal = AirflowException(
+                        'MultiTransferOperator cancelled before all items completed'
+                    )
+                    break
+                executed = self._run_sequential_item(
+                    item,
+                    context,
+                    state,
+                    plan_gen,
+                    item_count,
+                    active_ops,
+                    ops_lock,
+                    cancel_event,
+                )
+                if not executed:
+                    fatal = AirflowException(
+                        'MultiTransferOperator cancelled before all items completed'
+                    )
+                    break
+        finally:
+            self._active_cancel_event = None
+            self._active_ops_lock = None
+            self._active_ops = None
+        return fatal
+
+    def _execute_item_batch(
+        self,
+        to_run: Sequence[_PreparedItem],
+        context: Context,
+        state: _RunState,
+        plan_gen: int,
+        item_count: int,
+        started_at: float,
+    ) -> list[dict[str, Any]]:
+        fatal: BaseException | None = None
+        try:
+            if self.max_workers > 1:
+                fatal = self._run_concurrent(to_run, context, state)
+            else:
+                fatal = self._run_sequential_batch(
+                    to_run, context, state, plan_gen, item_count
+                )
+        except TaskDeferred:
+            raise
+        except BaseException:
+            self._finalize_failure(state, plan_gen, item_count, started_at)
+            raise
+        if fatal is not None:
+            self._finalize_failure(state, plan_gen, item_count, started_at)
+            raise fatal
+        return self._finalize_run(context, state, plan_gen, item_count, started_at)
+
+    def execute(self, context: Context) -> list[dict[str, Any]]:
+        """Execute all configured transfers and return per-item result summaries."""
+        started_at = time.monotonic()
+        self.last_results = []
+        prepared = self._prepare_runtime_items(context)
+        plan_fp = _compute_plan_fingerprint(prepared)
+        store, plan_gen = self._init_checkpoint_store(context, plan_fp)
+        to_run, results_by_index, generations, resumed = self._resolve_items_for_run(
+            prepared, store, plan_fp
+        )
+        _save_plan_checkpoint(
+            store,
+            plan_fp,
+            'preparing',
+            item_count=len(prepared),
+            on_item_failure=self.on_item_failure,
+            dry_run=self.is_dry_run,
+            generation=plan_gen,
+        )
+        state = _RunState(
+            store=store,
+            plan_fingerprint=plan_fp,
+            generations=generations,
+            results_by_index=results_by_index,
+            resumed_count=resumed,
+        )
+        return self._execute_item_batch(
+            to_run, context, state, plan_gen, len(prepared), started_at
+        )
+
+    def _restore_other_item(
+        self,
+        item: _PreparedItem,
+        item_index: int,
+        store: TaskStateCheckpointStore,
+        plan_fp: str,
+        results_by_index: dict[int, dict[str, Any]],
+        generations: dict[int, int],
+    ) -> tuple[bool, bool]:
+        """Restore or schedule a non-target item; return (should_run, resumed)."""
+        prior = store.load(_item_phase_key(item.item_id))
+        if prior is None:
+            if item.index < item_index:
+                raise MultiTransferCheckpointError(
+                    f'Missing checkpoint for prior item {item.index} '
+                    f'({item.item_id!r}) during execute_complete'
+                )
+            generations[item.index] = 0
+            return True, False
+        _verify_item_checkpoint(item, prior, plan_fp)
+        if prior.phase == 'completed':
+            results_by_index[item.index] = _restore_completed_result(item, prior)
+            generations[item.index] = prior.generation
+            return False, True
+        if item.index < item_index:
+            if prior.phase == 'failed' and self.on_item_failure == 'continue':
+                results_by_index[item.index] = _restore_completed_result(item, prior)
+                generations[item.index] = prior.generation
+                return False, True
+            raise MultiTransferCheckpointError(
+                f'Prior item {item.index} ({item.item_id!r}) is in phase '
+                f'{prior.phase!r}, expected completed'
+            )
+        if prior.phase in _AMBIGUOUS_PHASES and not item.idempotent:
+            should_run = self._handle_ambiguous_item(
+                item,
+                prior,
+                store,
+                plan_fp,
+                results_by_index,
+            )
+            if not should_run:
+                generations[item.index] = prior.generation + 1
+                return False, False
+        generations[item.index] = prior.generation + 1
+        return True, False
+
+    def _restore_for_resume(
+        self,
+        prepared: Sequence[_PreparedItem],
+        item_index: int,
+        store: TaskStateCheckpointStore,
+        plan_fp: str,
+    ) -> tuple[list[_PreparedItem], dict[int, dict[str, Any]], dict[int, int], int]:
+        if item_index > 0 and not store.is_active:
+            raise MultiTransferCheckpointError(
+                'Cannot resume deferred multi-transfer past completed items '
+                'without an active task state store'
+            )
+        results_by_index: dict[int, dict[str, Any]] = {}
+        generations: dict[int, int] = {}
+        remaining: list[_PreparedItem] = []
+        resumed = 0
+
+        for item in prepared:
+            if item.index == item_index:
+                prior = store.load(_item_phase_key(item.item_id))
+                if prior is not None:
+                    _verify_item_checkpoint(item, prior, plan_fp)
+                    generations[item.index] = prior.generation + 1
+                else:
+                    generations[item.index] = 0
+                continue
+            should_run, was_resumed = self._restore_other_item(
+                item, item_index, store, plan_fp, results_by_index, generations
+            )
+            if was_resumed:
+                resumed += 1
+            elif should_run:
+                remaining.append(item)
+
+        return remaining, results_by_index, generations, resumed
+
+    def _run_resumed_target_item(
+        self,
+        target_item: _PreparedItem,
+        child_method_name: str,
+        child_kwargs: dict[str, Any],
+        saved_temp_path: str | None,
+        context: Context,
+        event: dict[str, Any] | None,
+        state: _RunState,
+        plan_gen: int,
+        item_count: int,
+        started_at: float,
+    ) -> None:
+        if saved_temp_path is not None and target_item.direction in _STAGING_DIRECTIONS:
+            target_item.op.gcs_temp_path = saved_temp_path  # type: ignore[attr-defined]
+            if isinstance(target_item.op, BigQueryToPostgresOperator):
+                target_item.op._temp_path_isolated = True
+        cancel_event = threading.Event()
+        ops_lock = threading.RLock()
+        active_ops: dict[int, BaseOperator] = {target_item.index: target_item.op}
+        self._active_cancel_event = cancel_event
+        self._active_ops_lock = ops_lock
+        self._active_ops = active_ops
+        t0 = time.monotonic()
+        try:
+            try:
+                exec_result = _call_child_complete(
+                    target_item.op,
+                    child_method_name,
+                    context,
+                    event,
+                    child_kwargs,
+                )
+            except TaskDeferred as deferred_exc:
+                self._defer_item(target_item, deferred_exc, state, plan_gen, item_count)
+                raise
+            except AirflowSkipException as exc:
+                reason = str(exc).strip() or 'Transfer item skipped'
+                outcome = _WorkerOutcome(
+                    target_item.index,
+                    'skipped',
+                    round(time.monotonic() - t0, 4),
+                    {'reason': reason},
+                    None,
+                    None,
+                    reason,
+                    None,
+                )
+                self._record_item_outcome(target_item, outcome, state)
+            except MultiTransferCheckpointError:
+                self._finalize_failure(state, plan_gen, item_count, started_at)
+                raise
+            except Exception as exc:
+                outcome = _WorkerOutcome(
+                    target_item.index,
+                    'failed',
+                    round(time.monotonic() - t0, 4),
+                    None,
+                    None,
+                    str(exc),
+                    None,
+                    exc,
+                )
+                self._record_item_outcome(target_item, outcome, state)
+                if self.on_item_failure == 'fail_fast':
+                    self._finalize_failure(state, plan_gen, item_count, started_at)
+                    raise
+            except BaseException:
+                self._finalize_failure(state, plan_gen, item_count, started_at)
+                raise
+            else:
+                outcome = _WorkerOutcome(
+                    target_item.index,
+                    'success',
+                    round(time.monotonic() - t0, 4),
+                    _extract_child_summary(target_item.op),
+                    exec_result,
+                    None,
+                    None,
+                    None,
+                )
+                self._record_item_outcome(target_item, outcome, state)
+        finally:
+            self._active_cancel_event = None
+            self._active_ops_lock = None
+            self._active_ops = None
+
+    def execute_complete(
+        self,
+        context: Context,
+        event: dict[str, Any] | None = None,
+        *,
+        multi_transfer_resume: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Resume a deferred child transfer and execute remaining batch items."""
+        if self.max_workers > 1:
+            raise ValueError('execute_complete is not supported with max_workers > 1')
+        (
+            resume_plan_fp,
+            item_index,
+            resume_item_id,
+            child_method_name,
+            child_kwargs,
+            saved_temp_path,
+        ) = _validate_resume_payload(multi_transfer_resume)
+
+        started_at = time.monotonic()
+        prepared = self._prepare_runtime_items(context)
+        plan_fp = _compute_plan_fingerprint(prepared)
+        if (
+            not (0 <= item_index < len(prepared))
+            or resume_plan_fp != plan_fp
+            or prepared[item_index].item_id != resume_item_id
+        ):
+            raise CheckpointPlanMismatchError(
+                'Deferred multi-transfer resume payload does not match current plan'
+            )
+
+        store, plan_gen = self._init_checkpoint_store(context, plan_fp)
+        remaining, results_by_index, generations, resumed = self._restore_for_resume(
+            prepared, item_index, store, plan_fp
+        )
+        state = _RunState(
+            store=store,
+            plan_fingerprint=plan_fp,
+            generations=generations,
+            results_by_index=results_by_index,
+            resumed_count=resumed,
+        )
+        self._run_resumed_target_item(
+            prepared[item_index],
+            child_method_name,
+            child_kwargs,
+            saved_temp_path,
+            context,
+            event,
+            state,
+            plan_gen,
+            len(prepared),
+            started_at,
+        )
+        return self._execute_item_batch(
+            remaining, context, state, plan_gen, len(prepared), started_at
+        )
+
+
+__all__ = [
+    'AmbiguousNonIdempotentRetryError',
+    'CheckpointPlanMismatchError',
+    'MultiTransferCheckpointError',
+    'MultiTransferOperator',
+]
