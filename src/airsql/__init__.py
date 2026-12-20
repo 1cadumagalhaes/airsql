@@ -7,8 +7,10 @@ A decorator-based SQL execution framework for Airflow providing:
 - Native Airflow connection and Asset integration
 """
 
-import sys
+from __future__ import annotations
+
 from importlib.metadata import PackageNotFoundError, version
+from typing import TYPE_CHECKING
 
 from airsql._extras import MissingExtraError
 from airsql.decorators import sql
@@ -26,6 +28,9 @@ from airsql.modes import (
 )
 from airsql.table import Table
 from airsql.transfers._predicates import lookback_where
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 try:
     __version__ = version('airsql')
@@ -50,6 +55,8 @@ __all__ = [
 ]
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for AirSQL."""
-    sys.stdout.write(f'airsql {__version__}\n')
+    from airsql.cli import main as cli_main  # noqa: PLC0415
+
+    return cli_main(argv)
