@@ -298,6 +298,8 @@ def write_mode_kind(
         except ValueError as exc:
             raise ValueError(f'Unknown write mode {mode!r}') from exc
     if isinstance(mode, Replace):
+        if mode.reader_safe:
+            return WriteModeKind.READER_SAFE_REPLACE
         return (
             WriteModeKind.REPLACE_TRUNCATE if mode.truncate else WriteModeKind.REPLACE
         )
