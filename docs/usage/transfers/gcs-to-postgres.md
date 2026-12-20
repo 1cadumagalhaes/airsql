@@ -31,7 +31,10 @@ import_data = GCSToPostgresOperator(
 | `postgres_conn_id` | `str` | Yes | PostgreSQL connection ID |
 | `gcp_conn_id` | `str` | No | GCP connection ID |
 | `conflict_columns` | `Sequence[str]` | No | Columns for upsert conflict resolution |
-| `replace` | `bool` | No | Replace table content (default: `False`) |
+| `replace` | `bool` | No | Replace table content (default: `False`; legacy `TRUNCATE` when `replace_mode` is `None` or `'truncate'`) |
+| `replace_mode` | `Literal['truncate', 'reader_safe'] \| None` | No | Full snapshot replace strategy (keyword-only; default: `None` → `'truncate'`; requires `replace=True`) |
+| `replace_writer_lock` | `Literal['serialize', 'fail_fast'] \| None` | No | Concurrent-writer handling for `replace_mode='reader_safe'` (keyword-only; default: `None` → `'serialize'`) |
+| `allow_empty_snapshot` | `bool \| None` | No | Allow a valid empty source to clear the target in `replace_mode='reader_safe'` (keyword-only; default: `None` → `True`) |
 | `delete_where` | `str` | No | SQL `WHERE` predicate for delete-insert strategy |
 | `partition_column` | `str` | No | Column for day-bucket partition swap (`DATE`, `TIMESTAMP`, `TIMESTAMPTZ`) |
 | `create_if_missing` | `bool` | No | Create table if missing (default: `False`) |
@@ -264,6 +267,107 @@ ON CONFLICT (id) DO UPDATE SET
 WHERE (target.name, target.updated_at)
 IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.updated_at);
 ```
+
+## Reader-Safe Full Snapshot Replacement
+
+Legacy `replace=True` runs `TRUNCATE`, which takes an `AccessExclusiveLock` on the target and blocks concurrent readers (and waits for them) for the duration of the truncate. `replace_mode='reader_safe'` replaces the full target snapshot without any `AccessExclusiveLock` and without target DDL, so readers keep querying the previous snapshot until the new one is committed atomically.
+
+```python
+import_task = GCSToPostgresOperator(
+    task_id='replace_table_reader_safe',
+    bucket_name='data-bucket',
+    object_name='exports/full_export.parquet',
+    target_table_name='warehouse.full_data',
+    postgres_conn_id='postgres_default',
+    replace=True,
+    replace_mode='reader_safe',
+    replace_writer_lock='serialize',
+    allow_empty_snapshot=True,
+)
+```
+
+### How It Works
+
+1. **Preflight schema validation** — validates the source columns against the existing target table before any staging or locking.
+2. **Transaction-scoped advisory lock** — takes a 64-bit OID advisory lock (`pg_advisory_xact_lock` for `'serialize'`, `pg_try_advisory_xact_lock` for `'fail_fast'`) so concurrent snapshot replaces targeting the same table are coordinated.
+3. **Temporary staging table** — `CREATE TEMP TABLE ... ON COMMIT DROP AS SELECT <matched_cols> FROM target WITH NO DATA` defines the staging shape from the target columns, then streams the source rows via `COPY` while the target only holds `AccessShareLock` (reader-compatible).
+4. **Short atomic swap** — inside a single transaction, `DELETE FROM target` followed by `INSERT INTO target (...) SELECT ... FROM temp`. This takes only `RowExclusiveLock` on the target, which does not conflict with reader `AccessShareLock`.
+
+No `TRUNCATE`, rename, drop, partition swap, or target DDL is ever executed. This preserves the table OID, dependent views, grants, secondary indexes, and partitioned table structure. AirSQL never silently escalates to blocking DDL.
+
+### Legacy Flag Combinations and Migration
+
+| Flags | Behavior | Migration target |
+|-------|----------|------------------|
+| `replace=False` (default) | `LoadAppend()` (unchanged) | No change |
+| `replace=True` / `replace=True, replace_mode='truncate'` | `LoadReplace()` (`TRUNCATE`, `AccessExclusiveLock`, unchanged) | Add `replace_mode='reader_safe'` to drop the exclusive lock |
+| `replace=True, replace_mode='reader_safe'` | `LoadReaderSafeReplace` (no `AccessExclusiveLock`, no target DDL) | Target state |
+| `replace_mode` with `replace=False` | `ValueError` | Keep `replace=True` alongside `replace_mode` |
+| `replace_writer_lock` / `allow_empty_snapshot` without `replace_mode='reader_safe'` | `ValueError` | Only pass them with `replace_mode='reader_safe'` |
+| `replace_mode='reader_safe'` + `conflict_columns` / `delete_where` / `partition_column` | `ValueError` (mutually exclusive) | Pick either reader-safe replace or the other strategy |
+| `replace_mode='reader_safe'` + `create_if_missing` / `create_if_empty` / `evolve_schema` | `ValueError` (target DDL prohibited) | Pre-create/evolve the table outside the reader-safe replace |
+
+### Empty Snapshot vs Missing or Invalid Input
+
+When `allow_empty_snapshot=True` (the default for `replace_mode='reader_safe'`), a **valid empty** snapshot clears the target transactionally:
+
+- 0-row Parquet with matching schema
+- Header-only CSV with matching schema
+- 0-byte JSONL when `source_schema` is provided
+
+Missing or invalid input is **rejected and the target stays untouched**:
+
+- Missing object / unmatched wildcard → `FileNotFoundError`
+- 0-byte CSV, even with `source_schema` → `ValueError`
+- 0-byte JSONL without `source_schema` → `ValueError`
+- Mismatched or incompatible empty schema → `ValueError`
+- Valid empty source with `allow_empty_snapshot=False` → `ValueError`
+
+!!! warning "Behavioral difference from legacy `replace=True`"
+    Legacy `replace=True` (`TRUNCATE`) treats an empty source as a no-op and leaves existing rows untouched. In `replace_mode='reader_safe'`, a valid empty snapshot replaces the target with 0 rows by default. Set `allow_empty_snapshot=False` to reject empty snapshots during migration if you rely on the old behavior.
+
+### Concurrent Writers
+
+- `replace_writer_lock='serialize'` (default) — queues on `pg_advisory_xact_lock` and respects `lock_timeout`.
+- `replace_writer_lock='fail_fast'` — uses `pg_try_advisory_xact_lock` and raises `ConcurrentSnapshotReplaceError` immediately, before any staging I/O.
+
+### Foreign Keys, Triggers, and Sequences
+
+**Foreign keys**
+
+- Child target: PostgreSQL validates parent keys on insert, so a dangling reference rolls back the replace.
+- Parent target referenced by `NO ACTION`: the transactional `DELETE` fails with `ForeignKeyViolation` and rolls back.
+- `DEFERRABLE INITIALLY DEFERRED`: passes when referenced keys remain in the new snapshot; fails on commit when they are removed.
+- `ON DELETE CASCADE` warning: the transactional `DELETE` cascades child deletions even if the same parent key is reinserted by the snapshot.
+
+**Triggers**
+
+- `BEFORE`/`AFTER DELETE` and `BEFORE`/`AFTER INSERT` triggers fire once on the target (never on the staging table).
+- `BEFORE`/`AFTER TRUNCATE` triggers never fire.
+- An all-suppressing `BEFORE INSERT` trigger (`RETURN NULL`) aborts and rolls back the replace when staged rows > 0.
+
+**Sequences**
+
+- `SERIAL` / `GENERATED BY DEFAULT AS IDENTITY` columns omitted from the input are never reset and advance exactly `N` (not `2*N`) for `N` inserted rows.
+- Explicit IDs are inserted verbatim without advancing or resetting the sequence.
+
+### Partitioned Targets
+
+Works on existing `PARTITION BY RANGE` targets via transactional `DELETE + INSERT`, preserving the parent and child partition OIDs. No detach, attach, or rename DDL is executed.
+
+### Benchmark and Operational Trade-offs vs `TRUNCATE`
+
+Measured on PostgreSQL 16 with a 20,000-row table with a primary key and a secondary index, under continuous concurrent reads:
+
+| Metric | `replace_mode='reader_safe'` | Legacy `replace=True` (`TRUNCATE`) |
+|--------|------------------------------|------------------------------------|
+| `AccessExclusiveLock` duration | `0.0 ms` (`0` sightings) | `497.3 ms` (`87` sightings) |
+| Reader p95 / max latency | `17.2 ms` / `24.6 ms` (`121` queries, `0` errors) | `47.5 ms` / `498.9 ms` (`36` queries, `0` errors) |
+| WAL generated | `6,240,392` bytes (~`5.95 MiB`) | `4,049,536` bytes (~`3.86 MiB`) |
+| Dead tuples created | `20,000` | `0` |
+| Total load time | `975.0 ms` | `756.6 ms` |
+
+Reader-safe replace trades some extra load time and WAL/dead-tuple volume for lock-free reads. For large or frequent snapshot replaces, tune autovacuum so it keeps up with the dead tuples produced, and size WAL/checkpoints for roughly 1.5x write amplification versus `TRUNCATE`.
 
 ## Type Coercion
 

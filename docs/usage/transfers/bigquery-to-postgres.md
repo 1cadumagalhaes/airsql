@@ -35,7 +35,10 @@ transfer = BigQueryToPostgresOperator(
 | `gcs_temp_path` | `str` | No | GCS path for temp files (defaults to attempt-scoped `temp/bq_to_postgres/{dag_id}/{task_id}/{run_id}/map_{map_index}/try_{try_number}/run_{nonce}/data.<ext>`) |
 | `export_format` | `str` | No | Format: `parquet`, `csv`, `jsonl` (default: `'parquet'`; Avro is unsupported) |
 | `conflict_columns` | `Sequence[str]` | No | Columns for upsert conflict resolution |
-| `replace` | `bool` | No | Replace table content (default: `True`) |
+| `replace` | `bool` | No | Replace table content (default: `True`; legacy `TRUNCATE` when `replace_mode` is `None` or `'truncate'`) |
+| `replace_mode` | `Literal['truncate', 'reader_safe'] \| None` | No | Full snapshot replace strategy (keyword-only; default: `None` → `'truncate'`; requires `replace=True`) |
+| `replace_writer_lock` | `Literal['serialize', 'fail_fast'] \| None` | No | Concurrent-writer handling for `replace_mode='reader_safe'` (keyword-only; default: `None` → `'serialize'`) |
+| `allow_empty_snapshot` | `bool \| None` | No | Allow a valid empty source to clear the destination in `replace_mode='reader_safe'` (keyword-only; default: `None` → `True`) |
 | `delete_where` | `str` | No | SQL `WHERE` predicate for delete-insert strategy |
 | `partition_column` | `str` | No | Column for day-bucket partition swap (`DATE`, `TIMESTAMP`, `TIMESTAMPTZ`) |
 | `create_if_empty` | `bool` | No | Create empty table if source empty (default: `False`) |
@@ -212,6 +215,42 @@ transfer = BigQueryToPostgresOperator(
     auto_detect_json_columns=True,
 )
 ```
+
+## Reader-Safe Full Snapshot Replacement
+
+Set `replace_mode='reader_safe'` to replace the full destination snapshot without `TRUNCATE`, `AccessExclusiveLock`, or destination DDL. Readers keep querying the previous snapshot while the new one loads, and rows swap atomically in a single transaction.
+
+Because `replace` defaults to `True` on `BigQueryToPostgresOperator`, `replace_mode='reader_safe'` works directly without repeating `replace=True`:
+
+```python
+transfer = BigQueryToPostgresOperator(
+    task_id='replace_users_reader_safe',
+    source_project_dataset_table='my-project.analytics.users',
+    destination_table='warehouse.users',
+    postgres_conn_id='postgres_default',
+    gcs_bucket='temp-bucket',
+    replace_mode='reader_safe',
+)
+```
+
+### Migration and Legacy Flags
+
+| Flags | Behavior | Migration target |
+|-------|----------|------------------|
+| `replace=True` (default) / `replace=True, replace_mode='truncate'` | `LoadReplace()` (`TRUNCATE`, `AccessExclusiveLock`, unchanged) | Add `replace_mode='reader_safe'` |
+| `replace=False` | `LoadAppend()` (unchanged) | No change |
+| `replace=True, replace_mode='reader_safe'` | `LoadReaderSafeReplace` (no `AccessExclusiveLock`, no destination DDL) | Target state |
+| `replace_mode` with `replace=False` | `ValueError` | Keep `replace=True` (or omit it) with `replace_mode` |
+| `replace_writer_lock` / `allow_empty_snapshot` without `replace_mode='reader_safe'` | `ValueError` | Only pass them with `replace_mode='reader_safe'` |
+| `replace_mode='reader_safe'` + `conflict_columns` / `delete_where` / `partition_column` | `ValueError` (mutually exclusive) | Choose one strategy |
+
+For BigQuery specifically:
+
+- Set `check_source_exists=False` when valid empty BigQuery snapshots should replace the destination to 0 rows, instead of waiting on or failing the source existence sensor. Pair with `allow_empty_snapshot=True` (default).
+- `BigQueryToPostgresOperator` forwards `source_schema` automatically for empty JSONL validation.
+- No destination DDL flags are allowed with `replace_mode='reader_safe'`: `create_if_missing`, `create_if_empty`, and `evolve_schema` raise `ValueError`.
+
+See [GCS to PostgreSQL](gcs-to-postgres.md#reader-safe-full-snapshot-replacement) for full FK, trigger, and sequence semantics, writer locking (`serialize` vs `fail_fast`), the empty vs missing input matrix, and the PostgreSQL 16 benchmark summary. Headline numbers on a 20,000-row table under concurrent readers: `AccessExclusiveLock` `0.0 ms` vs `497.3 ms`, reader max latency `24.6 ms` vs `498.9 ms`, dead tuples `20,000` vs `0`, and WAL `5.95 MiB` vs `3.86 MiB` (reader-safe vs legacy `TRUNCATE`).
 
 ## Merge/Upsert Mode
 

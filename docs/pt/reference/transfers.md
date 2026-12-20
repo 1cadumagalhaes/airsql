@@ -61,6 +61,22 @@ description: "Referência da API para os operadores de transferência entre BigQ
       show_source: false
       members: false
 
+## LoadReaderSafeReplace
+
+::: airsql.modes.LoadReaderSafeReplace
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## ConcurrentSnapshotReplaceError
+
+::: airsql.modes.ConcurrentSnapshotReplaceError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
 ## lookback_where
 
 ::: airsql.transfers._common.lookback_where
