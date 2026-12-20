@@ -4,7 +4,7 @@ version = "0.19.3"
 description = "A decorator-based SQL execution framework for Airflow"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "1cadumagalhaes", email = "github@cadumagalhaes.dev" }]
 maintainers = [{ name = "1cadumagalhaes", email = "github@cadumagalhaes.dev" }]
 requires-python = ">=3.12"

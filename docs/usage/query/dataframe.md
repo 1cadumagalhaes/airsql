@@ -170,6 +170,62 @@ result = compare_databases(
 
 `@sql.dataframe` returns an Airflow `XComArg` wrapping `SQLDataFrameOperator`, which produces a `pandas.DataFrame` containing the query results at runtime.
 
+## XCom Serialization & Compatibility
+
+`@sql.dataframe` and `SQLDataFrameOperator` continue to return a `pandas.DataFrame` directly. AirSQL does not mutate private Airflow serializer registries or global deserialization allowlists on import, and it does not require changing the cluster-wide XCom backend.
+
+Native `pandas.DataFrame` XCom serialization was added in Apache Airflow 3.3.1 (PR #71169), which registers both `pandas.DataFrame` (pandas 3.x) and `pandas.core.frame.DataFrame` (pandas 2.x) in `airflow.sdk.serde.serializers.pandas` using PyArrow Parquet serialization.
+
+### Supported Combinations
+
+| Airflow | pandas | pyarrow | XCom backend | Notes |
+|---------|--------|---------|--------------|-------|
+| `>= 3.3.1` | `>= 3.0.1` | Required (included in AirSQL dependencies) | Default (`BaseXCom`) | Native PyArrow Parquet serialization for `pandas.DataFrame` (pandas 3.x) and `pandas.core.frame.DataFrame` (pandas 2.x) |
+| `>= 3.3.1` | `>= 3.0.1` | Required (included in AirSQL dependencies) | Optional Common IO `XComObjectStorageBackend` | Same fidelity; payloads offloaded to object storage |
+
+Verified behavior: small DataFrame round trips between real Airflow tasks succeed with both the default `BaseXCom` and `XComObjectStorageBackend`, preserving nulls (`None`, `pd.NA`, `NaN`, `NaT`), timezone-aware timestamps (UTC and non-UTC zones), and legacy `pandas.core.frame.DataFrame` payloads written under pandas 2.x.
+
+### Unsupported Combinations
+
+| Airflow | pandas | Why it fails / what to do |
+|---------|--------|---------------------------|
+| `2.x` | Any | Not supported by AirSQL. |
+| `3.0.0` – `3.3.0` | `3.x` | Airflow's built-in pandas serializer only registered `pandas.core.frame.DataFrame`, while pandas 3.x qualifies the class as `pandas.DataFrame`. Adding `pandas.DataFrame` to `[core] allowed_deserialization_classes` alone does not fix deserialization because no serializer/deserializer module is registered for that key. Upgrade all Airflow components (especially workers) to `>= 3.3.1` before deploying pandas 3.x with DataFrame XComs, or use a non-XCom alternative. |
+| Mixed-version clusters or rolling back below `3.3.1` | `3.x` | Mixed-version Airflow clusters or downgrades below `3.3.1` while pandas 3.x DataFrame XComs are active are unsupported. |
+| `>= 3.3.1` | `< 3.0.1` or without `pyarrow` | `pandas < 3.0.1` is below AirSQL's dependency floor, and environments without `pyarrow` cannot serialize DataFrames. |
+
+### Optional Object-Storage XCom Backend (Common IO)
+
+This is **optional** — AirSQL does not require changing the cluster-wide XCom backend. If you already want large XCom payloads offloaded to object storage, configure the Common IO backend:
+
+```ini
+# airflow.cfg
+[core]
+xcom_backend = airflow.providers.common.io.xcom.backend.XComObjectStorageBackend
+
+[common.io]
+xcom_objectstorage_path = file:///path/to/xcom
+# or: s3://conn_id@bucket/prefix, gs://...
+xcom_objectstorage_threshold = 0   # bytes; values at or above go to object storage; -1 disables offloading
+```
+
+Equivalent environment variables:
+
+```bash
+export AIRFLOW__CORE__XCOM_BACKEND=airflow.providers.common.io.xcom.backend.XComObjectStorageBackend
+export AIRFLOW__COMMON_IO__XCOM_OBJECTSTORAGE_PATH=file:///path/to/xcom
+export AIRFLOW__COMMON_IO__XCOM_OBJECTSTORAGE_THRESHOLD=0
+```
+
+### Large-Result Alternatives
+
+`@sql.dataframe` is intended for **small** results such as lookup tables, summaries, and small config frames. For larger datasets, prefer:
+
+- **Same-database SQL writes** (keep data in the warehouse and pass `Table` references): [`@sql.query`](query.md), [`@sql.append`](append.md), [`@sql.replace`](replace.md), [`@sql.truncate`](truncate.md), [`@sql.merge`](merge.md), `@sql.delete_insert`.
+- **Small non-pandas results**: [`@sql.records`](records.md) and [`@sql.scalar`](scalar.md).
+- **Single-task cross-database transfers** (avoid DataFrame XComs): [`@sql.extract_and_load`](extract-and-load.md) and [`@sql.extract_and_merge`](extract-and-merge.md).
+- **Large datasets across PostgreSQL, BigQuery, and GCS**: GCS-staged streaming [transfer operators](../transfers/index.md) (`PostgresToGCSOperator`, `GCSToPostgresOperator`, `PostgresToBigQueryOperator`, `BigQueryToPostgresOperator`, `BigQueryCopyTableOperator`, `BigQueryLoadRecordsOperator`).
+
 ## Important Notes
 
 - The `source_conn` parameter is required for queries without table parameters
