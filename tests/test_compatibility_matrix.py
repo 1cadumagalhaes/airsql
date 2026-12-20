@@ -28,6 +28,7 @@ EXPECTED_MATRIX_NAMES = {
     'extra-bigquery-py312',
     'extra-dataframe-py312',
     'extra-openlineage-py312',
+    'extra-analysis-py312',
     'extra-default-py312',
 }
 EXPECTED_MINIMUM_PINS = {
@@ -42,6 +43,7 @@ EXPECTED_MINIMUM_PINS = {
     'minijinja': '3.1.0',
     'psycopg': '3.3.0',
     'db-dtypes': '1.4.4',
+    'sqlglot': '30.40.0',
 }
 
 
@@ -365,6 +367,7 @@ def test_compatibility_workflow_triggers_and_matrix(workflow: dict[str, Any]) ->
         'bigquery',
         'dataframe',
         'openlineage',
+        'analysis',
         'default',
     } <= {entry['profile'] for entry in include}
     for entry in include:
@@ -396,6 +399,9 @@ def test_compatibility_workflow_matches_packaging_floors(
     assert extras_floors['apache-airflow-providers-openlineage'] == '2.10.0'
     assert pyproject_floors['apache-airflow-providers-openlineage'] == '2.10.0'
     assert pins['apache-airflow-providers-openlineage'] == '2.10.0'
+    assert extras_floors['sqlglot'] == '30.40.0'
+    assert pyproject_floors['sqlglot'] == '30.40.0'
+    assert pins['sqlglot'] == '30.40.0'
     assert pins['apache-airflow'] == '3.3.1'
 
     for package, version in pins.items():

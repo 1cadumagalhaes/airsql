@@ -47,6 +47,7 @@ _BIGQUERY_PACKAGES = frozenset({
 })
 _DATAFRAME_PACKAGES = frozenset({'pandas', 'pyarrow'})
 _OPENLINEAGE_PACKAGES = frozenset({'apache-airflow-providers-openlineage'})
+_ANALYSIS_PACKAGES = frozenset({'sqlglot'})
 _COMPATIBILITY_DEFAULTS = (
     _POSTGRES_REQUIRED | _BIGQUERY_PACKAGES | _DATAFRAME_PACKAGES
 ) - {'google-cloud-bigquery'}
@@ -308,6 +309,22 @@ def venv_bigquery(
 
 
 @pytest.fixture(scope='module')
+def venv_analysis(
+    wheel: Path,
+    constraints_file: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Path:
+    venv_python = _create_venv(tmp_path_factory.mktemp('venv-analysis'), 'analysis')
+    _install(
+        venv_python,
+        [*CORE_DEPENDENCIES, *OPTIONAL_EXTRAS['analysis']],
+        wheel=wheel,
+        constraints=constraints_file,
+    )
+    return venv_python
+
+
+@pytest.fixture(scope='module')
 def venv_default(
     wheel: Path,
     constraints_file: Path,
@@ -452,19 +469,26 @@ class TestOfflineDependencyResolution:
                 _POSTGRES_PACKAGES
                 | _BIGQUERY_PACKAGES
                 | _DATAFRAME_PACKAGES
-                | _OPENLINEAGE_PACKAGES,
+                | _OPENLINEAGE_PACKAGES
+                | _ANALYSIS_PACKAGES,
                 id='core',
             ),
             pytest.param(
                 ('postgres',),
                 _POSTGRES_REQUIRED,
-                _BIGQUERY_PACKAGES | _DATAFRAME_PACKAGES | _OPENLINEAGE_PACKAGES,
+                _BIGQUERY_PACKAGES
+                | _DATAFRAME_PACKAGES
+                | _OPENLINEAGE_PACKAGES
+                | _ANALYSIS_PACKAGES,
                 id='core+postgres',
             ),
             pytest.param(
                 ('dataframe',),
                 _DATAFRAME_PACKAGES,
-                _POSTGRES_PACKAGES | _BIGQUERY_PACKAGES | _OPENLINEAGE_PACKAGES,
+                _POSTGRES_PACKAGES
+                | _BIGQUERY_PACKAGES
+                | _OPENLINEAGE_PACKAGES
+                | _ANALYSIS_PACKAGES,
                 id='core+dataframe',
             ),
             pytest.param(
@@ -475,7 +499,7 @@ class TestOfflineDependencyResolution:
                     'pandas',
                     'pyarrow',
                 }),
-                _BIGQUERY_PACKAGES | _OPENLINEAGE_PACKAGES,
+                _BIGQUERY_PACKAGES | _OPENLINEAGE_PACKAGES | _ANALYSIS_PACKAGES,
                 id='core+postgres+dataframe',
             ),
             pytest.param(
@@ -485,8 +509,17 @@ class TestOfflineDependencyResolution:
                     'google-cloud-bigquery',
                     'db-dtypes',
                 }),
-                _POSTGRES_PACKAGES | _OPENLINEAGE_PACKAGES,
+                _POSTGRES_PACKAGES | _OPENLINEAGE_PACKAGES | _ANALYSIS_PACKAGES,
                 id='core+bigquery',
+            ),
+            pytest.param(
+                ('analysis',),
+                _ANALYSIS_PACKAGES,
+                _POSTGRES_PACKAGES
+                | _BIGQUERY_PACKAGES
+                | _DATAFRAME_PACKAGES
+                | _OPENLINEAGE_PACKAGES,
+                id='core+analysis',
             ),
         ],
     )
@@ -685,6 +718,22 @@ class TestSingleProviderInstalls:
             'errors': [['resolve_backend pg', 'postgres']],
         }
 
+    def test_analysis_extra_install(self, venv_analysis: Path) -> None:
+        payload = _probe(venv_analysis, _ANALYSIS_PROBE)
+        assert payload == {
+            'sources': ['raw.orders'],
+            'output_columns': ['id', 'amount'],
+            'ctes': ['orders'],
+            'has_unresolved_stars': False,
+            'rewrites': 1,
+            'preserved_ctes': ['orders'],
+            'lineage': [
+                ['amount', 'raw.orders', 'amount'],
+                ['id', 'raw.orders', 'id'],
+            ],
+            'sqlglot_loaded': True,
+        }
+
     def test_default_install_keeps_compatibility_dependencies(
         self, venv_default: Path
     ) -> None:
@@ -707,6 +756,12 @@ class TestLazyImportBlockers:
         assert payload['package'] == 'db-dtypes'
         assert 'db-dtypes' in payload['message']
 
+    def test_analysis_requires_sqlglot(self) -> None:
+        payload = _probe(Path(PYTHON), _BLOCKED_SQLGLOT_PROBE)
+        assert payload['extra'] == 'analysis'
+        assert payload['package'] == 'sqlglot'
+        assert 'airsql[analysis]' in payload['message']
+
 
 _CORE_PROBE_ABSENT = (
     'psycopg',
@@ -717,9 +772,11 @@ _CORE_PROBE_ABSENT = (
     'airflow.providers.google',
     'google.cloud.bigquery',
     'openlineage',
+    'sqlglot',
 )
 _CORE_PROBE_MODULES = (
     'airsql',
+    'airsql.analysis',
     'airsql.operators',
     'airsql.decorators',
     'airsql.definition',
@@ -794,6 +851,7 @@ _CORE_PROBE_ERRORS = (
         'apache-airflow-providers-google',
     ),
     ('GCSToPostgresOperator.execute', 'postgres', 'apache-airflow-providers-postgres'),
+    ('airsql.analysis.analyze_sql', 'analysis', 'sqlglot'),
 )
 _DEFAULT_PROBE_MODULES = (
     'airflow.providers.postgres',
@@ -820,9 +878,11 @@ ABSENT = (
     'airflow.providers.google',
     'google.cloud.bigquery',
     'openlineage',
+    'sqlglot',
 )
 MODULES = (
     'airsql',
+    'airsql.analysis',
     'airsql.operators',
     'airsql.decorators',
     'airsql.definition',
@@ -855,6 +915,7 @@ from airflow.sdk.bases.hook import BaseHook
 
 from airsql._extras import MissingExtraError
 from airsql._lineage import build_openlineage_facets
+from airsql.analysis import analyze_sql
 from airsql.backends import normalize_dataframe_dtypes, resolve_backend
 from airsql.decorators import sql
 from airsql.operators import DataFrameLoadOperator, SQLQueryOperator
@@ -1083,6 +1144,11 @@ _capture(
         postgres_conn_id='pg_conn',
     ).execute({}),
 )
+_capture(
+    'airsql.analysis.analyze_sql',
+    'analysis',
+    lambda: analyze_sql('SELECT 1', dialect='postgres'),
+)
 
 print(
     '__AIRSQL_PROBE_RESULT__'
@@ -1233,7 +1299,13 @@ for name in (
     'airflow.providers.postgres.hooks.postgres',
 ):
     assert importlib.util.find_spec(name) is not None, name
-for name in ('pandas', 'pyarrow', 'airflow.providers.google', 'google.cloud.bigquery'):
+for name in (
+    'pandas',
+    'pyarrow',
+    'airflow.providers.google',
+    'google.cloud.bigquery',
+    'sqlglot',
+):
     assert importlib.util.find_spec(name) is None, name
 
 PostgresBackend._get_hook = lambda self: hook
@@ -1323,7 +1395,7 @@ for name in (
     'google.cloud.bigquery',
 ):
     assert importlib.util.find_spec(name) is not None, name
-for name in ('airflow.providers.postgres', 'psycopg'):
+for name in ('airflow.providers.postgres', 'psycopg', 'sqlglot'):
     assert importlib.util.find_spec(name) is None, name
 
 
@@ -1373,6 +1445,7 @@ MODULES = (
 )
 found = {name: importlib.util.find_spec(name) is not None for name in MODULES}
 assert all(found.values()), found
+assert importlib.util.find_spec('sqlglot') is None
 print('__AIRSQL_PROBE_RESULT__' + json.dumps(found))
 """
 
@@ -1451,5 +1524,125 @@ except MissingExtraError as exc:
     payload = {'extra': exc.extra, 'package': exc.package, 'message': str(exc)}
 else:
     raise AssertionError('read_dataframe did not raise MissingExtraError')
+print('__AIRSQL_PROBE_RESULT__' + json.dumps(payload))
+"""
+
+_ANALYSIS_PROBE = """
+import importlib.util
+import json
+import sys
+
+assert importlib.util.find_spec('sqlglot') is not None, 'sqlglot missing'
+for name in (
+    'psycopg',
+    'pandas',
+    'pyarrow',
+    'db_dtypes',
+    'airflow.providers.postgres',
+    'airflow.providers.google',
+    'google.cloud.bigquery',
+    'openlineage',
+):
+    assert importlib.util.find_spec(name) is None, name
+
+import airsql  # noqa: F401
+import airsql.analysis  # noqa: F401
+
+assert 'sqlglot' not in sys.modules, 'sqlglot imported eagerly'
+
+from airsql.analysis import analyze_sql, extract_column_lineage, rewrite_sql_tables
+
+sql = (
+    'WITH orders AS (SELECT id, amount FROM raw.orders) '
+    'SELECT * FROM orders'
+)
+result = analyze_sql(
+    sql,
+    dialect='postgres',
+    schema={'raw.orders': ['id', 'amount']},
+)
+assert 'sqlglot' in sys.modules, 'sqlglot not imported after analyze_sql'
+sources = [source.identifier.qualified_name for source in result.sources]
+output_columns = [column.name for column in result.output_columns]
+ctes = [cte.name for cte in result.ctes]
+assert sources == ['raw.orders'], sources
+assert output_columns == ['id', 'amount'], output_columns
+assert 'orders' in ctes, ctes
+assert not result.has_unresolved_stars, result
+
+rewritten = rewrite_sql_tables(
+    sql,
+    {'raw.orders': 'prod.orders'},
+    dialect='postgres',
+)
+assert 'prod.orders' in rewritten.rewritten_sql, rewritten.rewritten_sql
+assert 'WITH orders AS' in rewritten.rewritten_sql, rewritten.rewritten_sql
+assert len(rewritten.rewrites) == 1, rewritten.rewrites
+assert 'orders' in rewritten.preserved_ctes, rewritten.preserved_ctes
+
+lineage = extract_column_lineage(
+    sql,
+    dialect='postgres',
+    schema={'raw.orders': ['id', 'amount']},
+)
+lineage_rows = sorted(
+    [edge.output_column, edge.source.qualified_name, edge.source_column]
+    for edge in lineage
+)
+assert lineage_rows == [
+    ['amount', 'raw.orders', 'amount'],
+    ['id', 'raw.orders', 'id'],
+], lineage_rows
+
+print(
+    '__AIRSQL_PROBE_RESULT__'
+    + json.dumps(
+        {
+            'sources': sources,
+            'output_columns': output_columns,
+            'ctes': ctes,
+            'has_unresolved_stars': result.has_unresolved_stars,
+            'rewrites': len(rewritten.rewrites),
+            'preserved_ctes': list(rewritten.preserved_ctes),
+            'lineage': lineage_rows,
+            'sqlglot_loaded': 'sqlglot' in sys.modules,
+        }
+    )
+)
+"""
+
+_BLOCKED_SQLGLOT_PROBE = """
+import json
+import sys
+
+BLOCKED = ('sqlglot',)
+
+
+class _Blocker:
+    def find_spec(self, fullname, path=None, target=None):
+        if any(fullname == name or fullname.startswith(name + '.') for name in BLOCKED):
+            raise ModuleNotFoundError(f'blocked for test: {fullname}', name=fullname)
+        return None
+
+
+sys.meta_path.insert(0, _Blocker())
+for name in list(sys.modules):
+    if any(name == blocked or name.startswith(blocked + '.') for blocked in BLOCKED):
+        del sys.modules[name]
+
+from airsql._extras import MissingExtraError
+from airsql.analysis import analyze_sql
+
+assert 'sqlglot' not in sys.modules, 'sqlglot imported while importing airsql.analysis'
+try:
+    analyze_sql('SELECT 1', dialect='postgres')
+except MissingExtraError as exc:
+    assert exc.extra == 'analysis', exc.extra
+    assert exc.package == 'sqlglot', exc.package
+    assert 'airsql[analysis]' in str(exc), str(exc)
+    payload = {'extra': exc.extra, 'package': exc.package, 'message': str(exc)}
+else:
+    raise AssertionError('analyze_sql did not raise MissingExtraError')
+assert 'sqlglot' not in sys.modules
 print('__AIRSQL_PROBE_RESULT__' + json.dumps(payload))
 """
