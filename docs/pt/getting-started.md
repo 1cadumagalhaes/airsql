@@ -5,7 +5,7 @@ description: "Instale o AirSQL com uv ou pip e escreva sua primeira task de cons
 
 # Primeiros Passos com o AirSQL
 
-O AirSQL requer **Apache Airflow 3** (`>= 3.0.0`) e **Python ≥ 3.12**. O Airflow 2.x não é suportado.
+O AirSQL requer **Apache Airflow 3** (`>= 3.3.1`, com `apache-airflow-task-sdk >= 1.3.1`) e **Python ≥ 3.12**. O Airflow 2.x não é suportado. Todas as versões verificadas e as incompatibilidades documentadas estão na [Matriz de Compatibilidade](compatibility.md).
 
 ## Instalação
 
@@ -30,7 +30,7 @@ O AirSQL separa as integrações de provedores, DataFrames e linhagem em extras 
 | `postgres` | `apache-airflow-providers-postgres>=6.5.4`, `psycopg[binary,pool]>=3.3.0`, `sqlalchemy>=2.0.0` | Suporte ao backend, sensor e SQL de transferências do PostgreSQL (`sqlalchemy` é mantido para `PostgresHook.get_sqlalchemy_engine()` e ferramentas de integração). |
 | `bigquery` (alias: `google`) | `apache-airflow-providers-google>=19.5.0`, `db-dtypes>=1.4.4` | Backend, sensores e transferências do BigQuery/GCS (`db-dtypes` é necessário para `BigQueryBackend.read_dataframe()` junto com o extra `dataframe`). |
 | `dataframe` (alias: `pandas`) | `pandas>=3.0.1`, `pyarrow>=23.0.1` | Operadores de DataFrame (`@sql.dataframe`, `DataFrameLoadOperator`, `DataFrameMergeOperator`), normalização de dtypes Arrow e staging em Arrow/Parquet/CSV nas transferências. |
-| `openlineage` | `apache-airflow-providers-openlineage>=2.0.0` | Emissão opcional de facetas do OpenLineage (`get_openlineage_facets_on_start` / `get_openlineage_facets_on_complete`). |
+| `openlineage` | `apache-airflow-providers-openlineage>=2.10.0` | Emissão opcional de facetas do OpenLineage (`get_openlineage_facets_on_start` / `get_openlineage_facets_on_complete`). |
 | `all` | União sem duplicatas de `postgres`, `bigquery`, `dataframe` e `openlineage` | Ambientes com todos os recursos. |
 
 Instale apenas o que suas DAGs precisam:
@@ -143,3 +143,4 @@ bq_table = Table(
 - Explore o [uso de sensors](usage/sensors/index.md)
 - Entenda as [opções de transferência de dados](usage/transfers/index.md)
 - Confira os [exemplos completos](examples/index.md)
+- Confirme suas versões na [Matriz de Compatibilidade](compatibility.md)
