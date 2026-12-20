@@ -633,6 +633,21 @@ def _pg_resolve_load_cols(
     return cols
 
 
+def _merge_target_cols(
+    existing_schema: Mapping[str, str],
+    diff: SchemaDiff | None,
+) -> list[str]:
+    cols = list(existing_schema)
+    if diff is None:
+        return cols
+    seen = set(cols)
+    for col in diff.columns_to_add:
+        if col.name not in seen:
+            cols.append(col.name)
+            seen.add(col.name)
+    return cols
+
+
 def _build_pg_plan(
     pa: ModuleType,
     arrow_schema: pa.Schema,
@@ -669,9 +684,20 @@ def _build_pg_plan(
     is_empty = first_batch is None or first_batch.num_rows == 0
     merge_upd: list[str] = []
     if isinstance(req.mode, modes.Merge):
+        if (
+            diff is not None
+            and diff.columns_to_add
+            and existing_schema
+            and (
+                miss_conf := [
+                    c for c in req.mode.conflict_columns if c not in existing_schema
+                ]
+            )
+        ):
+            raise ValueError(f'Conflict columns not found in target table: {miss_conf}')
         _, merge_upd = validate_merge_columns(
             source_cols,
-            list(existing_schema),
+            _merge_target_cols(existing_schema, diff),
             req.mode.conflict_columns,
             req.mode.update_columns,
             is_empty=is_empty,
@@ -968,7 +994,8 @@ def _publish_pg_stage(
             False,
         )
     if isinstance(mode, modes.Merge):
-        _evolve_pg_columns(cur, plan, req)
+        if staged_rows > 0:
+            _evolve_pg_columns(cur, plan, req)
         return _publish_pg_merge(cur, plan, mode, staged_rows), False
     if plan.is_full_replace:
         cur.execute(pg_sql.SQL('DROP TABLE IF EXISTS {}').format(plan.tid))
@@ -1263,9 +1290,20 @@ def _build_bq_plan(
         warnings = diff.warnings
     is_empty = first_batch is None or first_batch.num_rows == 0
     if isinstance(req.mode, modes.Merge) and existed:
+        if (
+            diff is not None
+            and diff.columns_to_add
+            and existing_schema
+            and (
+                miss_conf := [
+                    c for c in req.mode.conflict_columns if c not in existing_schema
+                ]
+            )
+        ):
+            raise ValueError(f'Conflict columns not found in target table: {miss_conf}')
         validate_merge_columns(
             source_cols,
-            list(existing_schema),
+            _merge_target_cols(existing_schema, diff),
             req.mode.conflict_columns,
             req.mode.update_columns,
             is_empty=is_empty,
