@@ -347,6 +347,7 @@ class TestExtrasRegistry:
         assert declared >= _COMPATIBILITY_DEFAULTS
         expected = _names([*CORE_DEPENDENCIES, *OPTIONAL_EXTRAS['all']])
         expected -= _names(OPTIONAL_EXTRAS['openlineage'])
+        expected -= _names(OPTIONAL_EXTRAS['analysis'])
         assert declared == expected
 
     def test_pyproject_optional_dependencies_match_registry(
@@ -380,6 +381,7 @@ class TestExtrasRegistry:
             'dataframe',
             'pandas',
             'openlineage',
+            'analysis',
             'all',
         }
 

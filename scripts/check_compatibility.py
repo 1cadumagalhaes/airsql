@@ -2060,13 +2060,18 @@ def _verify_extras_contract() -> None:
     )
 
     _assert_condition(
-        set(CANONICAL_EXTRAS) == {'postgres', 'bigquery', 'dataframe', 'openlineage'},
+        set(CANONICAL_EXTRAS)
+        == {'postgres', 'bigquery', 'dataframe', 'openlineage', 'analysis'},
         f'CANONICAL_EXTRAS keys changed: {sorted(CANONICAL_EXTRAS)}',
     )
     _assert_condition(
         CANONICAL_EXTRAS['openlineage']
         == ('apache-airflow-providers-openlineage>=2.10.0',),
         f'openlineage floor changed: {CANONICAL_EXTRAS["openlineage"]}',
+    )
+    _assert_condition(
+        CANONICAL_EXTRAS['analysis'] == ('sqlglot>=30.40.0',),
+        f'analysis floor changed: {CANONICAL_EXTRAS["analysis"]}',
     )
     _assert_condition(
         EXTRA_ALIASES == {'google': 'bigquery', 'pandas': 'dataframe'},
@@ -2081,6 +2086,7 @@ def _verify_extras_contract() -> None:
             'dataframe',
             'pandas',
             'openlineage',
+            'analysis',
             'all',
         },
         f'OPTIONAL_EXTRAS keys changed: {sorted(OPTIONAL_EXTRAS)}',

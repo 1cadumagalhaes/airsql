@@ -59,6 +59,7 @@ pandas = [
     "pyarrow>=23.0.1",
 ]
 openlineage = ["apache-airflow-providers-openlineage>=2.10.0"]
+analysis = ["sqlglot>=30.40.0"]
 all = [
     "apache-airflow-providers-postgres>=6.5.4",
     "psycopg[binary,pool]>=3.3.0",
@@ -68,6 +69,7 @@ all = [
     "pandas>=3.0.1",
     "pyarrow>=23.0.1",
     "apache-airflow-providers-openlineage>=2.10.0",
+    "sqlglot>=30.40.0",
 ]
 
 [dependency-groups]
@@ -78,6 +80,7 @@ dev = [
     "pymdown-extensions>=14.0",
     "pytest>=9.2.0",
     "ruff>=0.17.7",
+    "sqlglot>=30.40.0",
     "testcontainers[postgres]>=4.15.0",
     "ty>=1.4.0",
     "zensical>=0.1.6",
