@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Protocol, cast
 from uuid import uuid4
 
@@ -39,6 +40,7 @@ from airsql.definition import (
     SQLTransformationDefinition,
     StaticSQL,
     StaticSQLInspection,
+    _engine_name,
     _is_xcom_like,
     collect_table_inputs,
     extract_parameter_names,
@@ -70,8 +72,12 @@ if TYPE_CHECKING:
     import pandas as pd
     from airflow.sdk import Context
 
+    from airsql.analysis.types import SchemaCatalogInput
     from airsql.backends.bigquery import BigQueryJobHandle, BigQuerySubmitOptions
+    from airsql.planner.capabilities import FederationMapping
+    from airsql.planner.cross_engine import SQLExecutionPlan
     from airsql.planner.policies import PlannerPolicy
+    from airsql.planner.pushdown import TableStatistics
     from airsql.schema import SchemaContract
     from airsql.storage import StoragePathLike
 
@@ -1111,9 +1117,14 @@ def _build_transformation_definition(
     policy: ExecutionPolicy,
     timestamp_column: str | None = None,
     as_dict: bool = True,
+    named_sources: Sequence[tuple[str, Table]] = (),
+    execution_engine: str | None = None,
+    authored_dialect: str | None = None,
+    execution_dialect: str | None = None,
 ) -> SQLTransformationDefinition:
     inputs = collect_table_inputs(
         source_table,
+        dict(named_sources),
         template_vars,
         dynamic_params,
         *extra_input_containers,
@@ -1129,6 +1140,10 @@ def _build_transformation_definition(
         timestamp_column=timestamp_column,
         as_dict=as_dict,
         parameter_names=extract_parameter_names(query_params, parameters),
+        named_sources=tuple(named_sources),
+        execution_engine=execution_engine,
+        authored_dialect=authored_dialect,
+        execution_dialect=execution_dialect,
     )
 
 
@@ -1149,6 +1164,28 @@ def collect_inlet_assets(
             seen.add(asset.uri)
             assets.append(asset)
     return assets
+
+
+def validate_named_sources(
+    sources: Mapping[str, Table] | None,
+) -> tuple[tuple[str, Table], ...]:
+    """Validate a named-source declaration and return ordered ``(name, table)``."""
+    if sources is None:
+        return ()
+    if not isinstance(sources, Mapping):
+        raise TypeError(
+            f'sources must be a mapping of name to Table, got {type(sources).__name__}'
+        )
+    pairs: list[tuple[str, Table]] = []
+    for key, value in sources.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f'source names must be non-empty strings, got {key!r}')
+        if not isinstance(value, Table):
+            raise TypeError(
+                f'source {key!r} must be an airsql.Table, got {type(value).__name__}'
+            )
+        pairs.append((key, value))
+    return tuple(pairs)
 
 
 def _source_table_location(
@@ -1230,6 +1267,15 @@ class BaseSQLOperator(BaseOperator):
         durable: bool = True,
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
+        sources: Mapping[str, Table] | None = None,
+        execution_engine: str | ConnectorCapabilities | Table | None = None,
+        authored_dialect: str | None = None,
+        execution_dialect: str | None = None,
+        source_schemas: 'SchemaCatalogInput | None' = None,
+        source_stats: 'Mapping[str, TableStatistics] | None' = None,
+        endpoint_capabilities: Mapping[str, ConnectorCapabilities] | None = None,
+        federation_mappings: 'Sequence[FederationMapping]' = (),
+        planner_policy: 'PlannerPolicy | None' = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         resolved_sql, provider, tv_copy = _init_sql_source(
@@ -1240,11 +1286,17 @@ class BaseSQLOperator(BaseOperator):
             _sql_provider,
             template_vars,
         )
+        named_sources = validate_named_sources(sources)
         dry_leg = bool(kwargs.pop('dry_run', False))
         op_kw, extra = split_operator_kwargs(kwargs)
         extra_containers = tuple(_extra_input_containers)
         inlets = collect_inlet_assets(
-            source_table, tv_copy, extra, dynamic_params, *extra_containers
+            source_table,
+            tv_copy,
+            extra,
+            dynamic_params,
+            *extra_containers,
+            tuple(table for _, table in named_sources),
         )
         if inlets:
             op_kw.setdefault('inlets', inlets)
@@ -1273,6 +1325,21 @@ class BaseSQLOperator(BaseOperator):
         self.dynamic_params = _attach_dyn(self, extra, dynamic_params)
         self._sql_provider: SQLProvider = provider
         self._extra_input_containers: tuple[object, ...] = extra_containers
+        self.sources: Mapping[str, Table] = MappingProxyType(dict(named_sources))
+        self.execution_engine = execution_engine
+        self.authored_dialect = authored_dialect
+        self.execution_dialect = execution_dialect
+        self.source_schemas = source_schemas
+        self.source_stats: Mapping[str, TableStatistics] = MappingProxyType(
+            dict(source_stats or {})
+        )
+        self.endpoint_capabilities: Mapping[str, ConnectorCapabilities] = (
+            MappingProxyType(dict(endpoint_capabilities or {}))
+        )
+        self.federation_mappings: tuple[FederationMapping, ...] = tuple(
+            federation_mappings
+        )
+        self.planner_policy: PlannerPolicy | None = planner_policy
         self.definition = self._build_definition()
 
     def _build_definition(
@@ -1307,11 +1374,44 @@ class BaseSQLOperator(BaseOperator):
             policy=policy,
             timestamp_column=timestamp_column,
             as_dict=as_dict,
+            named_sources=tuple(self.sources.items()),
+            execution_engine=_engine_name(self.execution_engine),
+            authored_dialect=self.authored_dialect,
+            execution_dialect=self.execution_dialect,
         )
 
     def inspect_static(self) -> StaticSQLInspection:
         """Return static inspection metadata for this operator's SQL source."""
         return self.definition.inspect_static()
+
+    def explain(
+        self,
+        *,
+        sql: str | None = None,
+        planner_policy: 'PlannerPolicy | None' = None,
+        schemas: 'SchemaCatalogInput | None' = None,
+        source_stats: 'Mapping[str, TableStatistics] | None' = None,
+        allow_callable: bool = False,
+    ) -> 'SQLExecutionPlan':
+        """Return the offline cross-engine execution plan for this operator.
+
+        Offline planning never executes user callables by default; pass
+        ``sql=...`` for pure offline planning, or opt in explicitly with
+        ``allow_callable=True`` (note that opting in executes the callable and
+        may perform side effects / I/O).
+        """
+        from airsql.planner.cross_engine import (  # noqa: PLC0415
+            plan_execution as _plan_execution,
+        )
+
+        return _plan_execution(
+            self,
+            sql=sql,
+            planner_policy=planner_policy,
+            schemas=schemas,
+            source_stats=source_stats,
+            allow_callable=allow_callable,
+        )
 
     def _effective_location(self) -> str | None:
         return self.definition.effective_location()
@@ -1591,6 +1691,7 @@ class SQLToTableOperator(BaseSQLOperator):
             source_table=source_table,
             template_vars=template_vars,
             dynamic_params=dynamic_params,
+            planner_policy=planner_policy,
             **kwargs,
         )
         stored_output = (
@@ -1603,7 +1704,6 @@ class SQLToTableOperator(BaseSQLOperator):
         self.batch_size = batch_size
         self.staging_routes: tuple[StagingRoute, ...] = tuple(staging_routes)
         self.staging_path: StoragePathLike | None = staging_path
-        self.planner_policy: PlannerPolicy | None = planner_policy
         self.source_capabilities = source_capabilities
         self.target_capabilities = target_capabilities
         self.schema_contract: SchemaContract | None = schema_contract
@@ -3254,6 +3354,15 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         durable: bool = True,
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
+        sources: Mapping[str, Table] | None = None,
+        execution_engine: str | ConnectorCapabilities | Table | None = None,
+        authored_dialect: str | None = None,
+        execution_dialect: str | None = None,
+        source_schemas: 'SchemaCatalogInput | None' = None,
+        source_stats: 'Mapping[str, TableStatistics] | None' = None,
+        endpoint_capabilities: Mapping[str, ConnectorCapabilities] | None = None,
+        federation_mappings: 'Sequence[FederationMapping]' = (),
+        planner_policy: 'PlannerPolicy | None' = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         resolved_sql, provider, tv_copy = _init_sql_source(
@@ -3264,6 +3373,7 @@ class SQLCheckOperator(BaseSQLCheckOperator):
             _sql_provider,
             template_vars,
         )
+        named_sources = validate_named_sources(sources)
         if source_conn and 'conn_id' not in kwargs:
             kwargs['conn_id'] = source_conn
         if query_params is not None and 'parameters' not in kwargs:
@@ -3277,7 +3387,12 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         op_kw, extra = split_operator_kwargs(kwargs)
         extra_containers = tuple(_extra_input_containers)
         inlets = collect_inlet_assets(
-            source_table, tv_copy, extra, dynamic_params, *extra_containers
+            source_table,
+            tv_copy,
+            extra,
+            dynamic_params,
+            *extra_containers,
+            tuple(table for _, table in named_sources),
         )
         if inlets:
             op_kw.setdefault('inlets', inlets)
@@ -3302,6 +3417,21 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         self.dynamic_params = _attach_dyn(self, extra, dynamic_params)
         self._sql_provider: SQLProvider = provider
         self._extra_input_containers: tuple[object, ...] = extra_containers
+        self.sources: Mapping[str, Table] = MappingProxyType(dict(named_sources))
+        self.execution_engine = execution_engine
+        self.authored_dialect = authored_dialect
+        self.execution_dialect = execution_dialect
+        self.source_schemas = source_schemas
+        self.source_stats: Mapping[str, TableStatistics] = MappingProxyType(
+            dict(source_stats or {})
+        )
+        self.endpoint_capabilities: Mapping[str, ConnectorCapabilities] = (
+            MappingProxyType(dict(endpoint_capabilities or {}))
+        )
+        self.federation_mappings: tuple[FederationMapping, ...] = tuple(
+            federation_mappings
+        )
+        self.planner_policy: PlannerPolicy | None = planner_policy
         self.definition = self._build_definition()
 
     def _build_definition(self) -> SQLTransformationDefinition:
@@ -3325,11 +3455,44 @@ class SQLCheckOperator(BaseSQLCheckOperator):
             query_params=self.query_params,
             parameters=self.parameters,
             policy=policy,
+            named_sources=tuple(self.sources.items()),
+            execution_engine=_engine_name(self.execution_engine),
+            authored_dialect=self.authored_dialect,
+            execution_dialect=self.execution_dialect,
         )
 
     def inspect_static(self) -> StaticSQLInspection:
         """Return static inspection metadata for this operator's SQL source."""
         return self.definition.inspect_static()
+
+    def explain(
+        self,
+        *,
+        sql: str | None = None,
+        planner_policy: 'PlannerPolicy | None' = None,
+        schemas: 'SchemaCatalogInput | None' = None,
+        source_stats: 'Mapping[str, TableStatistics] | None' = None,
+        allow_callable: bool = False,
+    ) -> 'SQLExecutionPlan':
+        """Return the offline cross-engine execution plan for this operator.
+
+        Offline planning never executes user callables by default; pass
+        ``sql=...`` for pure offline planning, or opt in explicitly with
+        ``allow_callable=True`` (note that opting in executes the callable and
+        may perform side effects / I/O).
+        """
+        from airsql.planner.cross_engine import (  # noqa: PLC0415
+            plan_execution as _plan_execution,
+        )
+
+        return _plan_execution(
+            self,
+            sql=sql,
+            planner_policy=planner_policy,
+            schemas=schemas,
+            source_stats=source_stats,
+            allow_callable=allow_callable,
+        )
 
     def render_template_fields(
         self, context: Mapping[str, Any], jinja_env: object = None
