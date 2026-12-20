@@ -5,13 +5,31 @@ from __future__ import annotations
 import re
 import uuid
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from airflow.sdk import BaseOperator
+from airflow.sdk.exceptions import (
+    AirflowException,
+    AirflowTaskTimeout,
+    TaskDeferred,
+)
 
 from airsql import enums
-from airsql._extras import require_attr, require_module
+from airsql._extras import optional_exception_types, require_attr, require_module
 from airsql._lineage import build_openlineage_facets
+from airsql._recovery import (
+    JobCheckpoint,
+    ReconciliationRequest,
+    TaskStateCheckpointStore,
+    build_bigquery_job_trigger,
+    compute_operation_fingerprint,
+    extract_task_identity,
+    reconcile_external_job,
+    remaining_timeout,
+    resolve_deadline_utc,
+    resolve_timeout_seconds,
+)
 from airsql.transfers import _common as cmn
 from airsql.transfers.gcs_postgres import (
     GCSToPostgresOperator,
@@ -20,16 +38,21 @@ from airsql.transfers.gcs_postgres import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
+    from datetime import datetime
+    from types import ModuleType
 
     import jinja2
+    from airflow.providers.google.cloud.hooks.bigquery import BigQueryHook
     from airflow.providers.google.cloud.operators.bigquery import (
         BigQueryInsertJobOperator,
     )
     from airflow.sdk import Context
 
     from airsql import modes
+    from airsql._recovery import ReconciledJob, RecoveryPhase
 else:
     BigQueryInsertJobOperator: Any = None
+    BigQueryHook: Any = None
 
 _EXTRACT_FMT = {
     'parquet': 'PARQUET',
@@ -69,6 +92,84 @@ _HINT_KEYS = (
     'dag',
     'dag_run',
 )
+_TRANSFER_PHASE_KEY = 'transfer'
+_BQ_EXPORT_PHASE_KEY = 'bq_export'
+_TRANSFER_OPERATION = 'bigquery_to_postgres'
+_BQ_EXPORT_OPERATION = 'bq_export'
+_BQ_TABLE_PARTS = 3
+
+
+@dataclass(slots=True)
+class _ManagedState:
+    destination_table: str
+    bucket: str
+    conn_id: str
+    eff_loc: str | None
+    deadline_dt: datetime | None
+    deadline_iso: str | None
+    staging_out: str
+    staging_prefix: str
+    staging_uri: str
+    export_format: str
+    bq_schema: dict[str, str] = field(default_factory=dict)
+    receipts: dict[str, int | str] = field(default_factory=dict)
+    staged_objects: list[str] = field(default_factory=list)
+    bq_job_id: str | None = None
+    bq_project_id: str | None = None
+    bq_generation: int = 0
+    bq_fingerprint: str | None = None
+    op_fingerprint: str = ''
+    checkpoint_job_id: str = 'pending'
+    stage: str = 'bq_export_pending'
+
+
+def _extract_str(source: Mapping[str, Any] | None, key: str) -> str | None:
+    if source is None:
+        return None
+    val = source.get(key)
+    return val if isinstance(val, str) and val else None
+
+
+def _extract_int(source: Mapping[str, Any] | None, key: str, default: int = 0) -> int:
+    if source is None:
+        return default
+    val = source.get(key)
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    return default
+
+
+def _first_str(*values: object) -> str | None:
+    for value in values:
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _get_bigquery_hook_cls() -> Callable[..., Any]:
+    """Return the BigQuery hook class, honoring module-level overrides."""
+    if BigQueryHook is not None:
+        return BigQueryHook
+    return cmn.get_bigquery_hook_cls()
+
+
+def _bq() -> ModuleType:
+    return require_module(
+        'google.cloud.bigquery',
+        extra='bigquery',
+        package='google-cloud-bigquery',
+        feature='BigQueryToPostgresOperator',
+    )
+
+
+def _qualify_source_table(table: str, default_project: str | None) -> str:
+    parts = table.split('.')
+    if len(parts) == _BQ_TABLE_PARTS and all(parts):
+        return table
+    project, dataset, name = cmn.split_bq_table(table, default_project or '')
+    if not project:
+        raise ValueError(f"Cannot qualify BigQuery table '{table}' without a project")
+    return f'{project}.{dataset}.{name}'
 
 
 def _has_forbidden_option_chars(value: str) -> bool:
@@ -245,10 +346,22 @@ class BigQueryToPostgresOperator(BaseOperator):
         replace_mode: modes.ReplaceMode | None = None,
         replace_writer_lock: modes.WriterLockMode | None = None,
         allow_empty_snapshot: bool | None = None,
+        deferrable: bool = False,
+        poll_interval: float = 4.0,
+        cancel_on_kill: bool = True,
+        durable: bool = True,
+        job_timeout_ms: int | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         super().__init__(**kwargs)
         fmt = export_format.lower()
+        self._init_deferral(
+            deferrable=deferrable,
+            poll_interval=poll_interval,
+            cancel_on_kill=cancel_on_kill,
+            durable=durable,
+            job_timeout_ms=job_timeout_ms,
+        )
         _validate_init_params(
             source_project_dataset_table=source_project_dataset_table,
             sql_query=sql,
@@ -309,6 +422,25 @@ class BigQueryToPostgresOperator(BaseOperator):
         self.location = location
         self._render_hints: dict[str, Any] = {}
         self._init_assets(emit_asset)
+
+    def _init_deferral(
+        self,
+        *,
+        deferrable: bool,
+        poll_interval: float,
+        cancel_on_kill: bool,
+        durable: bool,
+        job_timeout_ms: int | None,
+    ) -> None:
+        cmn.validate_deferral_options(
+            poll_interval=poll_interval, job_timeout_ms=job_timeout_ms
+        )
+        self.deferrable = deferrable
+        self.poll_interval = poll_interval
+        self.cancel_on_kill = cancel_on_kill
+        self.durable = durable
+        self.job_timeout_ms = job_timeout_ms
+        self._active_bq_job: tuple[str, str | None, str | None] | None = None
 
     def _init_assets(self, emit_asset: bool) -> None:
         if not emit_asset:
@@ -465,12 +597,1229 @@ class BigQueryToPostgresOperator(BaseOperator):
             return manifest[0] if len(manifest) == 1 else manifest
         raise FileNotFoundError(f'No objects matched gs://{bkt}/{out}')
 
+    def on_kill(self) -> None:
+        """Cancel the active BigQuery export job when the task is killed."""
+        if not self.cancel_on_kill:
+            return
+        active = self._active_bq_job
+        if active is None:
+            return
+        job_id, project_id, location = active
+        if not job_id:
+            return
+        hook = self._make_bq_hook(location)
+        client = hook.get_client(location=location)
+        cmn.cancel_bq_job(client, job_id, project_id, location, log=self.log)
+
+    def _make_bq_hook(self, location: str | None) -> Any:  # noqa: ANN401
+        loc_kw = {'location': location} if location is not None else {}
+        return _get_bigquery_hook_cls()(
+            gcp_conn_id=self.gcp_conn_id,
+            use_legacy_sql=False,
+            **loc_kw,
+        )
+
+    def _operation_fingerprint(self, eff_loc: str | None) -> str:
+        return compute_operation_fingerprint(
+            'bigquery_to_postgres',
+            self.gcp_conn_id,
+            self.postgres_conn_id,
+            self.source_table,
+            self.sql,
+            self.where,
+            self.destination_table,
+            self.gcs_bucket,
+            self.gcs_temp_path,
+            self.export_format,
+            self.auto_detect_json_columns,
+            self.replace,
+            self.replace_mode,
+            self.replace_writer_lock,
+            self.allow_empty_snapshot,
+            tuple(self.conflict_columns or ()),
+            self.partition_column,
+            self.delete_where,
+            self.update_where,
+            self.maximum_bytes_billed,
+            eff_loc,
+        )
+
+    def _state_metadata(self, state: _ManagedState) -> dict[str, Any]:
+        return {
+            'stage': state.stage,
+            'staging_out': state.staging_out,
+            'staging_prefix': state.staging_prefix,
+            'staging_uri': state.staging_uri,
+            'export_format': state.export_format,
+            'bq_schema_json': cmn.encode_json_str(state.bq_schema),
+            'eff_location': state.eff_loc,
+            'deadline_iso': state.deadline_iso,
+            'receipts_json': cmn.encode_gcs_receipts(state.receipts),
+            'staged_objects_json': cmn.encode_json_str(state.staged_objects),
+            'bq_job_id': state.bq_job_id,
+            'bq_project_id': state.bq_project_id,
+            'bq_generation': state.bq_generation,
+            'bq_fingerprint': state.bq_fingerprint,
+        }
+
+    def _save_transfer(
+        self,
+        store: TaskStateCheckpointStore,
+        state: _ManagedState,
+        *,
+        phase: RecoveryPhase,
+        stage: str | None = None,
+    ) -> None:
+        if stage is not None:
+            state.stage = stage
+        cmn.save_transfer_checkpoint(
+            store,
+            operation=_TRANSFER_OPERATION,
+            phase=phase,
+            job_id=state.checkpoint_job_id or state.bq_job_id or 'pending',
+            fingerprint=state.op_fingerprint,
+            phase_key=_TRANSFER_PHASE_KEY,
+            conn_id=self.gcp_conn_id,
+            project_id=state.bq_project_id,
+            location=state.eff_loc,
+            generation=state.bq_generation,
+            deadline_iso=state.deadline_iso,
+            metadata=self._state_metadata(state),
+        )
+
+    def _save_bq_checkpoint(
+        self,
+        store: TaskStateCheckpointStore,
+        *,
+        phase: RecoveryPhase,
+        job_id: str,
+        fingerprint: str,
+        project_id: str | None,
+        location: str | None,
+        generation: int,
+        deadline_iso: str | None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        cmn.save_transfer_checkpoint(
+            store,
+            operation=_BQ_EXPORT_OPERATION,
+            phase=phase,
+            job_id=job_id,
+            fingerprint=fingerprint,
+            phase_key=_BQ_EXPORT_PHASE_KEY,
+            conn_id=self.gcp_conn_id,
+            project_id=project_id,
+            location=location,
+            generation=generation,
+            deadline_iso=deadline_iso,
+            metadata=metadata,
+        )
+
+    def _mark_transfer_failed(
+        self, store: TaskStateCheckpointStore, state: _ManagedState
+    ) -> None:
+        self._save_transfer(store, state, phase='failed', stage='failed')
+
+    def _mark_bq_failed_if_active(
+        self,
+        store: TaskStateCheckpointStore,
+        *,
+        job_id: str | None,
+        fingerprint: str | None,
+        project_id: str | None,
+        location: str | None,
+        generation: int,
+        deadline_iso: str | None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        current = store.load(_BQ_EXPORT_PHASE_KEY)
+        if current is not None and current.phase in {'completed', 'failed'}:
+            return
+        eff_job = job_id or (current.job_id if current is not None else '')
+        eff_fp = fingerprint or (current.fingerprint if current is not None else '')
+        if not eff_job or not eff_fp:
+            return
+        if current is not None:
+            project_id = project_id if project_id is not None else current.project_id
+            location = location if location is not None else current.location
+            generation = generation or current.generation
+            deadline_iso = (
+                deadline_iso if deadline_iso is not None else current.deadline_iso
+            )
+            metadata = metadata if metadata is not None else dict(current.metadata)
+        self._save_bq_checkpoint(
+            store,
+            phase='failed',
+            job_id=eff_job,
+            fingerprint=eff_fp,
+            project_id=project_id,
+            location=location,
+            generation=generation,
+            deadline_iso=deadline_iso,
+            metadata=metadata,
+        )
+
+    def _current_transfer_stage(
+        self, store: TaskStateCheckpointStore, state: _ManagedState
+    ) -> str:
+        cp = store.load(_TRANSFER_PHASE_KEY)
+        if cp is not None and (
+            not state.op_fingerprint or cp.fingerprint == state.op_fingerprint
+        ):
+            stage = cp.metadata.get('stage')
+            if isinstance(stage, str):
+                return stage
+        return state.stage
+
+    def _cleanup_partial_staging(
+        self,
+        gcs_hook: Any,  # noqa: ANN401
+        state: _ManagedState,
+    ) -> None:
+        if state.receipts:
+            cmn.cleanup_gcs_owned(gcs_hook, state.bucket, state.receipts, log=self.log)
+            return
+        if not state.staging_prefix:
+            return
+        snap = cmn.snapshot_gcs_objects(gcs_hook, state.bucket, state.staging_prefix)
+        owned = {
+            name: gen
+            for name, gen in snap.items()
+            if gen is not None and not isinstance(gen, bool)
+        }
+        cmn.cleanup_gcs_owned(gcs_hook, state.bucket, owned, log=self.log)
+
+    def _complete_transfer_from_prior(
+        self, store: TaskStateCheckpointStore, prior: JobCheckpoint | None
+    ) -> None:
+        if prior is None:
+            return
+        completed_meta = {**dict(prior.metadata), 'stage': 'completed'}
+        cmn.save_transfer_checkpoint(
+            store,
+            operation=_TRANSFER_OPERATION,
+            phase='completed',
+            job_id=prior.job_id,
+            fingerprint=prior.fingerprint,
+            phase_key=_TRANSFER_PHASE_KEY,
+            conn_id=self.gcp_conn_id,
+            project_id=prior.project_id,
+            location=prior.location,
+            generation=prior.generation,
+            deadline_iso=prior.deadline_iso,
+            metadata=completed_meta,
+        )
+
+    def _deadline_from_meta(
+        self, meta: Mapping[str, Any], prior: JobCheckpoint | None
+    ) -> tuple[datetime | None, str | None]:
+        deadline_iso = _first_str(
+            _extract_str(meta, 'deadline_iso'),
+            prior.deadline_iso if prior is not None else None,
+        )
+        if deadline_iso is not None:
+            return resolve_deadline_utc(deadline_iso=deadline_iso), deadline_iso
+        timeout_s = resolve_timeout_seconds(
+            execution_timeout=getattr(self, 'execution_timeout', None),
+            job_timeout_ms=self.job_timeout_ms,
+        )
+        deadline_dt = resolve_deadline_utc(timeout_seconds=timeout_s)
+        iso = deadline_dt.isoformat() if deadline_dt is not None else None
+        return deadline_dt, iso
+
+    def _state_from_metadata(
+        self,
+        prior: JobCheckpoint,
+        meta: Mapping[str, Any],
+        *,
+        stage: str,
+        eff_loc: str | None,
+    ) -> _ManagedState:
+        out = _extract_str(meta, 'staging_out') or ''
+        prefix = _extract_str(meta, 'staging_prefix') or _execution_prefix_pattern(out)
+        fmt = _extract_str(meta, 'export_format') or self.export_format
+        schema = cmn.decode_json_dict(
+            meta.get('bq_schema_json')
+        ) or cmn.decode_json_dict(meta.get('bq_schema'))
+        receipts = cmn.decode_gcs_receipts(meta.get('receipts_json'))
+        staged = cmn.decode_json_list(meta.get('staged_objects_json')) or sorted(
+            receipts
+        )
+        deadline_dt, deadline_iso = self._deadline_from_meta(meta, prior)
+        job_id = _extract_str(meta, 'bq_job_id')
+        gen_val = meta.get('bq_generation')
+        generation = (
+            gen_val
+            if isinstance(gen_val, int) and not isinstance(gen_val, bool)
+            else prior.generation
+        )
+        return _ManagedState(
+            destination_table=self.destination_table,
+            bucket=self.gcs_bucket,
+            conn_id=self.gcp_conn_id,
+            eff_loc=_extract_str(meta, 'eff_location') or eff_loc,
+            deadline_dt=deadline_dt,
+            deadline_iso=deadline_iso,
+            staging_out=out,
+            staging_prefix=prefix,
+            staging_uri=_extract_str(meta, 'staging_uri') or '',
+            export_format=fmt,
+            bq_schema=schema,
+            receipts=receipts,
+            staged_objects=staged,
+            bq_job_id=job_id,
+            bq_project_id=_extract_str(meta, 'bq_project_id'),
+            bq_generation=generation,
+            bq_fingerprint=_extract_str(meta, 'bq_fingerprint'),
+            op_fingerprint=prior.fingerprint,
+            checkpoint_job_id=job_id or prior.job_id or 'pending',
+            stage=stage,
+        )
+
+    def _resume_pg_load_committed(
+        self,
+        store: TaskStateCheckpointStore,
+        gcs_hook: Any,  # noqa: ANN401
+        prior: JobCheckpoint,
+    ) -> str:
+        receipts = cmn.decode_gcs_receipts(prior.metadata.get('receipts_json'))
+        if self.cleanup_temp_files and receipts:
+            cmn.cleanup_gcs_owned(gcs_hook, self.gcs_bucket, receipts, log=self.log)
+        self._complete_transfer_from_prior(store, prior)
+        return self.destination_table
+
+    def _resume_export_done(
+        self,
+        context: Context,
+        store: TaskStateCheckpointStore,
+        gcs_hook: Any,  # noqa: ANN401
+        prior: JobCheckpoint,
+        meta: Mapping[str, Any],
+        eff_loc: str | None,
+    ) -> str | None:
+        state = self._state_from_metadata(
+            prior, meta, stage='bq_export_done', eff_loc=eff_loc
+        )
+        remaining = remaining_timeout(state.deadline_dt)
+        if remaining is not None and remaining.total_seconds() <= 0:
+            if self.cleanup_temp_files and state.receipts:
+                cmn.cleanup_gcs_owned(
+                    gcs_hook, self.gcs_bucket, state.receipts, log=self.log
+                )
+            self._mark_transfer_failed(store, state)
+            raise AirflowTaskTimeout(
+                f'BigQuery export job '
+                f'{state.bq_job_id or state.checkpoint_job_id} timed out.'
+            )
+        if cmn.verify_gcs_receipts(
+            gcs_hook, self.gcs_bucket, state.receipts, state.staged_objects
+        ):
+            return self._load_staged_to_postgres_and_cleanup(
+                context=context, store=store, state=state, gcs_hook=gcs_hook
+            )
+        if self.cleanup_temp_files and state.receipts:
+            cmn.cleanup_gcs_owned(
+                gcs_hook, self.gcs_bucket, state.receipts, log=self.log
+            )
+        return None
+
+    def _prepare_fresh_state(
+        self,
+        context: Context,
+        store: TaskStateCheckpointStore,
+        gcs_hook: Any,  # noqa: ANN401
+        eff_loc: str | None,
+        op_fp: str,
+        *,
+        deadline_dt: datetime | None = None,
+        deadline_iso: str | None = None,
+    ) -> _ManagedState:
+        cid, bkt = self.gcp_conn_id, self.gcs_bucket
+        if self.check_source_exists:
+            cmn.run_source_sensor(
+                'bigquery',
+                context,
+                self.task_id,
+                cid,
+                self._get_source_query(),
+                self.source_table_check_sql,
+                maximum_bytes_billed=self.maximum_bytes_billed,
+                location=eff_loc,
+            )
+        bq_schema, fmt, _, out = self._prep_export(context, location=eff_loc)
+        fmt_tok = (
+            _EXPORT_SQL_FMT[fmt] if (self.sql or self.where) else _EXTRACT_FMT[fmt]
+        )
+        uri = _validate_export_options(bkt, out, fmt_tok)
+        prefix = _execution_prefix_pattern(out)
+        pre_existing = cmn.snapshot_gcs_objects(gcs_hook, bkt, prefix)
+        if pre_existing:
+            raise ValueError(
+                f'GCS staging path gs://{bkt}/{out} already contains existing objects: '
+                f'{sorted(pre_existing)[:5]}'
+            )
+        if deadline_iso is not None:
+            resolved_dt = deadline_dt or resolve_deadline_utc(deadline_iso=deadline_iso)
+            resolved_iso = deadline_iso
+        elif deadline_dt is not None:
+            resolved_dt = deadline_dt
+            resolved_iso = deadline_dt.isoformat()
+        else:
+            timeout_s = resolve_timeout_seconds(
+                execution_timeout=getattr(self, 'execution_timeout', None),
+                job_timeout_ms=self.job_timeout_ms,
+            )
+            resolved_dt = resolve_deadline_utc(timeout_seconds=timeout_s)
+            resolved_iso = resolved_dt.isoformat() if resolved_dt is not None else None
+        state = _ManagedState(
+            destination_table=self.destination_table,
+            bucket=bkt,
+            conn_id=cid,
+            eff_loc=eff_loc,
+            deadline_dt=resolved_dt,
+            deadline_iso=resolved_iso,
+            staging_out=out,
+            staging_prefix=prefix,
+            staging_uri=uri,
+            export_format=fmt,
+            bq_schema=bq_schema,
+            op_fingerprint=op_fp,
+            checkpoint_job_id='pending',
+            stage='bq_export_pending',
+        )
+        self._save_transfer(store, state, phase='preparing')
+        return state
+
+    def _bq_export_fingerprint(self, state: _ManagedState) -> str:
+        source_spec = (
+            ('sql', self._get_source_query())
+            if (self.sql or self.where)
+            else ('table', self.source_table)
+        )
+        return compute_operation_fingerprint(
+            'bigquery_to_postgres',
+            _BQ_EXPORT_OPERATION,
+            state.conn_id,
+            state.staging_uri,
+            state.export_format,
+            state.eff_loc,
+            source_spec,
+            self.maximum_bytes_billed,
+        )
+
+    def _probe_prior_export(
+        self,
+        store: TaskStateCheckpointStore,
+        state: _ManagedState,
+    ) -> tuple[str, JobCheckpoint | None]:
+        expected_fp = state.bq_fingerprint or self._bq_export_fingerprint(state)
+        raw_bq = store.load(_BQ_EXPORT_PHASE_KEY)
+        prior_bq = (
+            raw_bq if raw_bq is not None and raw_bq.fingerprint == expected_fp else None
+        )
+        if prior_bq is not None and prior_bq.phase == 'failed':
+            return 'failed', prior_bq
+        job_id = state.bq_job_id or (
+            prior_bq.job_id if prior_bq is not None and prior_bq.job_id else None
+        )
+        if not job_id:
+            return 'not_found', prior_bq
+        project_id = state.bq_project_id or (
+            prior_bq.project_id if prior_bq is not None else None
+        )
+        loc = state.eff_loc or (prior_bq.location if prior_bq is not None else None)
+        bq_hook = self._make_bq_hook(loc)
+        client = bq_hook.get_client(location=loc)
+        adapter = cmn.BigQueryTransferJobAdapter(
+            client=client,
+            project_id=project_id,
+            location=loc,
+            submit_fn=lambda _jid: None,
+            on_submit=lambda _info: None,
+        )
+        job_state, _ = adapter.lookup(job_id, project_id, loc)
+        return job_state, prior_bq
+
+    def _refresh_expired_deadline(self, state: _ManagedState) -> None:
+        remaining = remaining_timeout(state.deadline_dt)
+        if remaining is None or remaining.total_seconds() > 0:
+            return
+        timeout_s = resolve_timeout_seconds(
+            execution_timeout=getattr(self, 'execution_timeout', None),
+            job_timeout_ms=self.job_timeout_ms,
+        )
+        state.deadline_dt = resolve_deadline_utc(timeout_seconds=timeout_s)
+        state.deadline_iso = (
+            state.deadline_dt.isoformat() if state.deadline_dt is not None else None
+        )
+
+    def _execute_managed(
+        self, context: Context, store: TaskStateCheckpointStore
+    ) -> str:
+        dst, cid = self.destination_table, self.gcp_conn_id
+        eff_loc = cmn.resolve_bq_location(cid, self.location)
+        op_fp = self._operation_fingerprint(eff_loc)
+        raw_prior = store.load(_TRANSFER_PHASE_KEY)
+        prior = (
+            raw_prior
+            if raw_prior is not None and raw_prior.fingerprint == op_fp
+            else None
+        )
+        meta = dict(prior.metadata) if prior is not None else {}
+        stage = _extract_str(meta, 'stage')
+        if stage == 'completed':
+            return dst
+        gcs_hook = cmn.get_gcs_hook_cls()(gcp_conn_id=cid)
+        if stage == 'pg_load_committed' and prior is not None:
+            return self._resume_pg_load_committed(store, gcs_hook, prior)
+        if prior is not None and stage == 'bq_export_pending':
+            state = self._state_from_metadata(
+                prior, meta, stage='bq_export_pending', eff_loc=eff_loc
+            )
+            job_state, prior_bq = self._probe_prior_export(store, state)
+            if job_state == 'failed':
+                if self.cleanup_temp_files:
+                    self._cleanup_partial_staging(gcs_hook, state)
+                if prior_bq is not None:
+                    self._mark_bq_failed_if_active(
+                        store,
+                        job_id=prior_bq.job_id,
+                        fingerprint=prior_bq.fingerprint,
+                        project_id=prior_bq.project_id,
+                        location=prior_bq.location,
+                        generation=prior_bq.generation,
+                        deadline_iso=prior_bq.deadline_iso,
+                        metadata=dict(prior_bq.metadata),
+                    )
+                self._mark_transfer_failed(store, state)
+                state = self._prepare_fresh_state(
+                    context, store, gcs_hook, eff_loc, op_fp
+                )
+            elif job_state == 'not_found':
+                self._refresh_expired_deadline(state)
+        elif prior is not None and stage == 'bq_export_done':
+            resumed = self._resume_export_done(
+                context, store, gcs_hook, prior, meta, eff_loc
+            )
+            if resumed is not None:
+                return resumed
+            state = self._prepare_fresh_state(context, store, gcs_hook, eff_loc, op_fp)
+        else:
+            state = self._prepare_fresh_state(context, store, gcs_hook, eff_loc, op_fp)
+        return self._run_export(context, store, state, gcs_hook)
+
+    def _submit_export_job(
+        self,
+        *,
+        client: Any,  # noqa: ANN401
+        uri: str,
+        fmt: str,
+        eff_loc: str | None,
+        default_project: str | None,
+        job_id: str | None,
+    ) -> Any:  # noqa: ANN401
+        if self.sql or self.where:
+            cfg_kw: dict[str, Any] = {'use_legacy_sql': False}
+            if self.maximum_bytes_billed is not None:
+                cfg_kw['maximum_bytes_billed'] = self.maximum_bytes_billed
+            if self.job_timeout_ms is not None:
+                cfg_kw['job_timeout_ms'] = self.job_timeout_ms
+            cfg = _bq().QueryJobConfig(**cfg_kw)
+            query = _build_export_data_sql(
+                uri,
+                _EXPORT_SQL_FMT[fmt],
+                self._get_source_query(),
+                include_header=(fmt == 'csv'),
+            )
+            return client.query(
+                query,
+                job_config=cfg,
+                location=eff_loc,
+                **cmn.optional_query_job_kw(client.query, job_id),
+            )
+        cfg_kw = {'destination_format': _EXTRACT_FMT[fmt]}
+        if fmt == 'csv':
+            cfg_kw['print_header'] = True
+        if self.job_timeout_ms is not None:
+            cfg_kw['job_timeout_ms'] = self.job_timeout_ms
+        cfg = _bq().ExtractJobConfig(**cfg_kw)
+        qualified = _qualify_source_table(self.source_table, default_project)
+        return client.extract_table(
+            qualified,
+            [uri],
+            job_config=cfg,
+            location=eff_loc,
+            **cmn.optional_job_id_kw(job_id),
+        )
+
+    def _apply_reconciled_checkpoint(
+        self, state: _ManagedState, cp: JobCheckpoint
+    ) -> None:
+        state.bq_job_id = cp.job_id
+        state.bq_project_id = cp.project_id
+        state.bq_generation = cp.generation
+        state.checkpoint_job_id = cp.job_id or state.checkpoint_job_id
+        self._active_bq_job = (cp.job_id, cp.project_id, cp.location)
+
+    def _apply_export_failure(
+        self,
+        store: TaskStateCheckpointStore,
+        state: _ManagedState,
+        gcs_hook: Any,  # noqa: ANN401
+        cp: JobCheckpoint,
+    ) -> None:
+        self._active_bq_job = None
+        if self.cleanup_temp_files:
+            self._cleanup_partial_staging(gcs_hook, state)
+        self._mark_bq_failed_if_active(
+            store,
+            job_id=cp.job_id,
+            fingerprint=state.bq_fingerprint or cp.fingerprint,
+            project_id=cp.project_id,
+            location=cp.location,
+            generation=cp.generation,
+            deadline_iso=cp.deadline_iso,
+            metadata=dict(cp.metadata),
+        )
+        self._mark_transfer_failed(store, state)
+
+    def _fail_reconciled_export(
+        self,
+        store: TaskStateCheckpointStore,
+        state: _ManagedState,
+        reconciled: ReconciledJob[Any],
+        gcs_hook: Any,  # noqa: ANN401
+    ) -> NoReturn:
+        cp = reconciled.checkpoint
+        self._apply_export_failure(store, state, gcs_hook, cp)
+        raise AirflowException(
+            cmn.bq_job_error_message(
+                reconciled.job, f'BigQuery export job {cp.job_id} failed'
+            )
+        )
+
+    def _defer_export(
+        self,
+        store: TaskStateCheckpointStore,
+        state: _ManagedState,
+        reconciled: ReconciledJob[Any],
+        client: Any,  # noqa: ANN401
+        default_project: str | None,
+        gcs_hook: Any,  # noqa: ANN401
+    ) -> str:
+        cp = reconciled.checkpoint
+        remaining = remaining_timeout(state.deadline_dt)
+        if remaining is not None and remaining.total_seconds() <= 0:
+            if self.cancel_on_kill:
+                cmn.cancel_bq_job(
+                    client, cp.job_id, cp.project_id, cp.location, log=self.log
+                )
+            self._apply_export_failure(store, state, gcs_hook, cp)
+            raise AirflowTaskTimeout(
+                f'BigQuery {_BQ_EXPORT_OPERATION} job {cp.job_id} timed out.'
+            )
+        trigger_project = cp.project_id or default_project or ''
+        if not trigger_project:
+            raise ValueError('BigQuery project_id is required for deferrable execution')
+        if not cp.job_id:
+            raise AirflowException(
+                f'BigQuery {_BQ_EXPORT_OPERATION} job did not return a job_id.'
+            )
+        deferred_state = {
+            'job_id': cp.job_id,
+            'project_id': trigger_project,
+            'location': cp.location or state.eff_loc,
+            'destination_table': state.destination_table,
+            'staging_out': state.staging_out,
+            'staging_prefix': state.staging_prefix,
+            'staging_uri': state.staging_uri,
+            'export_format': state.export_format,
+            'bq_schema': dict(state.bq_schema),
+            'deadline_iso': cp.deadline_iso or state.deadline_iso,
+            'op_fingerprint': state.op_fingerprint,
+            'bq_fingerprint': state.bq_fingerprint or cp.fingerprint,
+            'generation': cp.generation,
+        }
+        return self.defer(
+            trigger=build_bigquery_job_trigger(
+                conn_id=state.conn_id,
+                job_id=cp.job_id,
+                project_id=trigger_project,
+                location=cp.location,
+                poll_interval=self.poll_interval,
+                cancel_on_kill=self.cancel_on_kill,
+            ),
+            method_name='execute_complete',
+            kwargs={'deferred_state': deferred_state},
+            timeout=remaining,
+        )
+
+    def _cancel_if_active(
+        self,
+        store: TaskStateCheckpointStore,
+        *,
+        job_id: str | None,
+        project_id: str | None,
+        location: str | None,
+    ) -> None:
+        if not self.cancel_on_kill or not job_id:
+            return
+        current = store.load(_BQ_EXPORT_PHASE_KEY)
+        if current is not None and current.phase in {'completed', 'failed'}:
+            return
+        try:
+            hook = self._make_bq_hook(location)
+            client = hook.get_client(location=location)
+            cmn.cancel_bq_job(client, job_id, project_id, location, log=self.log)
+        except (
+            AirflowException,
+            OSError,
+            RuntimeError,
+            LookupError,
+            ValueError,
+            *optional_exception_types(
+                ('google.api_core.exceptions', 'GoogleAPICallError'),
+                ('google.cloud.exceptions', 'GoogleCloudError'),
+            ),
+        ) as exc:
+            self.log.warning(
+                'Failed to cancel BigQuery export job %s during failure cleanup: %s',
+                job_id,
+                exc,
+            )
+
+    def _handle_managed_failure(
+        self,
+        store: TaskStateCheckpointStore,
+        state: _ManagedState,
+        gcs_hook: Any,  # noqa: ANN401
+    ) -> None:
+        active = self._active_bq_job
+        self._active_bq_job = None
+        if state.stage in {'completed', 'pg_load_committed', 'failed'}:
+            return
+        if self._current_transfer_stage(store, state) in {
+            'completed',
+            'pg_load_committed',
+            'failed',
+        }:
+            return
+        job_id = state.bq_job_id or (active[0] if active is not None else None)
+        project_id = (
+            state.bq_project_id
+            if state.bq_project_id is not None
+            else (active[1] if active is not None else None)
+        )
+        location = (
+            active[2] if active is not None and active[2] is not None else state.eff_loc
+        )
+        self._cancel_if_active(
+            store, job_id=job_id, project_id=project_id, location=location
+        )
+        if self.cleanup_temp_files:
+            self._cleanup_partial_staging(gcs_hook, state)
+        self._mark_bq_failed_if_active(
+            store,
+            job_id=job_id,
+            fingerprint=state.bq_fingerprint or '',
+            project_id=project_id,
+            location=location,
+            generation=state.bq_generation,
+            deadline_iso=state.deadline_iso,
+        )
+        self._mark_transfer_failed(store, state)
+
+    def _run_export(
+        self,
+        context: Context,
+        store: TaskStateCheckpointStore,
+        state: _ManagedState,
+        gcs_hook: Any,  # noqa: ANN401
+    ) -> str:
+        bq_hook = self._make_bq_hook(state.eff_loc)
+        client = bq_hook.get_client(location=state.eff_loc)
+        default_project = getattr(client, 'project', None) or getattr(
+            bq_hook, 'project_id', None
+        )
+        bq_fp = self._bq_export_fingerprint(state)
+        state.bq_fingerprint = bq_fp
+        request = ReconciliationRequest(
+            store=store,
+            identity=(
+                extract_task_identity(context, fallback_task_id=self.task_id)
+                if store.is_active
+                else None
+            ),
+            backend='bigquery',
+            operation=_BQ_EXPORT_OPERATION,
+            fingerprint=bq_fp,
+            phase_key=_BQ_EXPORT_PHASE_KEY,
+            conn_id=state.conn_id,
+            project_id=default_project,
+            location=state.eff_loc,
+            deadline_iso=state.deadline_iso,
+            target_phase='deferred' if self.deferrable else 'submitted',
+        )
+
+        def _on_submit(info: tuple[str, str | None, str | None]) -> None:
+            self._active_bq_job = info
+
+        adapter = cmn.BigQueryTransferJobAdapter(
+            client=client,
+            project_id=default_project,
+            location=state.eff_loc,
+            submit_fn=lambda job_id: self._submit_export_job(
+                client=client,
+                uri=state.staging_uri,
+                fmt=state.export_format,
+                eff_loc=state.eff_loc,
+                default_project=default_project,
+                job_id=job_id,
+            ),
+            on_submit=_on_submit,
+        )
+        try:
+            reconciled = reconcile_external_job(request, adapter)
+            cp = reconciled.checkpoint
+            self._apply_reconciled_checkpoint(state, cp)
+            self._save_transfer(
+                store,
+                state,
+                phase=(
+                    'deferred'
+                    if (self.deferrable and reconciled.state == 'active')
+                    else 'submitted'
+                ),
+            )
+            if reconciled.state == 'failed':
+                self._fail_reconciled_export(store, state, reconciled, gcs_hook)
+            if self.deferrable and reconciled.state == 'active':
+                return self._defer_export(
+                    store, state, reconciled, client, default_project, gcs_hook
+                )
+            cmn.wait_for_bq_job(
+                reconciled.job,
+                operation=_BQ_EXPORT_OPERATION,
+                job_id=cp.job_id,
+                deadline_dt=state.deadline_dt,
+                cancel_on_kill=self.cancel_on_kill,
+                client=client,
+                project_id=cp.project_id,
+                location=cp.location,
+                log=self.log,
+            )
+            self._save_bq_checkpoint(
+                store,
+                phase='completed',
+                job_id=cp.job_id,
+                fingerprint=bq_fp,
+                project_id=cp.project_id,
+                location=cp.location,
+                generation=cp.generation,
+                deadline_iso=cp.deadline_iso,
+                metadata=dict(cp.metadata),
+            )
+            result = self._after_bq_export_succeeded(
+                context=context,
+                store=store,
+                state=state,
+                gcs_hook=gcs_hook,
+            )
+        except TaskDeferred:
+            raise
+        except Exception:
+            self._handle_managed_failure(store, state, gcs_hook)
+            raise
+        return result
+
+    def _after_bq_export_succeeded(
+        self,
+        *,
+        context: Context,
+        store: TaskStateCheckpointStore,
+        state: _ManagedState,
+        gcs_hook: Any,  # noqa: ANN401
+    ) -> str:
+        self._active_bq_job = None
+        post_objects = cmn.snapshot_gcs_objects(
+            gcs_hook, state.bucket, state.staging_out
+        )
+        if not post_objects:
+            raise FileNotFoundError(
+                f'No objects matched gs://{state.bucket}/{state.staging_out}'
+            )
+        state.staged_objects = sorted(post_objects)
+        state.receipts = {
+            key: value
+            for key, value in post_objects.items()
+            if value is not None
+            and not isinstance(value, bool)
+            and isinstance(value, (int, str))
+        }
+        self._save_transfer(store, state, phase='polling', stage='bq_export_done')
+        return self._load_staged_to_postgres_and_cleanup(
+            context=context, store=store, state=state, gcs_hook=gcs_hook
+        )
+
+    def _load_staged_to_postgres_and_cleanup(
+        self,
+        *,
+        context: Context,
+        store: TaskStateCheckpointStore,
+        state: _ManagedState,
+        gcs_hook: Any,  # noqa: ANN401
+    ) -> str:
+        dst, bkt = state.destination_table, state.bucket
+        if not state.staged_objects and state.receipts:
+            state.staged_objects = sorted(state.receipts)
+        remaining = remaining_timeout(state.deadline_dt)
+        if remaining is not None and remaining.total_seconds() <= 0:
+            if self.cleanup_temp_files and state.receipts:
+                cmn.cleanup_gcs_owned(gcs_hook, bkt, state.receipts, log=self.log)
+            self._mark_transfer_failed(store, state)
+            raise AirflowTaskTimeout(
+                f'BigQuery to Postgres transfer to {dst} timed out.'
+            )
+        if not state.staged_objects:
+            raise FileNotFoundError(
+                f'No objects matched gs://{bkt}/{state.staging_out}'
+            )
+        load_obj: str | list[str] = (
+            state.staged_objects[0]
+            if len(state.staged_objects) == 1
+            else list(state.staged_objects)
+        )
+        try:
+            GCSToPostgresOperator(
+                target_table_name=dst,
+                bucket_name=bkt,
+                object_name=load_obj,
+                **self._load_kwargs(state.bq_schema),
+            ).execute(context)
+        except Exception:
+            if self.cleanup_temp_files and state.receipts:
+                cmn.cleanup_gcs_owned(gcs_hook, bkt, state.receipts, log=self.log)
+            self._mark_transfer_failed(store, state)
+            raise
+        state.stage = 'pg_load_committed'
+        self._save_transfer(store, state, phase='polling', stage='pg_load_committed')
+        if self.cleanup_temp_files:
+            cmn.cleanup_gcs_owned(gcs_hook, bkt, state.receipts, log=self.log)
+        self._save_transfer(store, state, phase='completed', stage='completed')
+        return dst
+
+    def _resolve_deferred_state(
+        self,
+        prior_tr: JobCheckpoint | None,
+        prior_bq: JobCheckpoint | None,
+        event: Mapping[str, Any] | None,
+        deferred_state: Mapping[str, Any] | None,
+    ) -> _ManagedState:
+        event_map = event if isinstance(event, Mapping) else None
+        ds_map = deferred_state if isinstance(deferred_state, Mapping) else None
+        meta: Mapping[str, Any] = prior_tr.metadata if prior_tr is not None else {}
+        job_id = (
+            _first_str(
+                _extract_str(event_map, 'job_id'),
+                _extract_str(ds_map, 'job_id'),
+                _extract_str(meta, 'bq_job_id'),
+                prior_bq.job_id if prior_bq is not None else None,
+                prior_tr.job_id
+                if prior_tr is not None and prior_tr.job_id != 'pending'
+                else None,
+            )
+            or ''
+        )
+        project_id = _first_str(
+            _extract_str(event_map, 'project_id'),
+            _extract_str(ds_map, 'project_id'),
+            _extract_str(meta, 'bq_project_id'),
+            prior_bq.project_id if prior_bq is not None else None,
+        )
+        location = _first_str(
+            _extract_str(event_map, 'location'),
+            _extract_str(ds_map, 'location'),
+            _extract_str(meta, 'eff_location'),
+            prior_bq.location if prior_bq is not None else None,
+            self.location,
+        )
+        out = (
+            _first_str(
+                _extract_str(ds_map, 'staging_out'),
+                _extract_str(meta, 'staging_out'),
+            )
+            or ''
+        )
+        prefix = _first_str(
+            _extract_str(ds_map, 'staging_prefix'),
+            _extract_str(meta, 'staging_prefix'),
+        ) or _execution_prefix_pattern(out)
+        uri = (
+            _first_str(
+                _extract_str(ds_map, 'staging_uri'),
+                _extract_str(meta, 'staging_uri'),
+            )
+            or ''
+        )
+        fmt = (
+            _first_str(
+                _extract_str(ds_map, 'export_format'),
+                _extract_str(meta, 'export_format'),
+            )
+            or self.export_format
+        )
+        schema = (
+            cmn.decode_json_dict(ds_map.get('bq_schema'))
+            if ds_map is not None and ds_map.get('bq_schema') is not None
+            else {}
+        )
+        if not schema:
+            schema = cmn.decode_json_dict(
+                meta.get('bq_schema_json')
+            ) or cmn.decode_json_dict(meta.get('bq_schema'))
+        receipts = cmn.decode_gcs_receipts(meta.get('receipts_json'))
+        staged = cmn.decode_json_list(meta.get('staged_objects_json')) or sorted(
+            receipts
+        )
+        deadline_iso = _first_str(
+            _extract_str(ds_map, 'deadline_iso'),
+            _extract_str(meta, 'deadline_iso'),
+            prior_tr.deadline_iso if prior_tr is not None else None,
+            prior_bq.deadline_iso if prior_bq is not None else None,
+        )
+        deadline_dt = (
+            resolve_deadline_utc(deadline_iso=deadline_iso)
+            if deadline_iso is not None
+            else None
+        )
+        gen_default = 0
+        if prior_bq is not None:
+            gen_default = prior_bq.generation
+        elif prior_tr is not None:
+            gen_default = prior_tr.generation
+        dst = _extract_str(ds_map, 'destination_table') or self.destination_table
+        return _ManagedState(
+            destination_table=dst,
+            bucket=self.gcs_bucket,
+            conn_id=self.gcp_conn_id,
+            eff_loc=location,
+            deadline_dt=deadline_dt,
+            deadline_iso=deadline_iso,
+            staging_out=out,
+            staging_prefix=prefix,
+            staging_uri=uri,
+            export_format=fmt,
+            bq_schema=schema,
+            receipts=receipts,
+            staged_objects=staged,
+            bq_job_id=job_id or None,
+            bq_project_id=project_id,
+            bq_generation=_extract_int(
+                ds_map,
+                'generation',
+                default=gen_default,
+            ),
+            bq_fingerprint=_first_str(
+                _extract_str(ds_map, 'bq_fingerprint'),
+                prior_bq.fingerprint if prior_bq is not None else None,
+            ),
+            op_fingerprint=_first_str(
+                _extract_str(ds_map, 'op_fingerprint'),
+                prior_tr.fingerprint if prior_tr is not None else None,
+            )
+            or '',
+            checkpoint_job_id=job_id
+            or (prior_tr.job_id if prior_tr is not None else 'pending'),
+            stage=_extract_str(meta, 'stage') or 'bq_export_pending',
+        )
+
+    def _validate_deferred_event(
+        self, event: Mapping[str, Any] | None, state: _ManagedState
+    ) -> None:
+        if not isinstance(event, Mapping) or not event:
+            raise AirflowException('BigQuery trigger returned no event.')
+        if event.get('status') == 'error':
+            raise AirflowException(str(event.get('message', 'BigQuery trigger failed')))
+        if not state.bq_job_id:
+            raise AirflowException('BigQuery trigger event is missing job_id.')
+
+    def _check_deadline_and_cancel(
+        self,
+        state: _ManagedState,
+        client: Any,  # noqa: ANN401
+    ) -> None:
+        remaining = remaining_timeout(state.deadline_dt)
+        if remaining is None or remaining.total_seconds() > 0:
+            return
+        if self.cancel_on_kill and state.bq_job_id:
+            cmn.cancel_bq_job(
+                client,
+                state.bq_job_id,
+                state.bq_project_id,
+                state.eff_loc,
+                log=self.log,
+            )
+        raise AirflowTaskTimeout(
+            f'BigQuery {_BQ_EXPORT_OPERATION} job {state.bq_job_id or ""} timed out.'
+        )
+
+    def _handle_complete_failure(
+        self,
+        *,
+        store: TaskStateCheckpointStore,
+        state: _ManagedState,
+        gcs_hook: Any,  # noqa: ANN401
+        prior_bq: JobCheckpoint | None,
+    ) -> None:
+        self._active_bq_job = None
+        if state.stage in {'completed', 'pg_load_committed', 'failed'}:
+            return
+        if self._current_transfer_stage(store, state) in {
+            'completed',
+            'pg_load_committed',
+            'failed',
+        }:
+            return
+        self._cancel_if_active(
+            store,
+            job_id=state.bq_job_id,
+            project_id=state.bq_project_id,
+            location=state.eff_loc,
+        )
+        if self.cleanup_temp_files:
+            self._cleanup_partial_staging(gcs_hook, state)
+        self._mark_bq_failed_if_active(
+            store,
+            job_id=state.bq_job_id,
+            fingerprint=state.bq_fingerprint or '',
+            project_id=state.bq_project_id,
+            location=state.eff_loc,
+            generation=state.bq_generation,
+            deadline_iso=state.deadline_iso,
+            metadata=(dict(prior_bq.metadata) if prior_bq is not None else None),
+        )
+        self._mark_transfer_failed(store, state)
+
+    def execute_complete(
+        self,
+        context: Context,
+        event: dict[str, Any] | None = None,
+        *,
+        deferred_state: dict[str, Any] | None = None,
+    ) -> str:
+        """Finalize a deferred BigQuery export transfer on a fresh worker."""
+        store = TaskStateCheckpointStore(context, durable=self.durable)
+        ds_map = deferred_state if isinstance(deferred_state, Mapping) else None
+        ds_op_fp = _extract_str(ds_map, 'op_fingerprint')
+        ds_bq_fp = _extract_str(ds_map, 'bq_fingerprint')
+        raw_tr = store.load(_TRANSFER_PHASE_KEY)
+        prior_tr = (
+            None
+            if (raw_tr is not None and ds_op_fp and raw_tr.fingerprint != ds_op_fp)
+            else raw_tr
+        )
+        raw_bq = store.load(_BQ_EXPORT_PHASE_KEY)
+        prior_bq = (
+            None
+            if (raw_bq is not None and ds_bq_fp and raw_bq.fingerprint != ds_bq_fp)
+            else raw_bq
+        )
+        state = self._resolve_deferred_state(prior_tr, prior_bq, event, deferred_state)
+        meta = prior_tr.metadata if prior_tr is not None else {}
+        stage = _extract_str(meta, 'stage')
+        dst = state.destination_table
+        if stage == 'completed':
+            return dst
+        gcs_hook = cmn.get_gcs_hook_cls()(gcp_conn_id=self.gcp_conn_id)
+        if stage == 'pg_load_committed':
+            if self.cleanup_temp_files and state.receipts:
+                cmn.cleanup_gcs_owned(
+                    gcs_hook, self.gcs_bucket, state.receipts, log=self.log
+                )
+            self._complete_transfer_from_prior(store, prior_tr)
+            return dst
+        try:
+            if stage == 'bq_export_done' and cmn.verify_gcs_receipts(
+                gcs_hook, self.gcs_bucket, state.receipts, state.staged_objects
+            ):
+                return self._load_staged_to_postgres_and_cleanup(
+                    context=context, store=store, state=state, gcs_hook=gcs_hook
+                )
+            self._validate_deferred_event(event, state)
+            bq_hook = self._make_bq_hook(state.eff_loc)
+            eff_loc = (
+                state.eff_loc
+                if state.eff_loc is not None
+                else getattr(bq_hook, 'location', None)
+            )
+            state.eff_loc = eff_loc
+            client = bq_hook.get_client(location=eff_loc)
+            job = client.get_job(
+                state.bq_job_id or '',
+                project=state.bq_project_id,
+                location=eff_loc,
+            )
+            self._active_bq_job = (state.bq_job_id or '', state.bq_project_id, eff_loc)
+            job_state = cmn.classify_bq_job_state(job)
+            if job_state == 'failed':
+                cmn.raise_if_bq_job_error(
+                    job, _BQ_EXPORT_OPERATION, state.bq_job_id or ''
+                )
+            elif job_state == 'active':
+                self._check_deadline_and_cancel(state, client)
+                cmn.wait_for_bq_job(
+                    job,
+                    operation=_BQ_EXPORT_OPERATION,
+                    job_id=state.bq_job_id or '',
+                    deadline_dt=state.deadline_dt,
+                    cancel_on_kill=self.cancel_on_kill,
+                    client=client,
+                    project_id=state.bq_project_id,
+                    location=eff_loc,
+                    log=self.log,
+                )
+            else:
+                cmn.raise_if_bq_job_error(
+                    job, _BQ_EXPORT_OPERATION, state.bq_job_id or ''
+                )
+            self._save_bq_checkpoint(
+                store,
+                phase='completed',
+                job_id=state.bq_job_id or '',
+                fingerprint=state.bq_fingerprint or '',
+                project_id=state.bq_project_id,
+                location=eff_loc,
+                generation=state.bq_generation,
+                deadline_iso=state.deadline_iso,
+                metadata=dict(prior_bq.metadata) if prior_bq is not None else None,
+            )
+            return self._after_bq_export_succeeded(
+                context=context, store=store, state=state, gcs_hook=gcs_hook
+            )
+        except TaskDeferred:
+            raise
+        except Exception:
+            self._handle_complete_failure(
+                store=store,
+                state=state,
+                gcs_hook=gcs_hook,
+                prior_bq=prior_bq,
+            )
+            raise
+
     def execute(self, context: Context) -> str:
         """Execute BigQuery-to-PostgreSQL transfer via GCS staging."""
-        dst, bkt, cid = self.destination_table, self.gcs_bucket, self.gcp_conn_id
+        dst = self.destination_table
         if self._dry_run:
             self.log.info('[DRY RUN] BQ -> %s', dst)
             return dst
+        store = TaskStateCheckpointStore(context, durable=self.durable)
+        if not self.deferrable and not store.is_active and self.job_timeout_ms is None:
+            return self._execute_legacy_sync(context)
+        return self._execute_managed(context, store)
+
+    def _execute_legacy_sync(self, context: Context) -> str:
+        dst, bkt, cid = self.destination_table, self.gcs_bucket, self.gcp_conn_id
         eff_loc = cmn.resolve_bq_location(cid, self.location)
         if self.check_source_exists:
             cmn.run_source_sensor(

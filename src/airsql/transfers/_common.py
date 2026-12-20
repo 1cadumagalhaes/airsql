@@ -4,22 +4,28 @@ from __future__ import annotations
 
 import fnmatch
 import importlib
+import inspect
+import json
 import logging
+import math
 import re
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from airflow.sdk import Asset
-from airflow.sdk.exceptions import AirflowException
+from airflow.sdk.exceptions import AirflowException, AirflowTaskTimeout
 
 from airsql._extras import optional_exception_types, require_attr, require_module
+from airsql._recovery import JobCheckpoint, remaining_timeout
 from airsql.table import build_asset_uri
 from airsql.transfers._predicates import lookback_where
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Sequence
+    from datetime import datetime
     from types import ModuleType
     from typing import LiteralString
 
@@ -28,6 +34,13 @@ if TYPE_CHECKING:
     from airflow.providers.postgres.hooks.postgres import PostgresHook
     from airflow.sdk import Context
     from psycopg import sql
+
+    from airsql._recovery import (
+        CheckpointPrimitive,
+        ExternalJobState,
+        RecoveryPhase,
+        TaskStateCheckpointStore,
+    )
 else:
     BigQueryHook: Any = None
     GCSHook: Any = None
@@ -589,21 +602,374 @@ def run_source_sensor(
     cls(task_id=f'{tid}_source_check', conn_id=cid, sql=q, **kw).execute(ctx)
 
 
+def validate_deferral_options(
+    *, poll_interval: float, job_timeout_ms: int | None
+) -> None:
+    if (
+        isinstance(poll_interval, bool)
+        or not isinstance(poll_interval, (int, float))
+        or not math.isfinite(poll_interval)
+        or poll_interval <= 0
+    ):
+        raise ValueError('poll_interval must be a positive finite number')
+    if job_timeout_ms is not None and (
+        isinstance(job_timeout_ms, bool)
+        or not isinstance(job_timeout_ms, int)
+        or job_timeout_ms <= 0
+    ):
+        raise ValueError('job_timeout_ms must be a positive integer')
+
+
+def optional_job_id_kw(job_id: str | None) -> dict[str, str]:
+    return {'job_id': job_id} if job_id is not None else {}
+
+
+def optional_query_job_kw(
+    query_fn: Callable[..., Any], job_id: str | None
+) -> dict[str, Any]:
+    if job_id is None:
+        return {}
+    kwargs: dict[str, Any] = {'job_id': job_id}
+    try:
+        params = inspect.signature(query_fn).parameters
+    except (TypeError, ValueError):
+        return kwargs
+    if 'job_retry' in params:
+        kwargs['job_retry'] = None
+    return kwargs
+
+
+def classify_bq_job_state(job: Any) -> ExternalJobState:  # noqa: ANN401
+    state = getattr(job, 'state', None)
+    if isinstance(state, str):
+        upper = state.upper()
+        if upper in {'PENDING', 'RUNNING'}:
+            return 'active'
+        if upper == 'DONE':
+            return 'failed' if getattr(job, 'error_result', None) else 'succeeded'
+    running = getattr(job, 'running', None)
+    if callable(running) and running():
+        return 'active'
+    if getattr(job, 'error_result', None):
+        return 'failed'
+    return 'succeeded'
+
+
+def extract_bq_job_id(job: Any, fallback: str | None) -> str:  # noqa: ANN401
+    raw = getattr(job, 'job_id', None)
+    if isinstance(raw, str) and raw:
+        return raw
+    return fallback or ''
+
+
+def bq_job_error_message(job: Any, default: str) -> str:  # noqa: ANN401
+    err = getattr(job, 'error_result', None)
+    if isinstance(err, Mapping):
+        msg = err.get('message')
+        if msg:
+            return str(msg)
+    return f'{default}: {err}' if err else default
+
+
+def raise_if_bq_job_error(job: Any, operation: str, job_id: str) -> None:  # noqa: ANN401
+    if getattr(job, 'error_result', None):
+        raise AirflowException(
+            bq_job_error_message(job, f'BigQuery {operation} job {job_id} failed')
+        )
+
+
+def cancel_bq_job(
+    client: Any,  # noqa: ANN401
+    job_id: str,
+    project_id: str | None,
+    location: str | None,
+    *,
+    log: LoggerLike | None = None,
+) -> None:
+    cancel_job = getattr(client, 'cancel_job', None)
+    if not callable(cancel_job):
+        return
+    lg: LoggerLike = log or _logger
+    try:
+        cancel_job(job_id, project=project_id, location=location)
+    except optional_exception_types(('google.api_core.exceptions', 'NotFound')):
+        lg.info(
+            'BigQuery job %s was already gone during cancel (project=%s, location=%s)',
+            job_id,
+            project_id,
+            location,
+        )
+        return
+    lg.info(
+        'Cancelled BigQuery job %s (project=%s, location=%s)',
+        job_id,
+        project_id,
+        location,
+    )
+
+
+def _bq_api_exceptions() -> tuple[type[Exception], type[Exception]]:
+    mod = require_module(
+        'google.api_core.exceptions',
+        extra='bigquery',
+        package='google-api-core',
+        feature='BigQuery transfers',
+    )
+    return mod.Conflict, mod.NotFound
+
+
+class BigQueryTransferJobAdapter:
+    """ExternalJobAdapter implementation for BigQuery export jobs."""
+
+    __slots__ = ('_client', '_location', '_on_submit', '_project_id', '_submit_fn')
+
+    def __init__(
+        self,
+        *,
+        client: Any,  # noqa: ANN401
+        project_id: str | None,
+        location: str | None,
+        submit_fn: Callable[[str | None], Any],
+        on_submit: Callable[[tuple[str, str | None, str | None]], None],
+    ) -> None:
+        self._client = client
+        self._project_id = project_id
+        self._location = location
+        self._submit_fn = submit_fn
+        self._on_submit = on_submit
+
+    def lookup(
+        self,
+        job_id: str,
+        project_id: str | None,
+        location: str | None,
+    ) -> tuple[ExternalJobState, Any | None]:
+        get_job = getattr(self._client, 'get_job', None)
+        if not callable(get_job):
+            return ('not_found', None)
+        _, not_found_cls = _bq_api_exceptions()
+        try:
+            job = get_job(job_id, project=project_id, location=location)
+        except not_found_cls:
+            return ('not_found', None)
+        if job is None:
+            return ('not_found', None)
+        return (classify_bq_job_state(job), job)
+
+    def submit(
+        self,
+        job_id: str | None,
+    ) -> tuple[str, Any, str | None, str | None]:
+        job = self._submit_fn(job_id)
+        returned_job_id = extract_bq_job_id(job, job_id)
+        job_project = getattr(job, 'project', None)
+        resolved_project = (
+            job_project
+            if isinstance(job_project, str) and job_project
+            else self._project_id
+        )
+        job_location = getattr(job, 'location', None)
+        resolved_location = (
+            job_location
+            if isinstance(job_location, str) and job_location
+            else self._location
+        )
+        self._on_submit((returned_job_id, resolved_project, resolved_location))
+        return (returned_job_id, job, resolved_project, resolved_location)
+
+    def extract_state(self, job: Any) -> ExternalJobState:  # noqa: ANN401
+        return classify_bq_job_state(job)
+
+    def is_conflict(self, exc: Exception) -> bool:
+        conflict_cls, _ = _bq_api_exceptions()
+        return isinstance(exc, conflict_cls)
+
+
+def wait_for_bq_job(
+    job: Any,  # noqa: ANN401
+    *,
+    operation: str,
+    job_id: str,
+    deadline_dt: datetime | None,
+    cancel_on_kill: bool,
+    client: Any,  # noqa: ANN401
+    project_id: str | None,
+    location: str | None,
+    log: LoggerLike | None = None,
+    default_timeout: float | None = None,
+) -> None:
+    lg: LoggerLike = log or _logger
+    raise_if_bq_job_error(job, operation, job_id)
+    if classify_bq_job_state(job) == 'succeeded':
+        return
+    remaining = remaining_timeout(deadline_dt)
+    if remaining is not None and remaining.total_seconds() <= 0:
+        if cancel_on_kill:
+            cancel_bq_job(client, job_id, project_id, location, log=lg)
+        raise AirflowTaskTimeout(f'BigQuery {operation} job {job_id} timed out.')
+    timeout_s = remaining.total_seconds() if remaining is not None else default_timeout
+    try:
+        if timeout_s is not None:
+            job.result(timeout=timeout_s)
+        else:
+            job.result()
+    except TimeoutError as exc:
+        if cancel_on_kill:
+            cancel_bq_job(client, job_id, project_id, location, log=lg)
+        raise AirflowTaskTimeout(
+            f'BigQuery {operation} job {job_id} timed out.'
+        ) from exc
+    raise_if_bq_job_error(job, operation, job_id)
+
+
+def encode_gcs_receipts(receipts: Mapping[str, object]) -> str:
+    filtered = {
+        k: v
+        for k, v in receipts.items()
+        if isinstance(k, str)
+        and k
+        and v is not None
+        and not isinstance(v, bool)
+        and isinstance(v, (int, str))
+    }
+    return json.dumps(filtered, sort_keys=True, separators=(',', ':'))
+
+
+def decode_gcs_receipts(raw: object) -> dict[str, int | str]:
+    if raw is None:
+        return {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return {}
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        key: value
+        for key, value in raw.items()
+        if isinstance(key, str)
+        and key
+        and not isinstance(value, bool)
+        and isinstance(value, (int, str))
+    }
+
+
+def encode_json_str(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(',', ':'))
+
+
+def decode_json_dict(raw: object) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return {}
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        key: value
+        for key, value in raw.items()
+        if isinstance(key, str) and isinstance(value, str)
+    }
+
+
+def decode_json_list(raw: object) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return []
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [item for item in raw if isinstance(item, str) and item]
+
+
+def verify_gcs_receipts(
+    hook: GCSHook,
+    bucket: str,
+    receipts: Mapping[str, int | str],
+    staged_objects: Sequence[str] = (),
+) -> bool:
+    if receipts:
+        get_conn = getattr(hook, 'get_conn', None)
+        if not callable(get_conn):
+            return False
+        bucket_obj = get_conn().bucket(bucket)
+        for name, expected_gen in receipts.items():
+            blob = bucket_obj.get_blob(name)
+            if blob is None or getattr(blob, 'generation', None) != expected_gen:
+                return False
+        return True
+    if staged_objects:
+        return all(gcs_object_exists(hook, bucket, name) for name in staged_objects)
+    return False
+
+
+def save_transfer_checkpoint(
+    store: TaskStateCheckpointStore,
+    *,
+    operation: str,
+    phase: RecoveryPhase,
+    job_id: str,
+    fingerprint: str,
+    phase_key: str,
+    conn_id: str,
+    project_id: str | None = None,
+    location: str | None = None,
+    generation: int = 0,
+    deadline_iso: str | None = None,
+    metadata: Mapping[str, CheckpointPrimitive] | None = None,
+) -> None:
+    if not store.is_active or not job_id or not fingerprint:
+        return
+    store.save(
+        JobCheckpoint(
+            backend='bigquery',
+            operation=operation,
+            phase=phase,
+            job_id=job_id,
+            fingerprint=fingerprint,
+            phase_key=phase_key,
+            project_id=project_id,
+            location=location,
+            conn_id=conn_id,
+            generation=generation,
+            deadline_iso=deadline_iso,
+            metadata=dict(metadata) if metadata is not None else {},
+        )
+    )
+
+
 __all__ = [
     'BQ_TO_PG_TYPE_MAP',
     'JSON_COLUMN_TYPES',
     'PG_TO_BQ_TYPE_MAP',
     'POSTGRES_IDENTIFIER_MAX_LENGTH',
     'SUPPORTED_FORMATS',
+    'BigQueryTransferJobAdapter',
     'LoggerLike',
     'PgColumnSpec',
+    'bq_job_error_message',
     'build_attempt_temp_path',
     'build_bq_schema',
     'build_pg_source_sql',
+    'cancel_bq_job',
+    'classify_bq_job_state',
     'cleanup_gcs_owned',
     'cleanup_gcs_prefix',
+    'decode_gcs_receipts',
+    'decode_json_dict',
+    'decode_json_list',
     'detect_file_format',
+    'encode_gcs_receipts',
+    'encode_json_str',
     'ensure_bq_dataset',
+    'extract_bq_job_id',
     'gcs_asset',
     'gcs_object_exists',
     'get_bigquery_hook_cls',
@@ -613,17 +979,24 @@ __all__ = [
     'inspect_bigquery_schema',
     'inspect_pg_columns',
     'lookback_where',
+    'optional_job_id_kw',
+    'optional_query_job_kw',
     'owned_gcs_objects',
     'parse_pg_table',
     'quote_bq_table',
     'quote_pg_table',
+    'raise_if_bq_job_error',
     'raw_sql',
     'resolve_bq_location',
     'resolve_gcs_objects',
     'run_source_sensor',
     'sanitize_gcs_segment',
+    'save_transfer_checkpoint',
     'snapshot_gcs_objects',
     'split_bq_table',
     'table_asset',
+    'validate_deferral_options',
     'validate_source',
+    'verify_gcs_receipts',
+    'wait_for_bq_job',
 ]

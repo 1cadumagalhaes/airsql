@@ -48,6 +48,7 @@ export = PostgresToGCSOperator(
 | `normalize_types` | `bool` | No | Normalize `timestamp`, `numeric`, and `json`/`jsonb` types in generated schema (default: `False`) |
 | `emit_asset` | `bool` | No | Emit Airflow Asset `inlets`/`outlets` (default: `True`) |
 | `dry_run` | `bool` | No | Simulate without writing (default: `False`) |
+| `create_only` | `bool` | No | Create GCS objects with generation-match `if_generation_match=0` instead of overwriting existing objects (default: `False`) |
 
 *Provide either `sql` or `source_table`.
 
@@ -155,6 +156,10 @@ export = PostgresToGCSOperator(
 2. Streams results to GCS in chunks via PostgreSQL `COPY` (`csv` or `jsonl`)
 3. Generates BigQuery-compatible schema (optional)
 4. Cleans up temporary files
+
+## Staging and Generation-Bound Cleanup
+
+`PostgresToGCSOperator` remains synchronous streaming for active PostgreSQL `COPY` I/O and is not deferrable. Set `create_only=True` to create objects with generation-match `if_generation_match=0`, failing instead of overwriting an existing object; `PostgresToBigQueryOperator` enables this when staging composite transfers. After execution, `last_uploaded_objects` records each uploaded object name and its GCS generation so composite outer operators can perform generation-bound cleanup.
 
 ## Format Selection
 

@@ -59,6 +59,11 @@ transfer = BigQueryToPostgresOperator(
 | `cleanup_temp_files` | `bool` | Não | Limpar arquivos temporários do GCS (padrão: `True`) |
 | `emit_asset` | `bool` | Não | Emitir `inlets`/`outlets` de `Asset` do Airflow (padrão: `True`) |
 | `dry_run` | `bool` | Não | Simular sem gravar (padrão: `False`) |
+| `deferrable` | `bool` | Não | Liberar o slot do worker usando `BigQueryInsertJobTrigger` (padrão: `False`) |
+| `durable` | `bool` | Não | Habilitar checkpoints no `task_state_store` do Airflow 3.3+ e reconciliação determinística de jobs (padrão: `True`) |
+| `poll_interval` | `float` | Não | Intervalo de polling do trigger em segundos quando `deferrable=True` (padrão: `4.0`) |
+| `cancel_on_kill` | `bool` | Não | Cancelar o job de exportação ativo no BigQuery ao encerrar a task ou atingir timeout (padrão: `True`) |
+| `job_timeout_ms` | `int \| None` | Não | Timeout do job de exportação no BigQuery em milissegundos (padrão: `None`) |
 
 *Informe `source_project_dataset_table` ou `sql`.
 
@@ -239,6 +244,31 @@ transfer = BigQueryToPostgresOperator(
 5. Limpa os arquivos temporários do GCS
 
 Toda execução é isolada sob um prefixo único `run_{nonce}` e exportada com `overwrite=false` — inclusive quando `gcs_temp_path` é fornecido explicitamente — evitando que execuções concorrentes compartilhem ou sobrescrevam arquivos de staging.
+
+## Execução Deferrable, Checkpoints e Proteção de Staging
+
+O `BigQueryToPostgresOperator` pode liberar o worker do Airflow enquanto o job de exportação do BigQuery executa remotamente. O operador externo controla o envio do job, a espera, o defer (`BigQueryInsertJobTrigger` via `execute_complete`), a validação, o cancelamento (`on_kill`) e a limpeza do GCS vinculada à geração do objeto.
+
+- **Checkpoints**: checkpoints de fase contendo apenas primitivos são persistidos nas chaves de fase `transfer` e `bq_export` no `task_state_store` do Airflow 3.3+ (acompanhando os estágios `bq_export_pending`, `bq_export_done`, `pg_load_committed`, `completed`, `failed`).
+- **Proteção de staging**: ao fazer defer via `TaskDeferred`, os arquivos de staging nunca são apagados prematuramente. Os recibos vinculados à geração usam `if_generation_match` na limpeza, portanto objetos de outras tentativas ou gerações sobrescritas nunca são removidos.
+- **Retentativas**: uma retentativa após `pg_load_committed` ignora a reexportação e recarga no PostgreSQL (sem gravações confirmadas duplicadas) e conclui a limpeza idempotente. Uma retentativa após `bq_export_done` verifica as gerações atuais dos objetos no GCS antes de carregar diretamente no PostgreSQL.
+- **Comportamento preservado**: o streaming nativo e a semântica de `replace_mode='reader_safe'` são preservados entre defer e retomada.
+- **Fallbacks síncronos**: o caminho síncrono legado roda quando `deferrable=False`, o `task_state_store` está inativo e `job_timeout_ms is None`. `dry_run=True` nunca faz defer nem grava checkpoints.
+
+```python
+transfer = BigQueryToPostgresOperator(
+    task_id='deferrable_bq_to_pg',
+    source_project_dataset_table='my-project.analytics.users',
+    destination_table='warehouse.users',
+    postgres_conn_id='postgres_default',
+    gcs_bucket='temp-export-bucket',
+    deferrable=True,
+    durable=True,
+    poll_interval=4.0,
+    cancel_on_kill=True,
+    job_timeout_ms=600_000,
+)
+```
 
 ## Tratamento de Colunas JSON
 
