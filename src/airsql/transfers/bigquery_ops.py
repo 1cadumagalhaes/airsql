@@ -16,7 +16,11 @@ from airflow.sdk.exceptions import AirflowException, AirflowTaskTimeout
 
 from airsql import enums
 from airsql._extras import require_attr, require_module
-from airsql._lineage import build_openlineage_facets
+from airsql._lineage import (
+    build_openlineage_facets,
+    is_transient_staging_uri,
+    schema_map_from_fields,
+)
 from airsql._recovery import (
     JobCheckpoint,
     ReconciliationRequest,
@@ -335,13 +339,37 @@ def _table_asset(table: Table | str, gcp_conn_id: str) -> Asset:
     return Asset(uri=build_asset_uri('bigquery', gcp_conn_id, table))
 
 
+def _is_transient_asset(asset: object) -> bool:
+    uri = getattr(asset, 'uri', None)
+    return isinstance(uri, str) and is_transient_staging_uri(uri)
+
+
+def _strip_transient_assets(assets: Iterable[Any] | None) -> list[Any]:
+    return [asset for asset in (assets or ()) if not _is_transient_asset(asset)]
+
+
+def _set_default_assets(
+    kwargs: dict[str, Any],
+    *,
+    inlets: Sequence[Asset] = (),
+    outlets: Sequence[Asset] = (),
+) -> None:
+    clean_inlets = _dedup_assets(inlets)
+    if clean_inlets:
+        kwargs.setdefault('inlets', clean_inlets)
+    clean_outlets = _dedup_assets(outlets)
+    if clean_outlets:
+        kwargs.setdefault('outlets', clean_outlets)
+
+
 def _dedup_assets(assets: Sequence[Asset]) -> list[Asset]:
     seen: set[str] = set()
     unique: list[Asset] = []
     for asset in assets:
-        if asset.uri not in seen:
-            seen.add(asset.uri)
-            unique.append(asset)
+        if is_transient_staging_uri(asset.uri) or asset.uri in seen:
+            continue
+        seen.add(asset.uri)
+        unique.append(asset)
     return unique
 
 
@@ -550,8 +578,16 @@ class _BigQueryAssetOperator(BaseOperator):
         self.job_timeout_ms = job_timeout_ms
         self._active_bq_job = None
 
+    def _openlineage_schemas(self) -> dict[str, dict[str, str]]:
+        return {}
+
     def get_openlineage_facets_on_start(self) -> object:
         """Return OpenLineage facets from operator inlets and outlets."""
+        schemas = self._openlineage_schemas()
+        if schemas:
+            return build_openlineage_facets(
+                self.inlets or [], self.outlets or [], schemas=schemas
+            )
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
     def get_openlineage_facets_on_complete(
@@ -559,6 +595,11 @@ class _BigQueryAssetOperator(BaseOperator):
     ) -> object:
         """Return OpenLineage facets on task completion."""
         _ = task_instance
+        schemas = self._openlineage_schemas()
+        if schemas:
+            return build_openlineage_facets(
+                self.inlets or [], self.outlets or [], schemas=schemas
+            )
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
     def on_kill(self) -> None:
@@ -1188,12 +1229,14 @@ class BigQueryCopyTableOperator(_BigQueryAssetOperator):
         source_table_ids = [_extract_table_id(src) for src in raw_sources]
         destination_table_id = _extract_table_id(destination_table)
         if emit_asset:
-            kwargs.setdefault(
-                'inlets',
-                _dedup_assets([_table_asset(src, conn_id) for src in raw_sources]),
+            _set_default_assets(
+                kwargs,
+                inlets=[_table_asset(src, conn_id) for src in raw_sources],
+                outlets=[_table_asset(destination_table, conn_id)],
             )
-            kwargs.setdefault('outlets', [_table_asset(destination_table, conn_id)])
         super().__init__(**kwargs)
+        self.inlets = _strip_transient_assets(self.inlets)
+        self.outlets = _strip_transient_assets(self.outlets)
         self.source_table_ids = source_table_ids
         self.destination_table_id = destination_table_id
         self.gcp_conn_id = conn_id
@@ -1360,18 +1403,25 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
             raise ValueError('cluster_fields cannot contain empty values')
         destination_table_id = _extract_table_id(destination_table)
         if emit_asset:
-            if uris:
-                inferred_inlets = _dedup_assets([
+            inferred_inlets = (
+                [
                     Asset(uri=_fingerprint_source_uri(u))
                     for u in uris
                     if not from_source_paths
                     or isinstance(u, ObjectStoragePath)
                     or '://' in u
-                ])
-                if inferred_inlets:
-                    kwargs.setdefault('inlets', inferred_inlets)
-            kwargs.setdefault('outlets', [_table_asset(destination_table, conn_id)])
+                ]
+                if uris
+                else ()
+            )
+            _set_default_assets(
+                kwargs,
+                inlets=inferred_inlets,
+                outlets=[_table_asset(destination_table, conn_id)],
+            )
         super().__init__(**kwargs)
+        self.inlets = _strip_transient_assets(self.inlets)
+        self.outlets = _strip_transient_assets(self.outlets)
         self.destination_table_id = destination_table_id
         self.records = records
         self.source_uris = uris
@@ -1398,6 +1448,16 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
 
     def _default_format_used(self) -> str:
         return self.source_format.lower()
+
+    def _openlineage_schemas(self) -> dict[str, dict[str, str]]:
+        col_map = schema_map_from_fields(self.schema_fields)
+        if not col_map:
+            return {}
+        return {
+            asset.uri: dict(col_map)
+            for asset in self.outlets or []
+            if not is_transient_staging_uri(asset.uri)
+        }
 
     def _compute_load_fingerprint(
         self,

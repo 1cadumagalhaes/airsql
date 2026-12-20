@@ -19,7 +19,11 @@ from airflow.sdk.definitions._internal.types import SET_DURING_EXECUTION
 
 from airsql import _file_io, modes
 from airsql._extras import require_module
-from airsql._lineage import build_openlineage_facets
+from airsql._lineage import (
+    build_openlineage_facets,
+    extract_table_schemas,
+    is_transient_staging_uri,
+)
 from airsql._recovery import (
     TaskStateCheckpointStore,
     build_bigquery_job_trigger,
@@ -1164,10 +1168,33 @@ def collect_inlet_assets(
     assets: list[Asset] = []
     for tbl in tables:
         asset = tbl.as_asset()
+        if is_transient_staging_uri(asset.uri):
+            continue
         if asset.uri not in seen:
             seen.add(asset.uri)
             assets.append(asset)
     return assets
+
+
+def _build_operator_openlineage(
+    inlets: Sequence[Asset] | None,
+    outlets: Sequence[Asset] | None,
+    *tables: object,
+    extra_schemas: Mapping[str, Mapping[str, str]] | None = None,
+) -> object:
+    """Build OpenLineage facets with extracted table and optional extra schemas."""
+    schemas = extract_table_schemas(*tables)
+    if extra_schemas:
+        for uri, col_map in extra_schemas.items():
+            if col_map and uri not in schemas:
+                schemas[uri] = dict(col_map)
+    resolved_inlets = inlets or []
+    resolved_outlets = outlets or []
+    if schemas:
+        return build_openlineage_facets(
+            resolved_inlets, resolved_outlets, schemas=schemas
+        )
+    return build_openlineage_facets(resolved_inlets, resolved_outlets)
 
 
 def validate_named_sources(
@@ -1456,7 +1483,14 @@ class BaseSQLOperator(BaseOperator):
 
     def get_openlineage_facets_on_start(self) -> object:
         """Return OpenLineage facets from operator inlets and outlets."""
-        return build_openlineage_facets(self.inlets or [], self.outlets or [])
+        return _build_operator_openlineage(
+            self.inlets,
+            self.outlets,
+            getattr(self, 'output_table', None),
+            getattr(self, 'ddl_output_table', None),
+            self.source_table,
+            tuple(self.sources.values()),
+        )
 
     def _cleanup_active_cross_engine_staging(self) -> tuple[str, ...]:
         registry = self._active_staging_registry
@@ -1487,7 +1521,14 @@ class BaseSQLOperator(BaseOperator):
     ) -> object:
         """Return OpenLineage facets on task completion."""
         _ = task_instance
-        return build_openlineage_facets(self.inlets or [], self.outlets or [])
+        return _build_operator_openlineage(
+            self.inlets,
+            self.outlets,
+            getattr(self, 'output_table', None),
+            getattr(self, 'ddl_output_table', None),
+            self.source_table,
+            tuple(self.sources.values()),
+        )
 
 
 _KNOWN_DIALECT_ENGINES: dict[str, EngineKind] = {
@@ -2855,6 +2896,8 @@ class DataFrameToTableOperator(BaseOperator):
         if dataframe is None and dataframe_callable is None:
             raise ValueError('Either dataframe or dataframe_callable must be provided.')
         op_kw, extra = split_operator_kwargs(kwargs)
+        if output_table is not None and 'outlets' not in op_kw:
+            op_kw['outlets'] = [output_table.as_asset()]
         super().__init__(**op_kw)
         self.dataframe, self.output_table = dataframe, output_table
         self.dataframe_callable = dataframe_callable
@@ -2870,6 +2913,7 @@ class DataFrameToTableOperator(BaseOperator):
         self.cancel_on_kill = cancel_on_kill
         self.job_timeout_ms = job_timeout_ms
         self._active_bq_job: tuple[str, str | None, str | None] | None = None
+        self._last_df_schema: dict[str, str] = {}
         self.dynamic_params = _attach_dyn(self, extra, dynamic_params)
 
     def _resolve_df_backend(self) -> Backend:
@@ -2924,6 +2968,10 @@ class DataFrameToTableOperator(BaseOperator):
             raise TypeError(
                 f'{label} must return a pandas DataFrame or provide dataframe='
             )
+        self._last_df_schema = {
+            str(col): str(dtype)
+            for col, dtype in zip(df.columns, df.dtypes, strict=False)
+        }
         return df
 
     def _run_df_stage_dml(
@@ -3410,6 +3458,35 @@ class DataFrameToTableOperator(BaseOperator):
                     self.log, bk, self.output_table.conn_id, handle, state
                 )
 
+    def get_openlineage_facets_on_start(self) -> object:
+        """Return OpenLineage facets from operator inlets and outlets."""
+        return _build_operator_openlineage(
+            self.inlets,
+            self.outlets,
+            self.output_table,
+            extra_schemas=(
+                {self.output_table.get_asset_uri(): self._last_df_schema}
+                if self._last_df_schema
+                else None
+            ),
+        )
+
+    def get_openlineage_facets_on_complete(
+        self, task_instance: object = None
+    ) -> object:
+        """Return OpenLineage facets on task completion."""
+        _ = task_instance
+        return _build_operator_openlineage(
+            self.inlets,
+            self.outlets,
+            self.output_table,
+            extra_schemas=(
+                {self.output_table.get_asset_uri(): self._last_df_schema}
+                if self._last_df_schema
+                else None
+            ),
+        )
+
 
 class SQLCheckOperator(BaseSQLCheckOperator):
     """Wrapper around Airflow SQLCheckOperator with AirSQL Jinja rendering."""
@@ -3849,14 +3926,24 @@ class SQLCheckOperator(BaseSQLCheckOperator):
 
     def get_openlineage_facets_on_start(self) -> object:
         """Return OpenLineage facets from operator inlets and outlets."""
-        return build_openlineage_facets(self.inlets or [], self.outlets or [])
+        return _build_operator_openlineage(
+            self.inlets,
+            self.outlets,
+            self.source_table,
+            tuple(self.sources.values()),
+        )
 
     def get_openlineage_facets_on_complete(
         self, task_instance: object = None
     ) -> object:
         """Return OpenLineage facets on task completion."""
         _ = task_instance
-        return build_openlineage_facets(self.inlets or [], self.outlets or [])
+        return _build_operator_openlineage(
+            self.inlets,
+            self.outlets,
+            self.source_table,
+            tuple(self.sources.values()),
+        )
 
 
 class _FixedSQLModeOperator(SQLToTableOperator):
@@ -4406,14 +4493,22 @@ class _SQLLoadOperator(BaseOperator):
 
     def get_openlineage_facets_on_start(self) -> object:
         """Return OpenLineage facets from operator inlets and outlets."""
-        return build_openlineage_facets(self.inlets or [], self.outlets or [])
+        return _build_operator_openlineage(
+            self.inlets,
+            self.outlets,
+            self.output_table,
+        )
 
     def get_openlineage_facets_on_complete(
         self, task_instance: object = None
     ) -> object:
         """Return OpenLineage facets on task completion."""
         _ = task_instance
-        return build_openlineage_facets(self.inlets or [], self.outlets or [])
+        return _build_operator_openlineage(
+            self.inlets,
+            self.outlets,
+            self.output_table,
+        )
 
     def _resolve_target_backend(self) -> Backend:
         eff_loc = self.location or self.output_table.location

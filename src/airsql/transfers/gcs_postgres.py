@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 from airflow.sdk import Asset, BaseOperator, ObjectStoragePath
 
 from airsql import modes
-from airsql._lineage import build_openlineage_facets
+from airsql._lineage import build_openlineage_facets, is_transient_staging_uri
 from airsql.storage import (
     build_read_adapter,
     expand_storage_paths,
@@ -190,6 +190,31 @@ def _creation(op: GCSToPostgresOperator) -> modes.TableCreation:
     return modes.RequireExisting()
 
 
+def _is_transient_asset(asset: object) -> bool:
+    uri = getattr(asset, 'uri', None)
+    return isinstance(uri, str) and is_transient_staging_uri(uri)
+
+
+def _strip_transient_assets(assets: Iterable[Any] | None) -> list[Any]:
+    return [asset for asset in (assets or ()) if not _is_transient_asset(asset)]
+
+
+def _init_inlets(op: GCSToPostgresOperator) -> list[Asset]:
+    if op.source_path is not None:
+        inlet_uris = (
+            to_asset_uri(parse_storage_path(p)[0])
+            for p in _source_path_items(op.source_path)
+            if isinstance(p, ObjectStoragePath) or '://' in p
+        )
+        return [Asset(uri=u) for u in inlet_uris if not is_transient_staging_uri(u)]
+    objs = [op.object_name] if isinstance(op.object_name, str) else op.object_name
+    return [
+        asset
+        for o in objs
+        if not is_transient_staging_uri((asset := cmn.gcs_asset(op.bucket_name, o)).uri)
+    ]
+
+
 class GCSToPostgresOperator(BaseOperator):
     """Load Parquet, CSV, or JSONL files from GCS into PostgreSQL via COPY."""
 
@@ -283,26 +308,52 @@ class GCSToPostgresOperator(BaseOperator):
         self.strategy, self.table_creation = _strategy(self), _creation(self)
         if emit_asset:
             if not self.inlets:
-                if self.source_path is not None:
-                    self.inlets = [
-                        Asset(uri=to_asset_uri(parse_storage_path(p)[0]))
-                        for p in _source_path_items(self.source_path)
-                        if isinstance(p, ObjectStoragePath) or '://' in p
-                    ]
-                else:
-                    objs = (
-                        [self.object_name]
-                        if isinstance(self.object_name, str)
-                        else self.object_name
-                    )
-                    self.inlets = [cmn.gcs_asset(self.bucket_name, o) for o in objs]
+                self.inlets = _init_inlets(self)
             if not self.outlets:
-                self.outlets = [
-                    cmn.table_asset('postgres', postgres_conn_id, target_table_name)
-                ]
+                out_asset = cmn.table_asset(
+                    'postgres', postgres_conn_id, target_table_name
+                )
+                self.outlets = (
+                    [] if is_transient_staging_uri(out_asset.uri) else [out_asset]
+                )
+        self.inlets = _strip_transient_assets(self.inlets)
+        self.outlets = _strip_transient_assets(self.outlets)
+
+    def _openlineage_schemas(self) -> dict[str, dict[str, str]]:
+        target_schema = {
+            col: cmn.BQ_TO_PG_TYPE_MAP.get(dtype.upper(), dtype)
+            for col, dtype in self.source_schema.items()
+        }
+        target_schema.update(self.postgres_type_overrides)
+        if not target_schema:
+            return {}
+        schemas: dict[str, dict[str, str]] = {}
+        out_uris = [
+            asset.uri
+            for asset in (self.outlets or [])
+            if not is_transient_staging_uri(asset.uri)
+        ]
+        if not out_uris:
+            default_out_uri = cmn.table_asset(
+                'postgres', self.postgres_conn_id, self.target_table_name
+            ).uri
+            if not is_transient_staging_uri(default_out_uri):
+                out_uris = [default_out_uri]
+        for uri in out_uris:
+            schemas[uri] = dict(target_schema)
+        if self.source_schema and self.inlets and len(self.inlets) == 1:
+            in_uri = self.inlets[0].uri
+            if not is_transient_staging_uri(in_uri) and in_uri not in schemas:
+                schemas[in_uri] = dict(self.source_schema)
+        return schemas
 
     def get_openlineage_facets_on_start(self) -> object:
         """Return OpenLineage facets from operator inlets and outlets."""
+        schemas = self._openlineage_schemas()
+        if schemas:
+            return build_openlineage_facets(
+                self.inlets or [], self.outlets or [], schemas=schemas
+            )
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
     def get_openlineage_facets_on_complete(
@@ -310,6 +361,11 @@ class GCSToPostgresOperator(BaseOperator):
     ) -> object:
         """Return OpenLineage facets on task completion."""
         _ = task_instance
+        schemas = self._openlineage_schemas()
+        if schemas:
+            return build_openlineage_facets(
+                self.inlets or [], self.outlets or [], schemas=schemas
+            )
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
     def _execute_source_path(

@@ -72,6 +72,64 @@ def _build_dataset(
     return dataset_cls(namespace=ns, name=name)
 
 
+def _filter_and_dedup_assets(assets: Sequence['Asset']) -> list['Asset']:
+    seen: set[str] = set()
+    result: list[Asset] = []
+    for asset in assets:
+        if is_transient_staging_uri(asset.uri) or asset.uri in seen:
+            continue
+        seen.add(asset.uri)
+        result.append(asset)
+    return result
+
+
+def schema_map_from_fields(
+    fields: Sequence[Mapping[str, Any]] | None,
+) -> dict[str, str]:
+    """Build a column-name to type mapping from schema field dictionaries."""
+    if not fields:
+        return {}
+    out: dict[str, str] = {}
+    for item in fields:
+        if not isinstance(item, Mapping):
+            continue
+        name = item.get('name')
+        dtype = item.get('type') or item.get('field_type')
+        if isinstance(name, str) and name and isinstance(dtype, str) and dtype:
+            out[name] = str(dtype)
+    return out
+
+
+def _collect_table_schemas(item: object, out: dict[str, dict[str, str]]) -> None:
+    if item is None:
+        return
+    if isinstance(item, Sequence) and not isinstance(
+        item, (str, bytes, bytearray, Mapping)
+    ):
+        for child in item:
+            _collect_table_schemas(child, out)
+        return
+    fields = getattr(item, 'schema_fields', None)
+    get_uri = getattr(item, 'get_asset_uri', None)
+    if (
+        isinstance(fields, Sequence)
+        and not isinstance(fields, (str, bytes, bytearray))
+        and fields
+        and callable(get_uri)
+    ):
+        col_map = schema_map_from_fields(fields)
+        if col_map:
+            out[get_uri()] = col_map
+
+
+def extract_table_schemas(*tables: object) -> dict[str, dict[str, str]]:
+    """Extract Asset URI to column-schema mappings from table-like objects."""
+    out: dict[str, dict[str, str]] = {}
+    for table in tables:
+        _collect_table_schemas(table, out)
+    return out
+
+
 def is_transient_staging_uri(uri: str) -> bool:
     """Return True when ``uri`` refers to an internal transient staging artifact."""
     path = urlsplit(uri).path or uri
@@ -91,16 +149,17 @@ def build_openlineage_facets(
     _, lineage_cls, _, _ = deps
     return lineage_cls(
         inputs=[
-            _build_dataset(a, deps, schemas)
-            for a in inputs
-            if not is_transient_staging_uri(a.uri)
+            _build_dataset(a, deps, schemas) for a in _filter_and_dedup_assets(inputs)
         ],
         outputs=[
-            _build_dataset(a, deps, schemas)
-            for a in outputs
-            if not is_transient_staging_uri(a.uri)
+            _build_dataset(a, deps, schemas) for a in _filter_and_dedup_assets(outputs)
         ],
     )
 
 
-__all__ = ['build_openlineage_facets', 'is_transient_staging_uri']
+__all__ = [
+    'build_openlineage_facets',
+    'extract_table_schemas',
+    'is_transient_staging_uri',
+    'schema_map_from_fields',
+]

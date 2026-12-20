@@ -18,7 +18,7 @@ from airflow.sdk.exceptions import (
 
 from airsql import enums, modes
 from airsql._extras import optional_exception_types, require_attr, require_module
-from airsql._lineage import build_openlineage_facets
+from airsql._lineage import build_openlineage_facets, is_transient_staging_uri
 from airsql._recovery import (
     JobCheckpoint,
     ReconciliationRequest,
@@ -566,6 +566,7 @@ class BigQueryToPostgresOperator(BaseOperator):
         self.maximum_bytes_billed = maximum_bytes_billed
         self.location = location
         self._render_hints: dict[str, Any] = {}
+        self._last_bq_schema: dict[str, str] = {}
         self._init_assets(emit_asset)
 
     def _init_deferral(
@@ -649,12 +650,18 @@ class BigQueryToPostgresOperator(BaseOperator):
                 if self.source_table
                 else []
             )
+        self.inlets = [
+            asset for asset in self.inlets if not is_transient_staging_uri(asset.uri)
+        ]
         if not self.outlets:
             self.outlets = [
                 cmn.table_asset(
                     'postgres', self.postgres_conn_id, self.destination_table
                 )
             ]
+        self.outlets = [
+            asset for asset in self.outlets if not is_transient_staging_uri(asset.uri)
+        ]
 
     def render_template_fields(
         self,
@@ -666,8 +673,47 @@ class BigQueryToPostgresOperator(BaseOperator):
             self._render_hints = {k: v for k, v in context.items() if k in _HINT_KEYS}
         super().render_template_fields(context, jinja_env)
 
+    def _openlineage_schemas(self) -> dict[str, dict[str, str]]:
+        schemas: dict[str, dict[str, str]] = {}
+        dst_uri = (
+            self.outlets[0].uri
+            if self.outlets
+            else cmn.table_asset(
+                'postgres', self.postgres_conn_id, self.destination_table
+            ).uri
+        )
+        if self._last_bq_schema:
+            if self.inlets and len(self.inlets) == 1:
+                in_uri = getattr(self.inlets[0], 'uri', None)
+                if (
+                    isinstance(in_uri, str)
+                    and in_uri
+                    and not is_transient_staging_uri(in_uri)
+                ):
+                    schemas[in_uri] = dict(self._last_bq_schema)
+            pg_schema = {
+                col: (
+                    self.postgres_type_overrides.get(col)
+                    or cmn.BQ_TO_PG_TYPE_MAP.get(bqt.upper(), bqt)
+                )
+                for col, bqt in self._last_bq_schema.items()
+            }
+            for col, pg_type in self.postgres_type_overrides.items():
+                if col not in pg_schema:
+                    pg_schema[col] = pg_type
+            if pg_schema and not is_transient_staging_uri(dst_uri):
+                schemas[dst_uri] = pg_schema
+        elif self.postgres_type_overrides and not is_transient_staging_uri(dst_uri):
+            schemas[dst_uri] = dict(self.postgres_type_overrides)
+        return schemas
+
     def get_openlineage_facets_on_start(self) -> object:
         """Return OpenLineage facets from operator inlets and outlets."""
+        schemas = self._openlineage_schemas()
+        if schemas:
+            return build_openlineage_facets(
+                self.inlets or [], self.outlets or [], schemas=schemas
+            )
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
     def get_openlineage_facets_on_complete(
@@ -675,6 +721,11 @@ class BigQueryToPostgresOperator(BaseOperator):
     ) -> object:
         """Return OpenLineage facets on task completion."""
         _ = task_instance
+        schemas = self._openlineage_schemas()
+        if schemas:
+            return build_openlineage_facets(
+                self.inlets or [], self.outlets or [], schemas=schemas
+            )
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
     def _load_kwargs(self, bq_schema: dict[str, str]) -> dict[str, Any]:
@@ -740,6 +791,8 @@ class BigQueryToPostgresOperator(BaseOperator):
         sch, jc = cmn.inspect_bigquery_schema(
             self.gcp_conn_id, table=st, sql_query=sq, location=location
         )
+        if sch:
+            self._last_bq_schema = dict(sch)
         fmt = self.export_format
         if self.auto_detect_json_columns and fmt == 'parquet' and jc:
             self.log.info('Detected JSON columns %s; switching to JSONL', jc)
@@ -1675,6 +1728,8 @@ class BigQueryToPostgresOperator(BaseOperator):
         state: _ManagedState,
         gcs_hook: Any,  # noqa: ANN401
     ) -> str:
+        if state.bq_schema:
+            self._last_bq_schema = dict(state.bq_schema)
         dst, bkt = state.destination_table, state.bucket
         if not state.staged_objects and state.receipts:
             state.staged_objects = sorted(state.receipts)
@@ -1931,6 +1986,8 @@ class BigQueryToPostgresOperator(BaseOperator):
             else raw_bq
         )
         state = self._resolve_deferred_state(prior_tr, prior_bq, event, deferred_state)
+        if state.bq_schema:
+            self._last_bq_schema = dict(state.bq_schema)
         meta = prior_tr.metadata if prior_tr is not None else {}
         stage = _extract_str(meta, 'stage')
         dst = state.destination_table
@@ -2070,6 +2127,8 @@ class BigQueryToPostgresOperator(BaseOperator):
         try:
             reader.open()
             bq_schema = reader.bq_schema
+            if bq_schema:
+                self._last_bq_schema = dict(bq_schema)
             strategy = _build_load_strategy(self, bq_schema)
             table_creation = _build_table_creation(self, bq_schema)
             stream_cfg = ArrowTransportConfig(

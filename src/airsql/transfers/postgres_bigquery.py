@@ -14,7 +14,11 @@ from airflow.sdk.exceptions import AirflowException, AirflowTaskTimeout, TaskDef
 
 from airsql import enums
 from airsql._extras import optional_exception_types, require_module
-from airsql._lineage import build_openlineage_facets
+from airsql._lineage import (
+    build_openlineage_facets,
+    is_transient_staging_uri,
+    schema_map_from_fields,
+)
 from airsql._recovery import (
     JobCheckpoint,
     ReconciliationRequest,
@@ -333,6 +337,7 @@ class PostgresToBigQueryOperator(BaseOperator):
         self._dry_run = dry_run
         self.normalize_types = normalize_types
         self._render_hints: dict[str, Any] = {}
+        self._last_schema: dict[str, str] = {}
         self._init_assets(emit_asset)
 
     def _init_deferral(
@@ -362,10 +367,16 @@ class PostgresToBigQueryOperator(BaseOperator):
             self.inlets = (
                 [cmn.table_asset('postgres', self.postgres_conn_id, src)] if src else []
             )
+        self.inlets = [
+            asset for asset in self.inlets if not is_transient_staging_uri(asset.uri)
+        ]
         if not self.outlets:
             self.outlets = [
                 cmn.table_asset('bigquery', self.gcp_conn_id, self.destination_table)
             ]
+        self.outlets = [
+            asset for asset in self.outlets if not is_transient_staging_uri(asset.uri)
+        ]
 
     def render_template_fields(
         self,
@@ -377,8 +388,32 @@ class PostgresToBigQueryOperator(BaseOperator):
             self._render_hints = {k: v for k, v in context.items() if k in _HINT_KEYS}
         super().render_template_fields(context, jinja_env)
 
+    def _openlineage_schemas(self) -> dict[str, dict[str, str]]:
+        col_map = dict(self._last_schema)
+        if self.schema_overrides:
+            for col, dtype in self.schema_overrides.items():
+                if isinstance(dtype, str) and dtype:
+                    col_map[col] = dtype.upper()
+        if not col_map:
+            return {}
+        dst_uri = (
+            self.outlets[0].uri
+            if self.outlets
+            else cmn.table_asset(
+                'bigquery', self.gcp_conn_id, self.destination_table
+            ).uri
+        )
+        if is_transient_staging_uri(dst_uri):
+            return {}
+        return {dst_uri: col_map}
+
     def get_openlineage_facets_on_start(self) -> object:
         """Return OpenLineage facets from operator inlets and outlets."""
+        schemas = self._openlineage_schemas()
+        if schemas:
+            return build_openlineage_facets(
+                self.inlets or [], self.outlets or [], schemas=schemas
+            )
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
     def get_openlineage_facets_on_complete(
@@ -386,6 +421,11 @@ class PostgresToBigQueryOperator(BaseOperator):
     ) -> object:
         """Return OpenLineage facets on task completion."""
         _ = task_instance
+        schemas = self._openlineage_schemas()
+        if schemas:
+            return build_openlineage_facets(
+                self.inlets or [], self.outlets or [], schemas=schemas
+            )
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
     def _resolve_temp_path(self, context: Mapping[str, Any]) -> str:
@@ -1814,6 +1854,9 @@ class PostgresToBigQueryOperator(BaseOperator):
         fields = [item for item in parsed if isinstance(item, dict)]
         if len(fields) != len(parsed):
             raise ValueError('BigQuery schema fields must be JSON objects')
+        parsed_map = schema_map_from_fields(fields)
+        if parsed_map:
+            self._last_schema = parsed_map
         return fields
 
     def _resolve_deferred_state(

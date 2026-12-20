@@ -20,7 +20,7 @@ from airflow.sdk import Asset, BaseOperator, XComArg
 from airflow.sdk.exceptions import AirflowException, AirflowSkipException, TaskDeferred
 
 from airsql import enums
-from airsql._lineage import build_openlineage_facets
+from airsql._lineage import build_openlineage_facets, is_transient_staging_uri
 from airsql._recovery import (
     DEFAULT_CHECKPOINT_PREFIX,
     CheckpointPrimitive,
@@ -241,6 +241,7 @@ class _WorkerOutcome:
     error: str | None
     reason: str | None
     exc: BaseException | None
+    schemas: dict[str, dict[str, str]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,10 +273,37 @@ def _dedup_assets(assets: Sequence[Asset]) -> list[Asset]:
     seen: set[str] = set()
     unique: list[Asset] = []
     for asset in assets:
-        if asset.uri not in seen:
-            seen.add(asset.uri)
-            unique.append(asset)
+        if is_transient_staging_uri(asset.uri) or asset.uri in seen:
+            continue
+        seen.add(asset.uri)
+        unique.append(asset)
     return unique
+
+
+def _extract_child_schemas(op: BaseOperator) -> dict[str, dict[str, str]]:
+    if not getattr(op, 'emit_asset', True):
+        return {}
+    fn = getattr(op, '_openlineage_schemas', None)
+    if not callable(fn):
+        return {}
+    raw = fn()
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for uri, col_map in raw.items():
+        if (
+            isinstance(uri, str)
+            and uri
+            and not is_transient_staging_uri(uri)
+            and isinstance(col_map, Mapping)
+            and col_map
+        ):
+            filtered = {
+                str(col): str(dtype) for col, dtype in col_map.items() if col and dtype
+            }
+            if filtered:
+                out[uri] = filtered
+    return out
 
 
 def _validate_item_id(
@@ -1383,6 +1411,7 @@ def _run_worker_item(
             error=None,
             reason=None,
             exc=None,
+            schemas=_extract_child_schemas(item.op),
         )
     finally:
         with ops_lock:
@@ -1542,6 +1571,7 @@ class MultiTransferOperator(BaseOperator):
         self._active_cancel_event: threading.Event | None = None
         self._active_ops_lock: threading.RLock | None = None
         self._active_ops: dict[int, BaseOperator] | None = None
+        self._openlineage_schema_map: dict[str, dict[str, str]] = {}
 
         resolved, inlets, outlets = self._prepare_items(items, transfer_defaults)
         self._resolved_items = resolved
@@ -1595,6 +1625,8 @@ class MultiTransferOperator(BaseOperator):
                 raise ValueError(_DEFERRABLE_CONCURRENCY_MSG)
             inlets.extend(op.inlets or ())
             outlets.extend(op.outlets or ())
+            if self.emit_asset:
+                self._openlineage_schema_map.update(_extract_child_schemas(op))
             resolved.append((direction, cfg, dest_label))
 
         return resolved, inlets, outlets
@@ -1706,6 +1738,12 @@ class MultiTransferOperator(BaseOperator):
 
     def get_openlineage_facets_on_start(self) -> object:
         """Return OpenLineage facets from operator inlets and outlets."""
+        if self._openlineage_schema_map:
+            return build_openlineage_facets(
+                self.inlets or [],
+                self.outlets or [],
+                schemas=self._openlineage_schema_map,
+            )
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
     def get_openlineage_facets_on_complete(
@@ -1713,6 +1751,12 @@ class MultiTransferOperator(BaseOperator):
     ) -> object:
         """Return OpenLineage facets on task completion."""
         _ = task_instance
+        if self._openlineage_schema_map:
+            return build_openlineage_facets(
+                self.inlets or [],
+                self.outlets or [],
+                schemas=self._openlineage_schema_map,
+            )
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
     def _prepare_runtime_items(self, context: Context) -> list[_PreparedItem]:
@@ -2071,6 +2115,8 @@ class MultiTransferOperator(BaseOperator):
             )
             xcom_res = safe_res
         state.results_by_index[item.index] = res
+        if self.emit_asset and outcome.schemas:
+            self._openlineage_schema_map.update(outcome.schemas)
         self._publish_item_result_xcom(context, item, xcom_res, state=state)
         if outcome.status == 'skipped':
             self.log.info(
@@ -2161,6 +2207,7 @@ class MultiTransferOperator(BaseOperator):
                 None,
                 None,
                 None,
+                _extract_child_schemas(item.op),
             )
             self._record_item_outcome(item, outcome, state, context)
         finally:
@@ -2675,6 +2722,7 @@ class MultiTransferOperator(BaseOperator):
                     None,
                     None,
                     None,
+                    _extract_child_schemas(target_item.op),
                 )
                 self._record_item_outcome(target_item, outcome, state, context)
         finally:

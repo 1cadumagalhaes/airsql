@@ -38,6 +38,7 @@ from airsql.transfers.multi import (
     _build_item_xcom_payload,
     _config_gcs_write_paths,
     _dedup_assets,
+    _extract_child_schemas,
     _extract_child_summary,
     _extract_rows_loaded,
     _instantiate_item_operator,
@@ -677,6 +678,7 @@ class MultiTransferWatcherSensor(BaseSensorOperator):
         self.xcom_key = watcher_item_xcom_key(item_id)
         self.last_result: dict[str, Any] | None = None
         self._active_child_op: BaseOperator | None = None
+        self._openlineage_schema_map: dict[str, dict[str, str]] = {}
         self._configure_start_from_trigger(deferrable, start_from_trigger)
         self._init_asset_parity(emit_asset)
 
@@ -727,9 +729,16 @@ class MultiTransferWatcherSensor(BaseSensorOperator):
             self.inlets = _dedup_assets(child.inlets or [])
         if not self.outlets:
             self.outlets = _dedup_assets(child.outlets or [])
+        self._openlineage_schema_map.update(_extract_child_schemas(child))
 
     def get_openlineage_facets_on_start(self) -> object:
         """Return OpenLineage facets from operator inlets and outlets."""
+        if self._openlineage_schema_map:
+            return build_openlineage_facets(
+                self.inlets or [],
+                self.outlets or [],
+                schemas=self._openlineage_schema_map,
+            )
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
     def get_openlineage_facets_on_complete(
@@ -737,6 +746,12 @@ class MultiTransferWatcherSensor(BaseSensorOperator):
     ) -> object:
         """Return OpenLineage facets on task completion."""
         _ = task_instance
+        if self._openlineage_schema_map:
+            return build_openlineage_facets(
+                self.inlets or [],
+                self.outlets or [],
+                schemas=self._openlineage_schema_map,
+            )
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
     def on_kill(self) -> None:
@@ -872,6 +887,8 @@ class MultiTransferWatcherSensor(BaseSensorOperator):
         finally:
             self._active_child_op = None
         duration = round(time.monotonic() - t0, 4)
+        if self.emit_asset and self.item_config.get('emit_asset', True) is not False:
+            self._openlineage_schema_map.update(_extract_child_schemas(op))
         summary = _extract_child_summary(op)
         result = _base_item_result(
             self.item_index,
