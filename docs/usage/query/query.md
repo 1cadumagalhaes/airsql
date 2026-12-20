@@ -117,6 +117,122 @@ task = analyze_cross_source(
 )
 ```
 
+### Cross-Database Joins with `sources={...}` (`#62` & `#63`)
+
+For planner-guarded cross-database joins, bind logical SQL names with `sources={...}` on `SQLReplaceOperator` or `@sql.replace` (as well as other `SQLToTableOperator` subclasses and `@sql.*` decorators). Use explicit staging (`#62`) or approved BigQuery `EXTERNAL_QUERY` federation (`#63`) for Cloud SQL PostgreSQL and AlloyDB:
+
+```python
+from airsql import Table, sql
+from airsql.operators import SQLReplaceOperator
+from airsql.planner import (
+    ConnectorCapabilities,
+    EngineKind,
+    FederationMapping,
+    FederationMechanism,
+    FederationSourceType,
+    MovementMode,
+    PlannerPolicy,
+    StagingRoute,
+)
+
+pg_customers = Table(
+    conn_id='pg_crm', table_name='public.customers', db_type='postgres'
+)
+bq_orders = Table(
+    conn_id='bq_analytics',
+    table_name='analytics.orders',
+    project='example-analytics',
+    location='us-central1',
+    db_type='bigquery',
+)
+bq_caps = ConnectorCapabilities(
+    conn_id='bq_analytics', engine=EngineKind.BIGQUERY, region='us-central1'
+)
+pg_caps = ConnectorCapabilities(
+    conn_id='pg_crm', engine=EngineKind.POSTGRES, region='us-central1'
+)
+revenue_sql = """
+    SELECT c.customer_id, c.segment, SUM(o.amount_usd) AS total_revenue_usd
+    FROM customers AS c
+    INNER JOIN orders AS o ON c.customer_id = o.customer_id
+    WHERE c.country = 'BR' AND o.status = 'paid'
+    GROUP BY c.customer_id, c.segment
+"""
+
+# Minimal staging (#62): stages only remote PG source into _airsql_xjoin_* table
+staged_task = SQLReplaceOperator(
+    task_id='staged_customer_revenue',
+    sql=revenue_sql,
+    output_table=Table(
+        conn_id='bq_analytics',
+        table_name='analytics.customer_revenue',
+        project='example-analytics',
+        location='us-central1',
+        db_type='bigquery',
+    ),
+    sources={'customers': pg_customers, 'orders': bq_orders},
+    execution_engine=bq_caps,
+    authored_dialect='postgres',
+    execution_dialect='bigquery',
+    planner_policy=PlannerPolicy(
+        movement=MovementMode.ALLOW,
+        allow_federation=False,
+        allow_staging=True,
+        max_staged_rows=500_000,
+    ),
+    endpoint_capabilities={'pg_crm': pg_caps, 'bq_analytics': bq_caps},
+    staging_routes=(
+        StagingRoute(
+            bucket='example-airsql-staging',
+            scheme='gs',
+            region='us-central1',
+            formats=('parquet',),
+            conn_id='bq_analytics',
+        ),
+    ),
+)
+
+
+# BigQuery EXTERNAL_QUERY federation (#63): Cloud SQL (or ALLOYDB_POSTGRES + EngineKind.ALLOYDB)
+@sql.replace(
+    Table(
+        conn_id='bq_analytics',
+        table_name='analytics.customer_revenue_federated',
+        project='example-analytics',
+        location='us-central1',
+        db_type='bigquery',
+    ),
+    sources={'customers': pg_customers, 'orders': bq_orders},
+    execution_engine=bq_caps,
+    authored_dialect='bigquery',
+    execution_dialect='bigquery',
+    planner_policy=PlannerPolicy(
+        movement=MovementMode.FEDERATED_ONLY,
+        allow_federation=True,
+        allow_staging=False,
+    ),
+    endpoint_capabilities={'pg_crm': pg_caps, 'bq_analytics': bq_caps},
+    federation_mappings=(
+        FederationMapping(
+            source_conn_id='pg_crm',
+            target_conn_id='bq_analytics',
+            federation_conn_id=(
+                'projects/example-analytics/locations/us-central1/connections/cloudsql-crm'
+            ),
+            mechanism=FederationMechanism.BIGQUERY_EXTERNAL_QUERY,
+            region='us-central1',
+            approved=True,
+            read_only=True,
+            source_type=FederationSourceType.CLOUD_SQL_POSTGRES,
+        ),
+    ),
+)
+def federated_customer_revenue() -> str:
+    return revenue_sql
+```
+
+See `examples/cross_db_join_revenue_dag.py` for the full offline-inspectable DAG (including AlloyDB), the [Query Guide section](index.md#cross-database-joins-and-bigquery-federation), and the [Planner API Reference](../../reference/planner.md).
+
 ### Using SQL Files
 
 ```python

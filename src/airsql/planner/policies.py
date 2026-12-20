@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
@@ -58,6 +59,9 @@ class RejectionCode(StrEnum):
     LOCAL_EXECUTION_DISABLED = 'local_execution_disabled'
     LOCAL_EXECUTION_UNBOUNDED = 'local_execution_unbounded'
     LOCAL_EXECUTION_LIMIT_EXCEEDED = 'local_execution_limit_exceeded'
+    STAGING_ROW_LIMIT_EXCEEDED = 'staging_row_limit_exceeded'
+    STAGING_BYTE_LIMIT_EXCEEDED = 'staging_byte_limit_exceeded'
+    COST_LIMIT_EXCEEDED = 'cost_limit_exceeded'
     READ_ONLY_TARGET = 'read_only_target'
 
 
@@ -96,6 +100,16 @@ def _validate_positive_int(value: int | None, name: str) -> None:
         return
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f'{name} must be a positive integer')
+
+
+def _validate_positive_float(value: float | None, name: str) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f'{name} must be a positive finite number')
+    as_float = float(value)
+    if not math.isfinite(as_float) or as_float <= 0.0:
+        raise ValueError(f'{name} must be a positive finite number')
 
 
 def _validate_non_negative_int(value: int | None, name: str) -> None:
@@ -145,9 +159,15 @@ class PlannerPolicy:
     require_verified_provider: bool = False
     bounded_local: BoundedLocalPolicy = field(default_factory=BoundedLocalPolicy)
     preferred_routes: tuple[TransferRouteKind, ...] = DEFAULT_ROUTE_ORDER
+    max_staged_rows: int | None = None
+    max_staged_bytes: int | None = None
+    max_estimated_cost_usd: float | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'movement', MovementMode(self.movement))
+        _validate_positive_int(self.max_staged_rows, 'max_staged_rows')
+        _validate_positive_int(self.max_staged_bytes, 'max_staged_bytes')
+        _validate_positive_float(self.max_estimated_cost_usd, 'max_estimated_cost_usd')
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1151,6 +1171,42 @@ def _bounded_local_reasons(ctx: _PlanContext) -> list[RejectionReason]:
     return reasons
 
 
+def _staging_limit_reasons(ctx: _PlanContext) -> list[RejectionReason]:
+    policy = ctx.policy
+    reasons: list[RejectionReason] = []
+    if (
+        policy.max_staged_rows is not None
+        and ctx.request.estimated_rows is not None
+        and ctx.request.estimated_rows > policy.max_staged_rows
+    ):
+        reasons.append(
+            RejectionReason(
+                code=RejectionCode.STAGING_ROW_LIMIT_EXCEEDED,
+                message=(
+                    f'Estimated rows {ctx.request.estimated_rows} exceeds '
+                    f'max_staged_rows limit {policy.max_staged_rows}'
+                ),
+                capability_source='policy',
+            )
+        )
+    if (
+        policy.max_staged_bytes is not None
+        and ctx.request.estimated_bytes is not None
+        and ctx.request.estimated_bytes > policy.max_staged_bytes
+    ):
+        reasons.append(
+            RejectionReason(
+                code=RejectionCode.STAGING_BYTE_LIMIT_EXCEEDED,
+                message=(
+                    f'Estimated bytes {ctx.request.estimated_bytes} exceeds '
+                    f'max_staged_bytes limit {policy.max_staged_bytes}'
+                ),
+                capability_source='policy',
+            )
+        )
+    return reasons
+
+
 def _physical_reasons(
     route: TransferRouteKind, ctx: _PlanContext
 ) -> tuple[list[RejectionReason], StagingRoute | None, tuple[str, ...]]:
@@ -1201,6 +1257,7 @@ def _physical_reasons(
         reasons.extend(
             _region_reasons(policy, target, destination, subject=destination.conn_id)
         )
+    reasons.extend(_staging_limit_reasons(ctx))
     export_sources = (
         _unique_endpoints((*moved_sources, target))
         if destination_moved

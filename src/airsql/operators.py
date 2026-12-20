@@ -76,6 +76,10 @@ if TYPE_CHECKING:
     from airsql.backends.bigquery import BigQueryJobHandle, BigQuerySubmitOptions
     from airsql.planner.capabilities import FederationMapping
     from airsql.planner.cross_engine import SQLExecutionPlan
+    from airsql.planner.cross_engine_exec import (
+        ActiveStagingRegistry,
+        CrossEngineExecutionResult,
+    )
     from airsql.planner.policies import PlannerPolicy
     from airsql.planner.pushdown import TableStatistics
     from airsql.schema import SchemaContract
@@ -1322,6 +1326,9 @@ class BaseSQLOperator(BaseOperator):
         self.poll_interval = poll_interval
         self.cancel_on_kill = cancel_on_kill
         self._active_bq_job: tuple[str, str | None, str | None] | None = None
+        self._active_staging_registry: ActiveStagingRegistry | None = None
+        self.last_execution_plan: SQLExecutionPlan | None = None
+        self.last_execution_result: CrossEngineExecutionResult | None = None
         self.dynamic_params = _attach_dyn(self, extra, dynamic_params)
         self._sql_provider: SQLProvider = provider
         self._extra_input_containers: tuple[object, ...] = extra_containers
@@ -1451,8 +1458,21 @@ class BaseSQLOperator(BaseOperator):
         """Return OpenLineage facets from operator inlets and outlets."""
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
+    def _cleanup_active_cross_engine_staging(self) -> tuple[str, ...]:
+        registry = self._active_staging_registry
+        if registry is None:
+            return ()
+        return registry.cleanup_all(self.log)
+
     def on_kill(self) -> None:
-        """Cancel any active BigQuery job when the task is killed."""
+        """Cancel any active BigQuery job and clean up cross-engine staging."""
+        try:
+            self._cleanup_active_cross_engine_staging()
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning(
+                'Failed to clean up active cross-engine staging on kill: %s',
+                redact_secrets(str(exc)),
+            )
         out = getattr(self, 'output_table', None)
         conn_id = self.source_conn or (out.conn_id if isinstance(out, Table) else None)
         _cancel_active_bq_job(
@@ -2411,8 +2431,84 @@ class SQLToTableOperator(BaseSQLOperator):
                 existed_before=existed_before,
             )
 
+    def _execute_cross_engine_sources(self, context: 'Context') -> str:
+        if self.output_table is None:
+            raise ValueError(f'output_table is required for {self.__class__.__name__}.')
+        dst = self.output_table
+        execution_engine: str | ConnectorCapabilities | Table = (
+            self.execution_engine or dst
+        )
+        if (
+            self.deferrable
+            and not self.is_dry_run
+            and (
+                any(src.conn_id != dst.conn_id for src in self.sources.values())
+                or dst.db_type == 'postgres'
+            )
+        ):
+            raise ValueError(
+                'deferrable=True is only supported for same-connection '
+                'BigQuery operations.'
+            )
+        routes, _, prefix = self._staging_routes_and_prefix()
+        endpoint_capabilities = dict(self.endpoint_capabilities)
+        for caps in (self.source_capabilities, self.target_capabilities):
+            if caps is not None and caps.conn_id:
+                endpoint_capabilities.setdefault(caps.conn_id, caps)
+        eff_contract = (
+            self.schema_contract
+            if self.schema_contract is not None
+            else dst.schema_contract
+        )
+        from airsql.planner.cross_engine_exec import (  # noqa: PLC0415
+            ActiveStagingRegistry as _ActiveStagingRegistry,
+        )
+        from airsql.planner.cross_engine_exec import (  # noqa: PLC0415
+            execute_cross_engine_materialization,
+        )
+
+        registry = _ActiveStagingRegistry()
+        self._active_staging_registry = registry
+        try:
+            result = execute_cross_engine_materialization(
+                sql=self.sql,
+                sources=self.sources,
+                destination=dst,
+                execution_engine=execution_engine,
+                mode=self.mode,
+                context=context,
+                authored_dialect=self.authored_dialect,
+                execution_dialect=self.execution_dialect,
+                planner_policy=self.planner_policy,
+                source_schemas=self.source_schemas,
+                source_stats=self.source_stats,
+                endpoint_capabilities=endpoint_capabilities,
+                staging_routes=routes,
+                staging_prefix=prefix,
+                federation_mappings=self.federation_mappings,
+                batch_size=self.batch_size,
+                timestamp_column=self.timestamp_column,
+                schema_contract=eff_contract,
+                params=self.query_params,
+                dry_run=self.is_dry_run,
+                durable=self.durable,
+                staging_registry=registry,
+                backend_resolver=self._resolve_conn_backend,
+                log=self.log,
+                task_id=self.task_id,
+            )
+        finally:
+            self._active_staging_registry = None
+        self.last_execution_plan = result.plan
+        self.last_execution_result = result
+        self.last_summary = result.summary
+        self.log.info(result.summary.to_log_summary())
+        return str(dst)
+
     def execute(self, context: 'Context') -> str:
         _resolve_exec_sql(self, context)
+        if self.sources and not isinstance(self.mode, modes.ExecuteDDL):
+            return self._execute_cross_engine_sources(context)
         if not self.source_conn:
             raise ValueError(f'source_conn is required for {self.__class__.__name__}.')
         src, m, dry = (

@@ -18,6 +18,18 @@ All SQL operators, `SQLCheckOperator`, `DataFrameLoadOperator`, `DataFrameMergeO
 
 `job_timeout_ms` is also accepted on `DataFrameLoadOperator`, `DataFrameMergeOperator`, `BigQueryCopyTableOperator`, and `BigQueryLoadRecordsOperator`. Sync mode (`deferrable=False`), `dry_run=True`, and empty `records=[]` loads stay synchronous; exactly one Airflow Asset outlet is emitted on final task success; and temporary/staging tables are dropped in `execute_complete()`. See the [Query Guide](../usage/query/index.md#bigquery-deferrable-execution-and-durable-recovery) and [BigQuery Copy & Load](../usage/transfers/bigquery-copy-load.md) guides for details.
 
+## Cross-Engine Source Execution
+
+When `SQLToTableOperator` (and its subclasses such as `SQLQueryOperator` or `SQLReplaceOperator`) receives named `sources={...}` on non-DDL operations, it executes through `airsql.planner.cross_engine_exec`:
+
+- **Minimal staging (`#62`):** Only remote bindings marked `STAGED_MOVE` are materialized into attempt-scoped `_airsql_xjoin_*` staging tables; `IN_PLACE` and unused sources are never staged.
+- **Inspectable execution artifacts:** After execution, the operator populates `last_execution_plan` (`SQLExecutionPlan | None`) and `last_execution_result` (`CrossEngineExecutionResult | None`), alongside `last_summary`.
+- **Kill-safe cleanup:** `on_kill()` cleans up active cross-engine staging tables/URIs via `ActiveStagingRegistry` with `redact_secrets()` applied to failure warnings, and preserves active BigQuery job cancellation.
+- **Original-source lineage:** OpenLineage facets exclude transient `_airsql_xjoin_*` and `_airsql_xstg_*` URIs via `airsql._lineage.is_transient_staging_uri()` so `inlets` and `outlets` reflect original source tables.
+- **Deferrable restriction:** On non-dry-run `sources={...}` execution, `deferrable=True` is rejected with `ValueError` for any PostgreSQL target (`output_table.db_type == 'postgres'`, regardless of whether all sources share the same connection) or whenever any source uses a different `conn_id` from the destination (cross-connection execution).
+
+See the [Planner API Reference](planner.md#cross-database-join-materialization-with-minimal-staging-62) and the [Query Guide](../usage/query/index.md#cross-database-joins-and-bigquery-federation) for details.
+
 ## BaseSQLOperator
 
 ::: airsql.operators.BaseSQLOperator
@@ -174,6 +186,16 @@ See the [Query Guide](../usage/query/index.md#backend-capabilities-and-execution
       show_source: false
       members: false
 
+`FederationMapping.source_type` accepts an optional `FederationSourceType` (`CLOUD_SQL_POSTGRES` for `EngineKind.POSTGRES`, `ALLOYDB_POSTGRES` for `EngineKind.ALLOYDB`) validated symmetrically during BigQuery `EXTERNAL_QUERY` planning.
+
+### FederationSourceType
+
+::: airsql.planner.FederationSourceType
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
 ### AirflowConnectionFactResolver
 
 ::: airsql.planner.AirflowConnectionFactResolver
@@ -221,6 +243,8 @@ See the [Query Guide](../usage/query/index.md#backend-capabilities-and-execution
       show_root_heading: false
       show_source: false
       members: false
+
+`PlannerPolicy` supports optional positive limits `max_staged_rows`, `max_staged_bytes`, and `max_estimated_cost_usd` enforced statically by `enforce_cost_limits()` and at runtime during cross-engine staging (failing closed when actual counts are `None`).
 
 ### ExecutionRequest
 

@@ -317,3 +317,155 @@ A prontidão do Arrow direto é descrita por `RouteCostProfile` e `DirectArrowRe
 
 Consulte a [Referência da API de Operadores](../../reference/operators.md#capacidades-e-politicas-do-planner) para as assinaturas de classes e funções.
 
+## Joins Cross-Database com `sources={...}`
+
+Você pode vincular tabelas de múltiplos bancos de dados diretamente em `SQLReplaceOperator` (e demais subclasses de `SQLToTableOperator`) ou no decorator `@sql.replace` passando `sources={...}`. O AirSQL planeja de forma offline e escolhe entre staging mínimo (`#62`) ou federação BigQuery `EXTERNAL_QUERY` (`#63`), sempre em modo *fail-closed* (nunca faz fallback silencioso entre os dois modos).
+
+### Staging Mínimo (`#62`)
+
+Use `PlannerPolicy(movement=MovementMode.ALLOW, allow_federation=False, allow_staging=True)` com uma `StagingRoute` configurada. Apenas fontes remotas usadas na consulta sofrem staging (tabelas já colocalizadas permanecem `IN_PLACE`), com poda de projeção, pushdown de predicados literais e limites `max_staged_rows` / `max_staged_bytes` / `max_estimated_cost_usd`:
+
+```python
+from airsql import Table
+from airsql.operators import SQLReplaceOperator
+from airsql.planner import (
+    ConnectorCapabilities,
+    EngineKind,
+    MovementMode,
+    PlannerPolicy,
+    StagingRoute,
+)
+
+pg_customers = Table(
+    conn_id='pg_crm', table_name='public.customers', db_type='postgres'
+)
+bq_orders = Table(
+    conn_id='bq_analytics',
+    table_name='analytics.orders',
+    project='example-analytics',
+    location='us-central1',
+    db_type='bigquery',
+)
+output_table = Table(
+    conn_id='bq_analytics',
+    table_name='analytics.customer_revenue',
+    project='example-analytics',
+    location='us-central1',
+    db_type='bigquery',
+)
+
+staged_join = SQLReplaceOperator(
+    task_id='staged_customer_revenue',
+    sql="""
+    SELECT c.customer_id, SUM(o.amount_usd) AS total_revenue_usd
+    FROM customers AS c
+    INNER JOIN orders AS o ON c.customer_id = o.customer_id
+    WHERE c.country = 'BR' AND o.status = 'paid'
+    GROUP BY c.customer_id
+    """,
+    output_table=output_table,
+    sources={'customers': pg_customers, 'orders': bq_orders},
+    execution_engine=ConnectorCapabilities(
+        conn_id='bq_analytics',
+        engine=EngineKind.BIGQUERY,
+        region='us-central1',
+    ),
+    authored_dialect='postgres',
+    execution_dialect='bigquery',
+    planner_policy=PlannerPolicy(
+        movement=MovementMode.ALLOW,
+        allow_federation=False,
+        allow_staging=True,
+        max_staged_rows=500_000,
+        max_staged_bytes=256 * 1024 * 1024,
+    ),
+    staging_routes=(
+        StagingRoute(
+            bucket='example-airsql-staging',
+            scheme='gs',
+            region='us-central1',
+            formats=('parquet',),
+            conn_id='bq_analytics',
+        ),
+    ),
+)
+```
+
+### Federação BigQuery `EXTERNAL_QUERY` (`#63`)
+
+Para evitar staging em Cloud SQL PostgreSQL ou AlloyDB, informe um `FederationMapping` aprovado apontando para uma conexão externa do BigQuery (`projects/<project>/locations/<location>/connections/<id>` ou `<project>.<location>.<id>` — um `conn_id` do Airflow **não** é válido como conexão de federação) e o `source_type` correspondente (`CLOUD_SQL_POSTGRES` ↔ `EngineKind.POSTGRES`, `ALLOYDB_POSTGRES` ↔ `EngineKind.ALLOYDB`):
+
+```python
+from airsql import Table
+from airsql.decorators import sql
+from airsql.planner import (
+    ConnectorCapabilities,
+    EngineKind,
+    FederationMapping,
+    FederationMechanism,
+    FederationSourceType,
+    MovementMode,
+    PlannerPolicy,
+)
+
+pg_caps = ConnectorCapabilities(
+    conn_id='pg_crm', engine=EngineKind.POSTGRES, region='us-central1'
+)
+bq_caps = ConnectorCapabilities(
+    conn_id='bq_analytics', engine=EngineKind.BIGQUERY, region='us-central1'
+)
+
+
+@sql.replace(
+    Table(
+        conn_id='bq_analytics',
+        table_name='analytics.customer_revenue_federated',
+        project='example-analytics',
+        location='us-central1',
+        db_type='bigquery',
+    ),
+    sources={
+        'customers': Table(
+            conn_id='pg_crm', table_name='public.customers', db_type='postgres'
+        ),
+        'orders': Table(
+            conn_id='bq_analytics',
+            table_name='analytics.orders',
+            project='example-analytics',
+            location='us-central1',
+            db_type='bigquery',
+        ),
+    },
+    execution_engine=bq_caps,
+    authored_dialect='bigquery',
+    execution_dialect='bigquery',
+    planner_policy=PlannerPolicy(
+        movement=MovementMode.FEDERATED_ONLY,
+        allow_federation=True,
+        allow_staging=False,
+    ),
+    endpoint_capabilities={'pg_crm': pg_caps, 'bq_analytics': bq_caps},
+    federation_mappings=(
+        FederationMapping(
+            source_conn_id='pg_crm',
+            target_conn_id='bq_analytics',
+            federation_conn_id='projects/example-analytics/locations/us-central1/connections/cloudsql-crm',
+            mechanism=FederationMechanism.BIGQUERY_EXTERNAL_QUERY,
+            region='us-central1',
+            approved=True,
+            source_type=FederationSourceType.CLOUD_SQL_POSTGRES,
+        ),
+    ),
+)
+def federated_customer_revenue():
+    return """
+    SELECT c.customer_id, SUM(o.amount_usd) AS total_revenue_usd
+    FROM customers AS c
+    INNER JOIN orders AS o ON c.customer_id = o.customer_id
+    WHERE c.country = 'BR' AND o.status = 'paid'
+    GROUP BY c.customer_id
+    """
+```
+
+Veja o DAG completo (incluindo AlloyDB com `EngineKind.ALLOYDB` + `FederationSourceType.ALLOYDB_POSTGRES`) em `examples/cross_db_join_revenue_dag.py` e todos os detalhes de contrato, tipos e recuperação na [Referência da API do Planejador](../../reference/planner.md).
+

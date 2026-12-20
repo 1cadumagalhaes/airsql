@@ -1,16 +1,19 @@
 ---
 icon: lucide/route
-description: "Referência da API para guardas de tradução de dialeto, poda de projeção, pushdown seguro de predicados, vinculação cross-engine nomeada e planos de explicação offline."
+description: "Referência da API para guardas de tradução de dialeto, poda de projeção, pushdown seguro de predicados, vinculação cross-engine nomeada, materialização com staging mínimo, federação BigQuery EXTERNAL_QUERY e planos explain offline."
 ---
 
 # Referência da API do Planejador
 
 `airsql.planner` oferece guardas fail-closed para tradução entre dialetos,
 poda de projeção e pushdown de predicados conservadores, vinculação nomeada de
-fontes cross-engine, planos de explicação offline e fingerprinting de planos de
-execução.
+fontes cross-engine, materialização de joins cross-database com staging mínimo
+(`cross_engine_exec`, `#62`), planejamento de federação BigQuery
+`EXTERNAL_QUERY` (`federation`, `#63`), planos de explicação offline e
+fingerprinting de planos de execução.
 
-Os submódulos que analisam SQL (`dialect`, `pushdown` e `cross_engine`) usam a
+Os submódulos que analisam SQL (`dialect`, `pushdown`, `cross_engine`,
+`cross_engine_exec` e `federation`) usam a
 [Análise SQL](analysis.md) e o extra opcional `analysis` (`sqlglot>=30.40.0`):
 
 ```bash
@@ -20,11 +23,11 @@ pip install "airsql[analysis]"
 ```
 
 - **Garantia de importação preguiçosa (lazy import):** `airsql.planner`
-  reexporta todos os símbolos de `dialect`, `pushdown` e `cross_engine` sob
-  demanda via `__getattr__` (PEP 562, acompanhado de `if TYPE_CHECKING:` para
-  checagem estática de tipos). Importar `airsql` ou `airsql.planner` nunca
-  importa `sqlglot` nem módulos opcionais baseados em `pydantic` de forma
-  antecipada.
+  reexporta todos os símbolos de `dialect`, `pushdown`, `cross_engine`,
+  `cross_engine_exec` e `federation` sob demanda via `__getattr__` (PEP 562,
+  acompanhado de `if TYPE_CHECKING:` para checagem estática de tipos). Importar
+  `airsql` ou `airsql.planner` nunca importa `sqlglot` nem módulos opcionais
+  baseados em `pydantic` de forma antecipada.
 - **SQL nativo preservado literalmente:** Quando `authored_dialect` e
   `execution_dialect` são iguais e `DialectTranslationPolicy.preserve_native=True`
   (padrão), o guarda de dialeto devolve o SQL original sem modificações e sem
@@ -263,6 +266,104 @@ class StaticEstimator:
 cost = estimate_plan_cost(plan, estimator=StaticEstimator())
 print(cost.explain())
 ```
+
+## Materialização de Joins Cross-Database com Staging Mínimo (`#62`)
+
+`airsql.planner.cross_engine_exec` executa joins SQL cross-database planejados
+movendo apenas as fontes remotas estritamente necessárias para o engine de
+execução, com poda de projeção, pushdown conservador, limites de custo/volume,
+limpeza idempotente e recuperação por checkpoint.
+
+- **Preservação nativa `IN_PLACE`:** Fontes já colocalizadas no engine de
+  execução ou não usadas na consulta nunca sofrem staging. Somente entradas
+  remotas selecionadas como `PlacementKind.STAGED_MOVE` (após aprovação da
+  política e rota) são extraídas para staging.
+- **Limites estáticos e checagem fail-closed em runtime:** `PlannerPolicy`
+  expõe `max_staged_rows`, `max_staged_bytes` e `max_estimated_cost_usd`.
+  `enforce_cost_limits` valida estimativas remotas antes da execução (exigindo
+  `estimate.plan_digest == plan.fingerprint.digest`). Em runtime,
+  `build_remote_extract_sql(..., row_limit=...)` envolve a extração com
+  `LIMIT (row_limit + 1)` (portanto `row_limit=0` usa `LIMIT 1` para detectar
+  excesso antes da publicação). Se contagens reais retornarem `None` com um
+  limite ativo (`max_staged_rows`, `max_staged_bytes` ou
+  `bounded_local.max_bytes`), a execução falha fechada com
+  `CrossEnginePlanError`.
+- **Poda de projeção e pushdown literal (`#84`):** Apenas predicados literais
+  seguros e idênticos entre todas as ocorrências da fonte descem para o
+  extract remoto (`pushed_at_extract=True`). Predicados parametrizados são
+  retidos fora do extract e avaliados no engine de execução, com `params`
+  encaminhados ao destino na publicação.
+- **Reescrita AST sem vazamento de `sqlglot.exp` (`#83`):**
+  `rewrite_execution_sql` colapsa subqueries geradas pelo pushdown quando os
+  predicados coincidem e reescreve referências de tabela via
+  `airsql.analysis.rewrite_sql_tables` e o adaptador interno, sem expor nós
+  ou exceções de `sqlglot` na API pública.
+- **Staging por tentativa e limpeza idempotente:** `build_attempt_staging_table`
+  gera tabelas temporárias nomeadas `_airsql_xjoin_<binding>_<hash>_<nonce>`.
+  `ActiveStagingRegistry` rastreia tabelas e URIs de object storage para
+  limpeza única em `finally` e em `BaseSQLOperator.on_kill()`. Em BigQuery,
+  o runtime também aplica expiração de 24 h na tabela de staging como defesa
+  adicional.
+- **Recuperação por checkpoint (`#56`/`#86`):** Quando `durable=True` e há
+  `task_state_store`, divergências de fingerprint levantam
+  `RecoveryPlanMismatchError`. Um checkpoint `completed` retorna
+  `CrossEngineExecutionResult.recovered_from_checkpoint=True` sem reescrever
+  o destino. Se um checkpoint `submitted` existir para escrita não idempotente
+  (ou se a publicação tiver sucesso e falhar ao persistir `completed`, ou em
+  erro ambíguo após `submitted`), o checkpoint `submitted` é preservado sem
+  rebaixar para `failed`, evitando publicação duplicada.
+- **Linhagem OpenLineage da origem real:** `is_transient_staging_uri` (em
+  `airsql._lineage`) filtra URIs transitórias contendo `_airsql_xjoin_` ou
+  `_airsql_xstg_` para que o OpenLineage exponha apenas os assets de origem
+  reais (`original_source_uris`).
+
+Veja o exemplo executável completo em `examples/cross_db_join_revenue_dag.py`.
+
+## Federação BigQuery `EXTERNAL_QUERY` para Cloud SQL e AlloyDB (`#63`)
+
+`airsql.planner.federation` planeja e valida leituras federadas do BigQuery
+para Cloud SQL PostgreSQL e AlloyDB PostgreSQL de forma determinística e
+offline, sem chamadas de rede nem provisionamento de IAM.
+
+- **Conexão Airflow ≠ conexão de federação BigQuery:** Um `conn_id` do Airflow
+  nunca é reutilizado como conexão externa do BigQuery. Você deve fornecer um
+  `FederationMapping` explícito com `approved=True`,
+  `mechanism=FederationMechanism.BIGQUERY_EXTERNAL_QUERY` e
+  `federation_conn_id` no formato
+  `projects/<project>/locations/<location>/connections/<id>` ou na forma
+  pontuada `<project>.<location>.<id>` (validado por
+  `parse_bigquery_connection_id` / `BigQueryConnectionId`).
+- **Validação simétrica de `FederationSourceType`:** O tipo declarado precisa
+  bater com o engine da origem (`CLOUD_SQL_POSTGRES` ↔ `EngineKind.POSTGRES` e
+  `ALLOYDB_POSTGRES` ↔ `EngineKind.ALLOYDB`). Conflitos em qualquer direção
+  são rejeitados com `FederationRejectionCode.SOURCE_TYPE_MISMATCH`.
+- **Verificação obrigatória de região:** As comparações `connection.location`
+  vs `target.region` e `connection.location` vs `mapping.region` são sempre
+  obrigatórias — mesmo quando `PlannerPolicy.allow_cross_region=True` — porque
+  o BigQuery não executa conexões externas em uma location diferente.
+- **Compatibilidade de tipos PG→BQ:** `validate_postgres_to_bigquery_type`
+  valida `NUMERIC`/`BIGNUMERIC` (limites `38, 9` e `76, 38`), emite aviso para
+  uso explícito de `PARSE_JSON()` em `json`/`jsonb` (retornados como `STRING`),
+  aceita arrays 1-D (`ARRAY<...>`) e rejeita arrays multidimensionais e tipos
+  sem suporte. Colunas não suportadas podadas são permitidas quando há poda
+  de projeção; colunas selecionadas ou `SELECT *` com tipo incompatível falham
+  fechadas com `UNSUPPORTED_TYPE`.
+- **Quoting, escaping e parênteses em `WHERE`:** Identificadores PostgreSQL
+  são escapados via `quote_postgres_identifier` e strings BigQuery via
+  `escape_bigquery_string_literal`. Quando múltiplos predicados são empurrados
+  para a consulta remota, cada predicado é envolvido em parênteses antes do
+  `AND` (`(p1) AND (p2)`).
+- **Sem provisionamento de IAM (`provisions_iam=False`):** `FederatedSourcePlan`
+  sempre mantém `provisions_iam=False` (levantando `ValueError` se forçado a
+  `True`) e informa o papel exigido em `required_iam_roles`
+  (`('roles/bigquery.connectionUser',)`).
+- **Política fail-closed sem fallback silencioso:** Quando a federação é negada
+  ou incompatível, o planejador nunca faz fallback silencioso para staging.
+  Para usar staging, altere explicitamente a política para
+  `allow_federation=False`, `movement=MovementMode.ALLOW`, `allow_staging=True`
+  e configure uma `StagingRoute`.
+
+Veja exemplos de Cloud SQL e AlloyDB em `examples/cross_db_join_revenue_dag.py`.
 
 ## Referência da API
 
@@ -539,6 +640,186 @@ print(cost.explain())
 ## UnboundSourceError
 
 ::: airsql.planner.UnboundSourceError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### Materialização Cross-Engine (`airsql.planner.cross_engine_exec`)
+
+## execute_cross_engine_materialization
+
+::: airsql.planner.execute_cross_engine_materialization
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## build_attempt_staging_table
+
+::: airsql.planner.build_attempt_staging_table
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## build_remote_extract_sql
+
+::: airsql.planner.build_remote_extract_sql
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## rewrite_execution_sql
+
+::: airsql.planner.rewrite_execution_sql
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## enforce_cost_limits
+
+::: airsql.planner.enforce_cost_limits
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## ActiveStagingRegistry
+
+::: airsql.planner.ActiveStagingRegistry
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## CrossEngineExecutionResult
+
+::: airsql.planner.CrossEngineExecutionResult
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## StagedSourceSpec
+
+::: airsql.planner.StagedSourceSpec
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### Federação BigQuery `EXTERNAL_QUERY` (`airsql.planner.federation`)
+
+## plan_bigquery_federated_source
+
+::: airsql.planner.plan_bigquery_federated_source
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## rewrite_sql_with_external_queries
+
+::: airsql.planner.rewrite_sql_with_external_queries
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## build_external_query_sql
+
+::: airsql.planner.build_external_query_sql
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## parse_bigquery_connection_id
+
+::: airsql.planner.parse_bigquery_connection_id
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## validate_postgres_to_bigquery_type
+
+::: airsql.planner.validate_postgres_to_bigquery_type
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## quote_postgres_identifier
+
+::: airsql.planner.quote_postgres_identifier
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## escape_bigquery_string_literal
+
+::: airsql.planner.escape_bigquery_string_literal
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## BigQueryConnectionId
+
+::: airsql.planner.BigQueryConnectionId
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## FederatedColumnTypeCheck
+
+::: airsql.planner.FederatedColumnTypeCheck
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## FederatedSourcePlan
+
+::: airsql.planner.FederatedSourcePlan
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## FederationPlanError
+
+::: airsql.planner.FederationPlanError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## FederationRejection
+
+::: airsql.planner.FederationRejection
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## FederationRejectionCode
+
+::: airsql.planner.FederationRejectionCode
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## InvalidFederationConnectionError
+
+::: airsql.planner.InvalidFederationConnectionError
     options:
       show_root_heading: false
       show_source: false

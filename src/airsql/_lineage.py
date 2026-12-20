@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from airflow.sdk import Asset
 
 _AIRSQL_SUBPARTS = 2
+_TRANSIENT_STAGING_MARKERS: tuple[str, ...] = ('_airsql_xjoin_', '_airsql_xstg_')
 type _OLDeps = tuple[
     Callable[..., Any],
     Callable[..., Any],
@@ -71,6 +72,12 @@ def _build_dataset(
     return dataset_cls(namespace=ns, name=name)
 
 
+def is_transient_staging_uri(uri: str) -> bool:
+    """Return True when ``uri`` refers to an internal transient staging artifact."""
+    path = urlsplit(uri).path or uri
+    return any(marker in path for marker in _TRANSIENT_STAGING_MARKERS)
+
+
 def build_openlineage_facets(
     inputs: Sequence['Asset'],
     outputs: Sequence['Asset'],
@@ -83,6 +90,17 @@ def build_openlineage_facets(
         return None
     _, lineage_cls, _, _ = deps
     return lineage_cls(
-        inputs=[_build_dataset(a, deps, schemas) for a in inputs],
-        outputs=[_build_dataset(a, deps, schemas) for a in outputs],
+        inputs=[
+            _build_dataset(a, deps, schemas)
+            for a in inputs
+            if not is_transient_staging_uri(a.uri)
+        ],
+        outputs=[
+            _build_dataset(a, deps, schemas)
+            for a in outputs
+            if not is_transient_staging_uri(a.uri)
+        ],
     )
+
+
+__all__ = ['build_openlineage_facets', 'is_transient_staging_uri']
