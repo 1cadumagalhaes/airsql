@@ -15,7 +15,9 @@ from airsql.decorators import sql
 from airsql.enums import PostgresPartitionType
 from airsql.file import File
 from airsql.modes import (
+    ConcurrentSnapshotReplaceError,
     DeleteInsert,
+    LoadReaderSafeReplace,
     LoadStrategy,
     OperationSummary,
     SourceSpec,
@@ -31,8 +33,10 @@ except PackageNotFoundError:
     __version__ = 'unknown'
 
 __all__ = [
+    'ConcurrentSnapshotReplaceError',
     'DeleteInsert',
     'File',
+    'LoadReaderSafeReplace',
     'LoadStrategy',
     'MissingExtraError',
     'OperationSummary',
