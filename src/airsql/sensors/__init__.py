@@ -2,13 +2,16 @@
 
 import inspect
 from collections.abc import Callable, Mapping
+from datetime import datetime, timedelta
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 from airflow.providers.common.sql.sensors.sql import SqlSensor
-from airflow.sdk.exceptions import AirflowSkipException
+from airflow.sdk import timezone
+from airflow.sdk.exceptions import AirflowSensorTimeout, AirflowSkipException
 
 if TYPE_CHECKING:
+    from airsql.sensors._postgres_trigger import PostgresSqlSensorTrigger
     from airsql.sensors.bigquery import (
         BigQuerySqlSensor,
         BigQueryTableExistenceSensor,
@@ -16,6 +19,7 @@ if TYPE_CHECKING:
     from airsql.sensors.postgres import PostgresSqlSensor
 
 _POKE_COUNT_XCOM_KEY = '_airsql_poke_count'
+_DEADLINE_XCOM_KEY = '_airsql_sensor_deadline'
 
 
 class RetryingSqlSensor(SqlSensor):
@@ -32,6 +36,7 @@ class RetryingSqlSensor(SqlSensor):
             kwargs['retries'] = retries
         super().__init__(**kwargs)
         self.poke_count = 0
+        self._deadline: datetime | None = None
         self.poke_retries = (
             poke_retries
             if poke_retries is not None
@@ -90,6 +95,56 @@ class RetryingSqlSensor(SqlSensor):
         self.poke_count += 1
         return self.poke_count
 
+    def _current_poke_count(self, context: Mapping[str, Any]) -> int:
+        ti = context.get('ti') or context.get('task_instance')
+        xcom_pull = getattr(ti, 'xcom_pull', None)
+        if callable(xcom_pull):
+            return self._pull_poke_count(ti, xcom_pull)
+        return self.poke_count
+
+    def _advance_poke_count(self, context: Mapping[str, Any], delta: int) -> int:
+        if delta <= 0:
+            return self._current_poke_count(context)
+        ti = context.get('ti') or context.get('task_instance')
+        xcom_pull = getattr(ti, 'xcom_pull', None)
+        xcom_push = getattr(ti, 'xcom_push', None)
+        if callable(xcom_pull) and callable(xcom_push):
+            key = self._poke_count_xcom_key(ti)
+            total = self._pull_poke_count(ti, xcom_pull, key) + delta
+            xcom_push(key=key, value=total)
+            self.poke_count = total
+            return total
+        self.poke_count += delta
+        return self.poke_count
+
+    def _ensure_deadline(self, context: Mapping[str, Any]) -> tuple[datetime, datetime]:
+        now = timezone.utcnow()
+        ti = context.get('ti') or context.get('task_instance')
+        xcom_pull = getattr(ti, 'xcom_pull', None)
+        xcom_push = getattr(ti, 'xcom_push', None)
+        if callable(xcom_pull) and callable(xcom_push):
+            key = self._xcom_key(_DEADLINE_XCOM_KEY, ti)
+            raw = self._pull_xcom(ti, xcom_pull, key)
+            if isinstance(raw, str):
+                return datetime.fromisoformat(raw), now
+            deadline = now + timedelta(seconds=self.timeout)
+            xcom_push(key=key, value=deadline.isoformat())
+            return deadline, now
+        if self._deadline is None:
+            self._deadline = now + timedelta(seconds=self.timeout)
+        return self._deadline, now
+
+    def _remaining_timeout(self, context: Mapping[str, Any]) -> timedelta:
+        deadline, now = self._ensure_deadline(context)
+        remaining = deadline - now
+        if remaining <= timedelta(0):
+            if self.soft_fail:
+                raise AirflowSkipException('Sensor timed out with soft_fail=True.')
+            raise AirflowSensorTimeout(
+                f'Sensor {self.task_id} timed out after {self.timeout} seconds.'
+            )
+        return remaining
+
     def _evaluate_poke(self, *, passed: bool, attempt: int | None = None) -> bool:
         count = attempt if attempt is not None else self.poke_count
         if not passed and count > self.poke_retries:
@@ -102,6 +157,7 @@ def __getattr__(name: str) -> object:
         'BigQuerySqlSensor': 'bigquery',
         'BigQueryTableExistenceSensor': 'bigquery',
         'PostgresSqlSensor': 'postgres',
+        'PostgresSqlSensorTrigger': '_postgres_trigger',
     }.get(name)
     if mod_name is not None:
         return getattr(import_module(f'airsql.sensors.{mod_name}'), name)
@@ -112,5 +168,6 @@ __all__ = [
     'BigQuerySqlSensor',
     'BigQueryTableExistenceSensor',
     'PostgresSqlSensor',
+    'PostgresSqlSensorTrigger',
     'RetryingSqlSensor',
 ]
