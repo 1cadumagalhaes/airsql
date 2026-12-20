@@ -13,6 +13,14 @@ description: "API reference for the PostgreSQL and BigQuery sensors, including t
       show_source: false
       members: false
 
+## PostgresSqlSensorTrigger
+
+::: airsql.sensors._postgres_trigger.PostgresSqlSensorTrigger
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
 ## BigQuerySqlSensor
 
 ::: airsql.sensors.bigquery.BigQuerySqlSensor
