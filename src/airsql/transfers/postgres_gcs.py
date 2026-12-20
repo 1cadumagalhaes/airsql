@@ -10,14 +10,27 @@ from airsql import modes
 from airsql._lineage import build_openlineage_facets
 from airsql.enums import PostgresExportFormat
 from airsql.transfers import _common as cmn
-from airsql.transfers._pg_copy import export_postgres_to_gcs
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
 
     from airflow.sdk import Context
 
+    from airsql.transfers._pg_copy import ExportResult
+
 _TF = ['sql', 'source_table', 'where', 'bucket_name', 'object_name', 'schema_filename']
+
+
+def export_postgres_to_gcs(
+    *args: Any,  # noqa: ANN401
+    **kwargs: Any,  # noqa: ANN401
+) -> ExportResult:
+    """Forward to the lazy PostgreSQL -> GCS engine implementation."""
+    from airsql.transfers._pg_copy import (  # noqa: PLC0415
+        export_postgres_to_gcs as impl,
+    )
+
+    return impl(*args, **kwargs)
 
 
 class PostgresToGCSOperator(BaseOperator):

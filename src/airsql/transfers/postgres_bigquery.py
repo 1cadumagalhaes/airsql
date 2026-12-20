@@ -6,10 +6,10 @@ from collections.abc import Mapping
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from airflow.providers.google.cloud.transfers import gcs_to_bigquery
 from airflow.sdk import BaseOperator
 
 from airsql import enums
+from airsql._extras import require_module
 from airsql._lineage import build_openlineage_facets
 from airsql.transfers import _common as cmn
 from airsql.transfers.postgres_gcs import PostgresToGCSOperator
@@ -43,6 +43,21 @@ _HINT_KEYS = (
     'dag',
     'dag_run',
 )
+
+
+def _gcs_to_bigquery_module() -> Any:  # noqa: ANN401
+    return globals().get('gcs_to_bigquery') or require_module(
+        'airflow.providers.google.cloud.transfers.gcs_to_bigquery',
+        extra='bigquery',
+        package='apache-airflow-providers-google',
+        feature='PostgresToBigQueryOperator',
+    )
+
+
+def __getattr__(name: str) -> Any:  # noqa: ANN401
+    if name == 'gcs_to_bigquery':
+        return _gcs_to_bigquery_module()
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
 def _validate_init_params(
@@ -302,7 +317,7 @@ class PostgresToBigQueryOperator(BaseOperator):
         *,
         location: str | None = None,
     ) -> None:
-        gcs_to_bigquery.GCSToBigQueryOperator(
+        _gcs_to_bigquery_module().GCSToBigQueryOperator(
             **self._load_kwargs(obj, fmt, sch, location=location)
         ).execute(ctx)
 
@@ -354,7 +369,7 @@ class PostgresToBigQueryOperator(BaseOperator):
             )
         gp = self._resolve_temp_path(context)
         obj, sch = gp, self.schema_filename or f'{gp}.schema.json'
-        gcs_hook = cmn.GCSHook(gcp_conn_id=cid)
+        gcs_hook = cmn.get_gcs_hook_cls()(gcp_conn_id=cid)
         self._snapshot_staging(gcs_hook, bkt, gp, sch)
         ext = PostgresToGCSOperator(**self._extract_kwargs(gp, sch))
         try:

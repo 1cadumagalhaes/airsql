@@ -9,7 +9,6 @@ from airflow.sdk import BaseOperator
 from airsql import modes
 from airsql._lineage import build_openlineage_facets
 from airsql.transfers import _common as cmn
-from airsql.transfers._pg_copy import load_gcs_to_postgres
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -23,6 +22,16 @@ _TF = [
     'delete_where',
     'update_where',
 ]
+
+
+def load_gcs_to_postgres(
+    *args: Any,  # noqa: ANN401
+    **kwargs: Any,  # noqa: ANN401
+) -> modes.OperationSummary:
+    """Forward to the lazy GCS -> PostgreSQL engine implementation."""
+    from airsql.transfers._pg_copy import load_gcs_to_postgres as impl  # noqa: PLC0415
+
+    return impl(*args, **kwargs)
 
 
 def _upsert(op: GCSToPostgresOperator) -> modes.LoadUpsert:

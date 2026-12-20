@@ -21,12 +21,76 @@ Or with pip:
 pip install airsql
 ```
 
-To enable OpenLineage facet emission (`get_openlineage_facets_on_start` / `get_openlineage_facets_on_complete`), install the optional `openlineage` extra:
+### Composable Extras
+
+AirSQL splits provider, DataFrame, and lineage integrations into composable extras declared in `pyproject.toml`:
+
+| Extra | Declared constraints | Purpose |
+| --- | --- | --- |
+| `postgres` | `apache-airflow-providers-postgres>=6.5.4`, `psycopg[binary,pool]>=3.3.0`, `sqlalchemy>=2.0.0` | PostgreSQL backend, sensor, and transfer SQL support (`sqlalchemy` is retained for `PostgresHook.get_sqlalchemy_engine()` and integration tooling). |
+| `bigquery` (alias: `google`) | `apache-airflow-providers-google>=19.5.0`, `db-dtypes>=1.4.4` | BigQuery/GCS backend, sensors, and transfers (`db-dtypes` is required for `BigQueryBackend.read_dataframe()` alongside the `dataframe` extra). |
+| `dataframe` (alias: `pandas`) | `pandas>=3.0.1`, `pyarrow>=23.0.1` | DataFrame operators (`@sql.dataframe`, `DataFrameLoadOperator`, `DataFrameMergeOperator`), Arrow dtype normalization, and Arrow/Parquet/CSV staging in transfers. |
+| `openlineage` | `apache-airflow-providers-openlineage>=2.0.0` | Optional OpenLineage facet emission (`get_openlineage_facets_on_start` / `get_openlineage_facets_on_complete`). |
+| `all` | Deduplicated union of `postgres`, `bigquery`, `dataframe`, and `openlineage` | Full-feature environments. |
+
+Install only what your DAGs need:
 
 ```bash
+# Single provider
+uv add "airsql[postgres]"
+uv add "airsql[bigquery]"
+
+# Combined extras
+uv add "airsql[postgres,dataframe]"
+uv add "airsql[postgres,bigquery,dataframe]"
+
+# OpenLineage facet emission
 uv add "airsql[openlineage]"
-# or: pip install "airsql[openlineage]"
+
+# Full bundle
+uv add "airsql[all]"
 ```
+
+Or with pip:
+
+```bash
+# Single provider
+pip install "airsql[postgres]"
+pip install "airsql[bigquery]"
+
+# Combined extras
+pip install "airsql[postgres,dataframe]"
+pip install "airsql[postgres,bigquery,dataframe]"
+
+# OpenLineage facet emission
+pip install "airsql[openlineage]"
+
+# Full bundle
+pip install "airsql[all]"
+```
+
+### `0.20.x` Compatibility Period & `1.0.0` Migration Boundary
+
+- **During `0.20.x`**, bare `pip install airsql` / `uv add airsql` keeps all existing default dependencies installed so existing DAGs do not break in a minor release.
+- **Starting in `1.0.0`**, bare `airsql` installs only the minimal core: `apache-airflow-providers-common-sql>=1.31.0`, `pydantic>=2.12.5`, and `minijinja>=3.1.0`. Provider, DataFrame, and OpenLineage integrations become strictly opt-in extras.
+
+Prepare your project for `1.0.0` by declaring the extras your DAGs use:
+
+```bash
+# uv: replace the bare dependency with explicit extras
+uv remove airsql
+uv add "airsql[postgres,dataframe]"
+
+# pip
+pip uninstall airsql
+pip install "airsql[postgres,dataframe]"
+```
+
+AirSQL uses lazy imports throughout the core. If an uninstalled extra is used at runtime, it raises an actionable `MissingExtraError` (a subclass of `ImportError`) naming the missing package, the extra, and the exact install commands. DAG parsing, `op.definition.to_dict()`, and `op.inspect_static()` do not import optional providers or DataFrame libraries.
+
+### Local Engines & Optional Tooling Boundary
+
+Future local SQL engines (for example, DuckDB planned for `0.24`) and external or optional tooling will follow the same opt-in extra convention rather than bloating the minimal core. AirSQL does not declare unimplemented placeholder extras.
 
 ## Basic Concepts
 

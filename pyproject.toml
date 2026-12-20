@@ -21,12 +21,14 @@ classifiers = [
     "Framework :: Apache Airflow",
 ]
 dependencies = [
+    # Minimal core (required through 1.0.0)
     "apache-airflow-providers-common-sql>=1.31.0",
+    "pydantic>=2.12.5",
+    "minijinja>=3.1.0",
+    # 0.20.x compatibility defaults (scheduled to become optional in 1.0.0)
     "apache-airflow-providers-postgres>=6.5.4",
     "apache-airflow-providers-google>=19.5.0",
     "pandas>=3.0.1",
-    "pydantic>=2.12.5",
-    "minijinja>=3.1.0",
     "pyarrow>=23.0.1",
     "sqlalchemy>=2.0.0",
     "psycopg[binary,pool]>=3.3.0",
@@ -35,7 +37,38 @@ dependencies = [
 
 
 [project.optional-dependencies]
+postgres = [
+    "apache-airflow-providers-postgres>=6.5.4",
+    "psycopg[binary,pool]>=3.3.0",
+    "sqlalchemy>=2.0.0",
+]
+bigquery = [
+    "apache-airflow-providers-google>=19.5.0",
+    "db-dtypes>=1.4.4",
+]
+google = [
+    "apache-airflow-providers-google>=19.5.0",
+    "db-dtypes>=1.4.4",
+]
+dataframe = [
+    "pandas>=3.0.1",
+    "pyarrow>=23.0.1",
+]
+pandas = [
+    "pandas>=3.0.1",
+    "pyarrow>=23.0.1",
+]
 openlineage = ["apache-airflow-providers-openlineage>=2.0.0"]
+all = [
+    "apache-airflow-providers-postgres>=6.5.4",
+    "psycopg[binary,pool]>=3.3.0",
+    "sqlalchemy>=2.0.0",
+    "apache-airflow-providers-google>=19.5.0",
+    "db-dtypes>=1.4.4",
+    "pandas>=3.0.1",
+    "pyarrow>=23.0.1",
+    "apache-airflow-providers-openlineage>=2.0.0",
+]
 
 [dependency-groups]
 dev = [

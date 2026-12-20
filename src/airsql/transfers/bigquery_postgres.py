@@ -7,21 +7,24 @@ import uuid
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from airflow.providers.google.cloud.operators.bigquery import BigQueryInsertJobOperator
-from airflow.providers.google.cloud.transfers import bigquery_to_gcs
 from airflow.sdk import BaseOperator
-from psycopg import sql
 
 from airsql import enums
+from airsql._extras import require_attr, require_module
 from airsql._lineage import build_openlineage_facets
 from airsql.transfers import _common as cmn
 from airsql.transfers.gcs_postgres import GCSToPostgresOperator
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Callable, Collection, Sequence
 
     import jinja2
+    from airflow.providers.google.cloud.operators.bigquery import (
+        BigQueryInsertJobOperator,
+    )
     from airflow.sdk import Context
+else:
+    BigQueryInsertJobOperator: Any = None
 
 _EXTRACT_FMT = {
     'parquet': 'PARQUET',
@@ -76,6 +79,34 @@ def _has_forbidden_option_chars(value: str) -> bool:
         or '/*' in value
         or '*/' in value
     )
+
+
+def _get_insert_job_operator_cls() -> Callable[..., Any]:
+    """Return the BigQuery insert-job operator class lazily."""
+    if BigQueryInsertJobOperator is not None:
+        return BigQueryInsertJobOperator
+    return require_attr(
+        'airflow.providers.google.cloud.operators.bigquery',
+        'BigQueryInsertJobOperator',
+        extra='bigquery',
+        package='apache-airflow-providers-google',
+        feature='BigQueryToPostgresOperator',
+    )
+
+
+def _bigquery_to_gcs_module() -> Any:  # noqa: ANN401
+    return globals().get('bigquery_to_gcs') or require_module(
+        'airflow.providers.google.cloud.transfers.bigquery_to_gcs',
+        extra='bigquery',
+        package='apache-airflow-providers-google',
+        feature='BigQueryToPostgresOperator',
+    )
+
+
+def __getattr__(name: str) -> Any:  # noqa: ANN401
+    if name == 'bigquery_to_gcs':
+        return _bigquery_to_gcs_module()
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
 def _validate_export_options(
@@ -310,7 +341,7 @@ class BigQueryToPostgresOperator(BaseOperator):
         if self.sql:
             return self.sql
         t, w = cmn.quote_bq_table(self.source_table), self.where
-        q = sql.SQL('SELECT * FROM {} WHERE {}' if w else 'SELECT * FROM {}')
+        q = cmn.raw_sql('SELECT * FROM {} WHERE {}' if w else 'SELECT * FROM {}')
         return q.format(t, *([cmn.raw_sql(w)] if w else ())).as_string(None)
 
     def _resolve_temp_path(self, context: Mapping[str, Any], fmt: str) -> str:
@@ -364,7 +395,7 @@ class BigQueryToPostgresOperator(BaseOperator):
             query_cfg: dict[str, Any] = {'query': q, 'useLegacySql': False}
             if self.maximum_bytes_billed is not None:
                 query_cfg['maximumBytesBilled'] = str(self.maximum_bytes_billed)
-            BigQueryInsertJobOperator(
+            _get_insert_job_operator_cls()(
                 task_id=eid,
                 configuration={'query': query_cfg},
                 gcp_conn_id=self.gcp_conn_id,
@@ -372,7 +403,7 @@ class BigQueryToPostgresOperator(BaseOperator):
                 deferrable=False,
             ).execute(context)
             return
-        bigquery_to_gcs.BigQueryToGCSOperator(
+        _bigquery_to_gcs_module().BigQueryToGCSOperator(
             task_id=eid,
             source_project_dataset_table=self.source_table,
             destination_cloud_storage_uris=[uri],
@@ -422,7 +453,7 @@ class BigQueryToPostgresOperator(BaseOperator):
             _EXPORT_SQL_FMT[fmt] if (self.sql or self.where) else _EXTRACT_FMT[fmt]
         )
         uri = _validate_export_options(bkt, out, fmt_tok)
-        gcs_hook = cmn.GCSHook(gcp_conn_id=cid)
+        gcs_hook = cmn.get_gcs_hook_cls()(gcp_conn_id=cid)
         prefix_pat = _execution_prefix_pattern(out)
         pre_existing = cmn.snapshot_gcs_objects(gcs_hook, bkt, prefix_pat)
         if pre_existing:
