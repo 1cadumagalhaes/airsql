@@ -122,7 +122,7 @@ dependencies become strictly opt-in extras.
 | `dataframe` | `pyarrow` | `>=23.0.1` | https://github.com/apache/arrow | Apache-2.0 |
 | `pandas` (alias of `dataframe`) | `pandas` | `>=3.0.1` | https://github.com/pandas-dev/pandas | BSD-3-Clause |
 | `pandas` (alias of `dataframe`) | `pyarrow` | `>=23.0.1` | https://github.com/apache/arrow | Apache-2.0 |
-| `openlineage` | `apache-airflow-providers-openlineage` | `>=2.0.0` | https://github.com/apache/airflow | Apache-2.0 |
+| `openlineage` | `apache-airflow-providers-openlineage` | `>=2.10.0` | https://github.com/apache/airflow | Apache-2.0 |
 | `all` | `apache-airflow-providers-postgres` | `>=6.5.4` | https://github.com/apache/airflow | Apache-2.0 |
 | `all` | `psycopg[binary,pool]` | `>=3.3.0` | https://github.com/psycopg/psycopg | LGPL-3.0-only |
 | `all` | `sqlalchemy` | `>=2.0.0` | https://www.sqlalchemy.org | MIT |
@@ -130,7 +130,7 @@ dependencies become strictly opt-in extras.
 | `all` | `db-dtypes` | `>=1.4.4` | https://github.com/googleapis/google-cloud-python/tree/main/packages/db-dtypes | Apache-2.0 |
 | `all` | `pandas` | `>=3.0.1` | https://github.com/pandas-dev/pandas | BSD-3-Clause |
 | `all` | `pyarrow` | `>=23.0.1` | https://github.com/apache/arrow | Apache-2.0 |
-| `all` | `apache-airflow-providers-openlineage` | `>=2.0.0` | https://github.com/apache/airflow | Apache-2.0 |
+| `all` | `apache-airflow-providers-openlineage` | `>=2.10.0` | https://github.com/apache/airflow | Apache-2.0 |
 
 Optional extras are user-selected and not installed by default (except during the
 `0.20.x` compatibility period described above, where their packages remain in the
