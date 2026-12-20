@@ -61,6 +61,30 @@ description: "Referência da API para os operadores de transferência entre BigQ
       show_source: false
       members: false
 
+## MultiTransferCheckpointError
+
+::: airsql.transfers.multi.MultiTransferCheckpointError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## CheckpointPlanMismatchError
+
+::: airsql.transfers.multi.CheckpointPlanMismatchError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## AmbiguousNonIdempotentRetryError
+
+::: airsql.transfers.multi.AmbiguousNonIdempotentRetryError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
 ## LoadReaderSafeReplace
 
 ::: airsql.modes.LoadReaderSafeReplace
