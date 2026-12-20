@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import minijinja
 import pytest
@@ -15,6 +16,11 @@ from airsql.decorators import sql
 from airsql.file import MINIJINJA_ENV, File, render_sql_template, resolve_sql_path
 from airsql.operators import BaseSQLOperator, SQLAppendOperator
 from airsql.table import Table
+
+
+def _op(arg: object) -> Any:
+    """Return the operator wrapped by a decorator-built ``XComArg``."""
+    return cast('Any', arg).operator
 
 
 class TestFileResolutionAndRendering:
@@ -62,29 +68,44 @@ class TestFileResolutionAndRendering:
             resolve_sql_path('does_not_exist.sql', base_path=tmp_path)
 
     def test_file_variables_merged_inside_sql_decorator(
-        self, tmp_path: Path, conn_registry: dict[str, str]
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
     ) -> None:
         sql_file = tmp_path / 'q.sql'
         sql_file.write_text(
-            "SELECT * FROM {{ src_tbl }} WHERE region = '{{ region }}' AND ds = '{{ ds }}'",
+            "SELECT * FROM {{ src_tbl }} WHERE region = '{{ region }}' "
+            "AND ds = '{{ run_date }}'",
             encoding='utf-8',
         )
         dst = Table(conn_id='postgres_conn', table_name='public.out')
+        calls: list[str] = []
 
         @sql.append(output_table=dst, source_conn='postgres_conn', region='latam')
-        def load_events(ds: str = '2026-01-10') -> File:
+        def load_events(run_date: str = '2026-01-10') -> File:
+            calls.append('body')
             return File(
                 'q.sql',
                 variables={'src_tbl': 'raw.events', 'region': 'us'},
                 base_path=tmp_path,
             )
 
-        op = load_events()
-        assert op.template_vars['src_tbl'] == 'raw.events'
-        assert op.template_vars['region'] == 'latam'
-        assert op.template_vars['ds'] == '2026-01-10'
+        op = _op(load_events())
+        # Parse-time construction never invokes the callable or reads the File.
+        assert calls == []
+        assert op.template_vars == {'region': 'latam'}
+        assert (
+            op.sql
+            != "SELECT * FROM raw.events WHERE region = 'latam' AND ds = '2026-01-10'"
+        )
 
-        op.render_template_fields({'ds': '2026-01-10'})
+        monkeypatch.setattr(SQLAppendOperator, 'execute', lambda self, ctx: 'stub')
+        op.render_template_fields({})
+        assert calls == []
+        assert op.execute({}) == 'stub'
+        assert calls == ['body']
+        # File.variables merge first, then decorator vars, then bound call args.
         assert (
             op.sql
             == "SELECT * FROM raw.events WHERE region = 'latam' AND ds = '2026-01-10'"
