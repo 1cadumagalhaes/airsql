@@ -6,6 +6,7 @@ import os
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, cast
 from uuid import uuid4
 
@@ -14,11 +15,25 @@ from airflow.providers.common.sql.operators.sql import (
 )
 from airflow.sdk import Asset, BaseOperator
 from airflow.sdk.bases.hook import BaseHook
+from airflow.sdk.definitions._internal.types import SET_DURING_EXECUTION
 
 from airsql import modes
 from airsql._lineage import build_openlineage_facets
 from airsql.backends import Backend, resolve_backend
-from airsql.file import render_sql_template
+from airsql.definition import (
+    CallableSQL,
+    ExecutionPolicy,
+    OperationKind,
+    SQLFileSource,
+    SQLProvider,
+    SQLTransformationDefinition,
+    StaticSQL,
+    StaticSQLInspection,
+    collect_table_inputs,
+    extract_parameter_names,
+    resolve_file_sql,
+)
+from airsql.file import File, render_sql_template
 from airsql.table import Table
 
 if TYPE_CHECKING:
@@ -159,20 +174,43 @@ def _render_check_fields(
         )
 
 
+def _resolve_exec_sql(
+    op: 'BaseSQLOperator | SQLCheckOperator', context: 'Context'
+) -> None:
+    if op.sql is SET_DURING_EXECUTION:
+        op.render_template_fields(cast('Mapping[str, Any]', context))
+    if op.sql is SET_DURING_EXECUTION:
+        raise ValueError(
+            f'SQL definition could not be resolved for {type(op).__name__}.'
+        )
+
+
 def _render_sql(
     op: 'BaseSQLOperator | SQLCheckOperator',
     ctx: Mapping[str, Any],
     jenv: object = None,
+    *,
+    extra_vars: Mapping[str, Any] | None = None,
+    skip_sql: bool = False,
 ) -> None:
-    rv = _rv(getattr(op, 'template_vars', {}) or {}, _make_renderer(op, ctx, jenv))
+    base_render_fn = _make_renderer(op, ctx, jenv)
+    rv = _rv(getattr(op, 'template_vars', {}) or {}, base_render_fn)
     svars = cast('dict[str, Any]', _sanitize_template_values(rv))
     op.template_vars = svars
     rctx = dict(ctx)
     if 'params' in rctx:
         rctx['params'] = _sanitize_template_values(rctx['params'])
     rctx.update(svars)
+    if extra_vars:
+        rctx.update(extra_vars)
     render_fn = _make_renderer(op, rctx, jenv)
-    op.sql = cast('str', _rv(op.sql, render_fn))
+    if not skip_sql:
+        provider = op.definition.provider
+        if op.sql is SET_DURING_EXECUTION and isinstance(provider, SQLFileSource):
+            raw_sql = resolve_file_sql(provider, render_fn=render_fn if ctx else None)
+            op.sql = cast('str', _rv(raw_sql, render_fn))
+        elif op.sql is not SET_DURING_EXECUTION:
+            op.sql = cast('str', _rv(op.sql, render_fn))
     if op.query_params is not None:
         op.query_params = cast('dict[str, Any]', _rv(op.query_params, render_fn))
     _render_where_and_mode(op, render_fn)
@@ -259,6 +297,125 @@ def _walk_tables(val: object, out: list[Table]) -> None:
             _walk_tables(item, out)
 
 
+def _detect_sql_caller_dir() -> str | None:
+    frame = inspect.currentframe()
+    caller = frame
+    try:
+        while caller is not None:
+            caller = caller.f_back
+            if caller is not None:
+                path = Path(caller.f_code.co_filename)
+                if path.name not in {'operators.py', 'definition.py'}:
+                    return str(path.resolve().parent)
+    finally:
+        del frame, caller
+    return None
+
+
+def _init_sql_source(
+    sql: 'str | File | Any | None',  # noqa: ANN401
+    sql_file: str | Path | None,
+    sql_search_dirs: Sequence[str | Path],
+    sql_caller_dir: str | Path | None,
+    provider: SQLProvider | None,
+    template_vars: Mapping[str, Any] | None,
+) -> tuple[Any, SQLProvider, dict[str, Any]]:
+    tv_copy = dict(template_vars) if template_vars else {}
+    if provider is not None:
+        return SET_DURING_EXECUTION, provider, tv_copy
+    if sql is not None and sql_file is not None:
+        raise ValueError('Provide either sql or sql_file, not both.')
+    if sql is None and sql_file is None:
+        raise ValueError('Either sql or sql_file must be provided.')
+    if isinstance(sql, File):
+        merged_tv = {**sql.variables, **tv_copy}
+        base_path = str(sql.base_path) if sql.base_path is not None else None
+        caller_dir = str(sql._caller_dir) if sql._caller_dir is not None else None
+        source = SQLFileSource(
+            file_path=str(sql.file_path),
+            base_path=base_path,
+            caller_dir=caller_dir,
+            append_sql_suffix=False,
+        )
+        return SET_DURING_EXECUTION, source, merged_tv
+    if sql_file is not None:
+        cdir = (
+            str(sql_caller_dir)
+            if sql_caller_dir is not None
+            else _detect_sql_caller_dir()
+        )
+        source = SQLFileSource(
+            file_path=str(sql_file),
+            caller_dir=cdir,
+            search_dirs=tuple(str(entry) for entry in sql_search_dirs),
+            append_sql_suffix=True,
+        )
+        return SET_DURING_EXECUTION, source, tv_copy
+    if sql is SET_DURING_EXECUTION:
+        return SET_DURING_EXECUTION, CallableSQL(callable_name='unknown'), tv_copy
+    return sql, StaticSQL(sql=cast('str', sql)), tv_copy
+
+
+def _resolve_inputs(
+    value: object,
+    context: Mapping[str, Any],
+    render_fn: Callable[[str], str] | None,
+) -> Any:  # noqa: ANN401
+    if not isinstance(value, os.PathLike) and callable(
+        resolve := getattr(value, 'resolve', None)
+    ):
+        return resolve(context)
+    if isinstance(value, str):
+        return render_fn(value) if render_fn is not None else value
+    if isinstance(value, dict):
+        return {
+            key: _resolve_inputs(item, context, render_fn)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_resolve_inputs(item, context, render_fn) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_resolve_inputs(item, context, render_fn) for item in value)
+    return value
+
+
+def _build_transformation_definition(
+    *,
+    operation: OperationKind,
+    provider: SQLProvider,
+    source_conn: str | None,
+    source_table: Table | Sequence[Table] | None,
+    template_vars: Mapping[str, Any],
+    dynamic_params: Mapping[str, Any],
+    extra_input_containers: tuple[object, ...],
+    query_params: Mapping[str, Any] | None,
+    parameters: object = None,
+    output: Table | None = None,
+    write_mode: modes.WriteMode | None = None,
+    policy: ExecutionPolicy,
+    timestamp_column: str | None = None,
+    as_dict: bool = True,
+) -> SQLTransformationDefinition:
+    inputs = collect_table_inputs(
+        source_table,
+        template_vars,
+        dynamic_params,
+        *extra_input_containers,
+    )
+    return SQLTransformationDefinition(
+        operation=operation,
+        provider=provider,
+        source_conn=source_conn,
+        inputs=inputs,
+        output=output,
+        write_mode=write_mode,
+        policy=policy,
+        timestamp_column=timestamp_column,
+        as_dict=as_dict,
+        parameter_names=extract_parameter_names(query_params, parameters),
+    )
+
+
 def collect_inlet_assets(
     source_table: Table | Sequence[Table] | None = None,
     *containers: object,
@@ -331,10 +488,11 @@ class BaseSQLOperator(BaseOperator):
     template_fields: Collection[str] = ('sql', 'template_vars', 'query_params')
     template_ext: Sequence[str] = ('.sql',)
     template_fields_renderers: ClassVar[dict[str, str]] = {'sql': 'sql'}
+    _operation_kind: ClassVar[OperationKind] = 'write'
 
     def __init__(
         self,
-        sql: str,
+        sql: 'str | File | Any | None' = None,  # noqa: ANN401
         source_conn: str | None = None,
         source_table: Table | Sequence[Table] | None = None,
         template_vars: dict[str, Any] | None = None,
@@ -346,16 +504,36 @@ class BaseSQLOperator(BaseOperator):
         job_timeout_ms: int | None = None,
         priority: Literal['INTERACTIVE', 'BATCH'] | str | None = None,
         maximum_bytes_billed: int | None = None,
+        *,
+        sql_file: str | Path | None = None,
+        sql_search_dirs: Sequence[str | Path] = (),
+        sql_caller_dir: str | Path | None = None,
+        _sql_provider: SQLProvider | None = None,
+        _extra_input_containers: tuple[object, ...] = (),
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
+        resolved_sql, provider, tv_copy = _init_sql_source(
+            sql,
+            sql_file,
+            tuple(sql_search_dirs),
+            sql_caller_dir,
+            _sql_provider,
+            template_vars,
+        )
         dry_leg = bool(kwargs.pop('dry_run', False))
         op_kw, extra = split_operator_kwargs(kwargs)
-        tv_copy = dict(template_vars) if template_vars else {}
-        inlets = collect_inlet_assets(source_table, tv_copy, extra, dynamic_params)
+        extra_containers = tuple(_extra_input_containers)
+        inlets = collect_inlet_assets(
+            source_table, tv_copy, extra, dynamic_params, *extra_containers
+        )
         if inlets:
             op_kw.setdefault('inlets', inlets)
         super().__init__(**op_kw)
-        self.sql, self.source_conn, self.is_dry_run = sql, source_conn, dry_leg
+        self.sql, self.source_conn, self.is_dry_run = (
+            resolved_sql,
+            source_conn,
+            dry_leg,
+        )
         self.source_table = source_table
         self.template_vars: dict[str, Any] = tv_copy
         self.query_params: dict[str, Any] | None = (
@@ -368,9 +546,50 @@ class BaseSQLOperator(BaseOperator):
         self.priority = priority
         self.maximum_bytes_billed = maximum_bytes_billed
         self.dynamic_params = _attach_dyn(self, extra, dynamic_params)
+        self._sql_provider: SQLProvider = provider
+        self._extra_input_containers: tuple[object, ...] = extra_containers
+        self.definition = self._build_definition()
+
+    def _build_definition(
+        self,
+        *,
+        operation: OperationKind | None = None,
+        output: Table | None = None,
+        write_mode: modes.WriteMode | None = None,
+        timestamp_column: str | None = None,
+        as_dict: bool = True,
+    ) -> SQLTransformationDefinition:
+        policy = ExecutionPolicy(
+            dry_run=self.is_dry_run,
+            location=self.location,
+            lock_timeout=self.lock_timeout,
+            statement_timeout=self.statement_timeout,
+            job_timeout_ms=self.job_timeout_ms,
+            priority=self.priority,
+            maximum_bytes_billed=self.maximum_bytes_billed,
+        )
+        return _build_transformation_definition(
+            operation=operation if operation is not None else self._operation_kind,
+            provider=self._sql_provider,
+            source_conn=self.source_conn,
+            source_table=self.source_table,
+            template_vars=self.template_vars,
+            dynamic_params=self.dynamic_params,
+            extra_input_containers=self._extra_input_containers,
+            query_params=self.query_params,
+            output=output,
+            write_mode=write_mode,
+            policy=policy,
+            timestamp_column=timestamp_column,
+            as_dict=as_dict,
+        )
+
+    def inspect_static(self) -> StaticSQLInspection:
+        """Return static inspection metadata for this operator's SQL source."""
+        return self.definition.inspect_static()
 
     def _effective_location(self) -> str | None:
-        return self.location or _source_table_location(self.source_table)
+        return self.definition.effective_location()
 
     def _resolve_conn_backend(self, conn_id: str) -> Backend:
         eff_loc = self._effective_location()
@@ -418,9 +637,11 @@ class BaseSQLOperator(BaseOperator):
 class SQLToTableOperator(BaseSQLOperator):
     """Unified operator executing SQL server-side or across databases into a table."""
 
+    _operation_kind: ClassVar[OperationKind] = 'write'
+
     def __init__(
         self,
-        sql: str,
+        sql: 'str | File | Any | None' = None,  # noqa: ANN401
         output_table: 'Table | None' = None,
         source_conn: str | None = None,
         mode: modes.WriteMode | None = None,
@@ -429,8 +650,26 @@ class SQLToTableOperator(BaseSQLOperator):
         source_table: Table | Sequence[Table] | None = None,
         template_vars: dict[str, Any] | None = None,
         dynamic_params: dict[str, Any] | None = None,
+        ddl_output_table: 'Table | None' = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
+        mode_value: modes.WriteMode = mode if mode is not None else modes.Append()
+        is_ddl = isinstance(mode_value, modes.ExecuteDDL)
+        operation: OperationKind
+        def_output: Table | None
+        if is_ddl:
+            operation, def_output = 'ddl', ddl_output_table or output_table
+        else:
+            operation, def_output = 'write', output_table
+        if def_output is not None and 'outlets' not in kwargs:
+            kwargs['outlets'] = [def_output.as_asset()]
+        if (
+            is_ddl
+            and ddl_output_table is not None
+            and ddl_output_table.location is not None
+            and kwargs.get('location') is None
+        ):
+            kwargs['location'] = ddl_output_table.location
         super().__init__(
             sql=sql,
             source_conn=source_conn,
@@ -439,12 +678,22 @@ class SQLToTableOperator(BaseSQLOperator):
             dynamic_params=dynamic_params,
             **kwargs,
         )
-        self.output_table, self.timestamp_column = output_table, timestamp_column
-        self.mode: modes.WriteMode = mode if mode is not None else modes.Append()
+        stored_output = (
+            None if is_ddl and ddl_output_table is not None else output_table
+        )
+        self.output_table, self.timestamp_column = stored_output, timestamp_column
+        self.mode: modes.WriteMode = mode_value
         self.is_dry_run = dry_run_flag or self.is_dry_run
+        self.ddl_output_table = ddl_output_table
+        self.definition = self._build_definition(
+            operation=operation,
+            output=def_output,
+            write_mode=self.mode,
+            timestamp_column=timestamp_column,
+        )
 
     def execute(self, context: 'Context') -> str:
-        _ = context
+        _resolve_exec_sql(self, context)
         if not self.source_conn:
             raise ValueError(f'source_conn is required for {self.__class__.__name__}.')
         src, m, dry = (
@@ -515,8 +764,10 @@ class SQLToTableOperator(BaseSQLOperator):
 class SQLDataFrameOperator(BaseSQLOperator):
     """Operator executing SQL and returning a pandas DataFrame."""
 
+    _operation_kind: ClassVar[OperationKind] = 'dataframe'
+
     def execute(self, context: 'Context') -> 'pd.DataFrame':
-        _ = context
+        _resolve_exec_sql(self, context)
         if not self.source_conn:
             raise ValueError(f'source_conn is required for {self.__class__.__name__}.')
         t0 = time.monotonic()
@@ -534,9 +785,11 @@ class SQLDataFrameOperator(BaseSQLOperator):
 class SQLRecordsOperator(BaseSQLOperator):
     """Operator executing SQL and returning list records without pandas."""
 
+    _operation_kind: ClassVar[OperationKind] = 'records'
+
     def __init__(
         self,
-        sql: str,
+        sql: 'str | File | Any | None' = None,  # noqa: ANN401
         source_conn: str | None = None,
         *,
         as_dict: bool = True,
@@ -554,11 +807,12 @@ class SQLRecordsOperator(BaseSQLOperator):
             **kwargs,
         )
         self.as_dict = as_dict
+        self.definition = self._build_definition(as_dict=as_dict)
 
     def execute(
         self, context: 'Context'
     ) -> list[dict[str, Any]] | list[tuple[Any, ...]]:
-        _ = context
+        _resolve_exec_sql(self, context)
         if not self.source_conn:
             raise ValueError(f'source_conn is required for {self.__class__.__name__}.')
         t0 = time.monotonic()
@@ -576,8 +830,10 @@ class SQLRecordsOperator(BaseSQLOperator):
 class SQLScalarOperator(BaseSQLOperator):
     """Operator executing SQL and returning a single scalar value without pandas."""
 
+    _operation_kind: ClassVar[OperationKind] = 'scalar'
+
     def execute(self, context: 'Context') -> object:
-        _ = context
+        _resolve_exec_sql(self, context)
         if not self.source_conn:
             raise ValueError(f'source_conn is required for {self.__class__.__name__}.')
         t0 = time.monotonic()
@@ -695,10 +951,11 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         'template_vars',
         'query_params',
     )
+    _operation_kind: ClassVar[OperationKind] = 'check'
 
     def __init__(
         self,
-        sql: str,
+        sql: 'str | File | Any | None' = None,  # noqa: ANN401
         source_conn: str | None = None,
         source_table: Table | Sequence[Table] | None = None,
         template_vars: dict[str, Any] | None = None,
@@ -711,8 +968,22 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         job_timeout_ms: int | None = None,
         priority: Literal['INTERACTIVE', 'BATCH'] | str | None = None,
         maximum_bytes_billed: int | None = None,
+        *,
+        sql_file: str | Path | None = None,
+        sql_search_dirs: Sequence[str | Path] = (),
+        sql_caller_dir: str | Path | None = None,
+        _sql_provider: SQLProvider | None = None,
+        _extra_input_containers: tuple[object, ...] = (),
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
+        resolved_sql, provider, tv_copy = _init_sql_source(
+            sql,
+            sql_file,
+            tuple(sql_search_dirs),
+            sql_caller_dir,
+            _sql_provider,
+            template_vars,
+        )
         if source_conn and 'conn_id' not in kwargs:
             kwargs['conn_id'] = source_conn
         if query_params is not None and 'parameters' not in kwargs:
@@ -724,11 +995,14 @@ class SQLCheckOperator(BaseSQLCheckOperator):
             if k in kwargs
         }
         op_kw, extra = split_operator_kwargs(kwargs)
-        tv_copy = dict(template_vars) if template_vars else {}
-        inlets = collect_inlet_assets(source_table, tv_copy, extra, dynamic_params)
+        extra_containers = tuple(_extra_input_containers)
+        inlets = collect_inlet_assets(
+            source_table, tv_copy, extra, dynamic_params, *extra_containers
+        )
         if inlets:
             op_kw.setdefault('inlets', inlets)
-        super().__init__(sql=sql, **op_kw, **pkw)
+        super().__init__(sql=resolved_sql, **op_kw, **pkw)
+        self.source_conn = source_conn or cast('str | None', pkw.get('conn_id'))
         self.source_table = source_table
         self.template_vars: dict[str, Any] = tv_copy
         self.query_params: dict[str, Any] | None = (
@@ -741,6 +1015,36 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         self.priority = priority
         self.maximum_bytes_billed = maximum_bytes_billed
         self.dynamic_params = _attach_dyn(self, extra, dynamic_params)
+        self._sql_provider: SQLProvider = provider
+        self._extra_input_containers: tuple[object, ...] = extra_containers
+        self.definition = self._build_definition()
+
+    def _build_definition(self) -> SQLTransformationDefinition:
+        policy = ExecutionPolicy(
+            dry_run=False,
+            location=self.location,
+            lock_timeout=self.lock_timeout,
+            statement_timeout=self.statement_timeout,
+            job_timeout_ms=self.job_timeout_ms,
+            priority=self.priority,
+            maximum_bytes_billed=self.maximum_bytes_billed,
+        )
+        return _build_transformation_definition(
+            operation=self._operation_kind,
+            provider=self._sql_provider,
+            source_conn=self.source_conn,
+            source_table=self.source_table,
+            template_vars=self.template_vars,
+            dynamic_params=self.dynamic_params,
+            extra_input_containers=self._extra_input_containers,
+            query_params=self.query_params,
+            parameters=self.parameters,
+            policy=policy,
+        )
+
+    def inspect_static(self) -> StaticSQLInspection:
+        """Return static inspection metadata for this operator's SQL source."""
+        return self.definition.inspect_static()
 
     def render_template_fields(
         self, context: Mapping[str, Any], jinja_env: object = None
@@ -758,7 +1062,7 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         eff_loc = (
             self.location
             or (hook_loc if isinstance(hook_loc, str) else None)
-            or _source_table_location(self.source_table)
+            or self.definition.effective_location()
         )
         prio = (
             cast("Literal['INTERACTIVE', 'BATCH']", self.priority)
@@ -803,6 +1107,7 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         self.log.info('Success.')
 
     def execute(self, context: 'Context') -> None:
+        _resolve_exec_sql(self, context)
         self.log.info('Executing SQL data quality check')
         dialect = _check_conn_dialect(self.conn_id)
         if dialect == 'bigquery' or (
@@ -830,8 +1135,8 @@ class _FixedSQLModeOperator(SQLToTableOperator):
 
     def __init__(
         self,
-        sql: str,
-        output_table: 'Table',
+        sql: 'str | File | Any | None' = None,  # noqa: ANN401
+        output_table: 'Table | None' = None,
         source_conn: str | None = None,
         dry_run_flag: bool = False,
         **kwargs: Any,  # noqa: ANN401
@@ -851,8 +1156,8 @@ class SQLQueryOperator(SQLToTableOperator):
 
     def __init__(
         self,
-        sql: str,
-        output_table: 'Table | None',
+        sql: 'str | File | Any | None' = None,  # noqa: ANN401
+        output_table: 'Table | None' = None,
         source_conn: str | None = None,
         dry_run_flag: bool = False,
         pre_truncate: bool = False,
@@ -898,9 +1203,9 @@ class SQLMergeOperator(SQLToTableOperator):
 
     def __init__(
         self,
-        sql: str,
-        output_table: 'Table',
-        conflict_columns: Sequence[str],
+        sql: 'str | File | Any | None' = None,  # noqa: ANN401
+        output_table: 'Table | None' = None,
+        conflict_columns: Sequence[str] = (),
         update_columns: Sequence[str] | None = None,
         source_conn: str | None = None,
         pre_truncate: bool = False,
@@ -929,9 +1234,9 @@ class SQLDeleteInsertOperator(SQLToTableOperator):
 
     def __init__(
         self,
-        sql: str,
-        output_table: 'Table',
-        delete_where: str,
+        sql: 'str | File | Any | None' = None,  # noqa: ANN401
+        output_table: 'Table | None' = None,
+        delete_where: str = '',
         source_conn: str | None = None,
         dry_run_flag: bool = False,
         **kwargs: Any,  # noqa: ANN401

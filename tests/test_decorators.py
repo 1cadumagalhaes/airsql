@@ -1,12 +1,16 @@
-"""Unit tests for @sql.* decorators with real Airflow 3 @task and BaseOperator."""
+"""Unit tests for @sql.* decorators with real Airflow 3 TaskFlow decorators."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from airflow.providers.common.sql.operators.sql import (
+    SQLCheckOperator as BaseSQLCheckOperator,
+)
 from airflow.sdk import DAG, Asset, task
 from google.cloud import bigquery as bq
 
@@ -29,13 +33,16 @@ from airsql.table import Table
 from tests.conftest import FakeBigQueryHook, FakePGConn, FakePostgresHook
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     import pandas as pd
 
 
+def _op(arg: object) -> Any:
+    """Return the operator wrapped by a decorator-built ``XComArg``."""
+    return cast('Any', arg).operator
+
+
 class TestSQLDecorators:
-    """Verify @sql.* operator construction, execution, dry_run, and Airflow 3 @task outlets."""
+    """Verify @sql.* construction, runtime SQL rendering, dry_run, and outlets."""
 
     def test_ddl_decorator_executes_and_honors_dry_run(
         self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
@@ -51,7 +58,7 @@ class TestSQLDecorators:
         def create_idx() -> str:
             return 'CREATE INDEX idx_a ON public.t (id)'
 
-        op = create_idx()
+        op = _op(create_idx())
         assert isinstance(op, SQLToTableOperator)
         assert isinstance(op.mode, modes.ExecuteDDL)
         assert op.execute({}) == 'ddl'
@@ -68,7 +75,7 @@ class TestSQLDecorators:
         def create_bq_tbl() -> str:
             return 'CREATE TABLE ds.t (id INT64)'
 
-        dry_op = create_bq_tbl()
+        dry_op = _op(create_bq_tbl())
         assert dry_op.is_dry_run is True
         assert dry_op.execute({}) == 'ddl'
         assert len(bq_hook.client.queries) == 1
@@ -87,17 +94,13 @@ class TestSQLDecorators:
         def trunc() -> str:
             return 'SELECT 1'
 
-        assert isinstance(rep(), SQLReplaceOperator)
-        assert isinstance(trunc(), SQLTruncateOperator)
+        assert isinstance(_op(rep()), SQLReplaceOperator)
+        assert isinstance(_op(trunc()), SQLTruncateOperator)
 
     def test_extract_and_load_carries_outlets_and_honors_dry_run(
         self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
     ) -> None:
         dst = Table(conn_id='postgres_conn', table_name='public.dst')
-        monkeypatch.setattr(
-            'airsql.decorators.get_current_context',
-            lambda: {'ds': '2026-01-15', 'params': {}},
-        )
         pg_conn = FakePGConn()
         monkeypatch.setattr(
             PostgresBackend,
@@ -115,7 +118,8 @@ class TestSQLDecorators:
         outlets = etl_load_task.kwargs['outlets']
         assert outlets == [Asset(uri='airsql://postgres/postgres_conn/public.dst')]
 
-        res = etl_load_task.function()
+        op = _op(etl_load())
+        res = op.execute({'ds': '2026-01-15', 'params': {}})
         assert res == 'public.dst'
         assert pg_conn.commits == 0
         assert pg_conn.rollbacks == 1
@@ -129,10 +133,6 @@ class TestSQLDecorators:
     ) -> None:
         dst = Table(conn_id='bigquery_conn', table_name='ds.dst')
         src_tbl = Table(conn_id='bigquery_conn', table_name='ds.src')
-        monkeypatch.setattr(
-            'airsql.decorators.get_current_context',
-            lambda: {'ds': '2026-01-15', 'params': {}},
-        )
         bq_hook = FakeBigQueryHook()
         monkeypatch.setattr(
             BigQueryBackend,
@@ -158,7 +158,8 @@ class TestSQLDecorators:
         assert etl_merge_task.kwargs['inlets'] == [
             Asset(uri='airsql://bigquery/bigquery_conn/ds.src')
         ]
-        res = etl_merge_task.function()
+        op = _op(etl_merge())
+        res = op.execute({'ds': '2026-01-15', 'params': {}})
         assert res == 'ds.dst'
         assert len(bq_hook.client.queries) == 1
         assert bq_hook.client.queries[0][1].dry_run is True
@@ -184,7 +185,7 @@ class TestSQLDecorators:
         def mapped_op() -> str:
             return 'SELECT 1'
 
-        op = mapped_op()
+        op = _op(mapped_op())
         assert isinstance(op, SQLAppendOperator)
         assert op.entidade == 'clientes'
         assert op.dynamic_params == {'entidade': 'clientes'}
@@ -234,11 +235,17 @@ class TestSQLDecorators:
         assert pg_conn.executed == []
 
     def test_sql_file_and_check_and_merge_decorators(
-        self, tmp_path: Path, conn_registry: dict[str, str]
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
     ) -> None:
         sql_file = tmp_path / 'sample.sql'
         sql_file.write_text('SELECT 1 AS id', encoding='utf-8')
         dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        monkeypatch.setattr(
+            SQLToTableOperator, 'execute', lambda self, ctx: 'stub-merge'
+        )
 
         @sql.merge(
             output_table=dst,
@@ -249,17 +256,33 @@ class TestSQLDecorators:
         def merge_from_file() -> None:
             return None
 
-        op_m = merge_from_file()
+        op_m = _op(merge_from_file())
         assert isinstance(op_m, SQLMergeOperator)
+        assert op_m.definition.inspect_static().sql_status == 'file'
+        assert op_m.sql != 'SELECT 1 AS id'
+
+        reads: list[str] = []
+        read_text = Path.read_text
+
+        def _track(p: Path, *args: Any, **kwargs: Any) -> str:
+            reads.append(str(p))
+            return read_text(p, *args, **kwargs)
+
+        monkeypatch.setattr(Path, 'read_text', _track)
+        op_m.render_template_fields({})
+        assert reads == []
+        assert op_m.execute({}) == 'stub-merge'
+        assert reads == [str(sql_file)]
         assert op_m.sql == 'SELECT 1 AS id'
 
         @sql.check(conn_id='postgres_conn')
         def check_fn() -> str:
             return 'SELECT COUNT(*) FROM public.dst'
 
-        op_c = check_fn()
+        op_c = _op(check_fn())
         assert isinstance(op_c, SQLCheckOperator)
         assert op_c.conn_id == 'postgres_conn'
+        assert op_c.definition.inspect_static().sql_status == 'unresolved'
 
     def test_custom_task_id_kwarg_does_not_collide(
         self, conn_registry: dict[str, str]
@@ -270,7 +293,7 @@ class TestSQLDecorators:
         def fn() -> str:
             return 'SELECT 1'
 
-        op = fn()
+        op = _op(fn())
         assert op.task_id == 'custom_id'
 
     def test_delete_insert_update_where_inlets_records_and_scalar_decorators(
@@ -293,7 +316,7 @@ class TestSQLDecorators:
         def di_fn() -> str:
             return 'SELECT * FROM {{ source_table }} WHERE dt = %(dt)s'
 
-        op_di = di_fn()
+        op_di = _op(di_fn())
         assert isinstance(op_di, SQLDeleteInsertOperator)
         assert op_di.mode == modes.DeleteInsert(where="dt = '2026-01-15'")
         assert op_di.inlets == [src.as_asset()]
@@ -309,7 +332,7 @@ class TestSQLDecorators:
         def m_fn() -> str:
             return 'SELECT 1 AS id, 2 AS v'
 
-        op_m = m_fn()
+        op_m = _op(m_fn())
         assert isinstance(op_m, SQLMergeOperator)
         assert op_m.mode == modes.Merge(('id',), None, False, 'target.v <> EXCLUDED.v')
 
@@ -346,10 +369,6 @@ class TestSQLDecorators:
             ('id',), None, True, 'target.name <> EXCLUDED.name'
         )
 
-        monkeypatch.setattr(
-            'airsql.decorators.get_current_context',
-            lambda: {'ds': '2026-01-15', 'params': {}},
-        )
         desc = [SimpleNamespace(name='id'), SimpleNamespace(name='name')]
         pg_conn = FakePGConn(
             query_handler=lambda s, p: {
@@ -374,7 +393,7 @@ class TestSQLDecorators:
 
         rec_task = cast('Any', rec_fn)
         assert rec_task.kwargs['inlets'] == [src.as_asset()]
-        assert rec_task.function() == [(1, 'alice')]
+        assert _op(rec_fn()).execute({'params': {}}) == [(1, 'alice')]
         assert pg_conn.executed[-1] == (
             'SELECT id, name FROM public.src WHERE id = %(id)s',
             {'id': 1},
@@ -386,7 +405,7 @@ class TestSQLDecorators:
 
         sc_task = cast('Any', sc_fn)
         assert sc_task.kwargs['inlets'] == [src.as_asset()]
-        assert sc_task.function() == 1
+        assert _op(sc_fn()).execute({'params': {}}) == 1
 
     def test_decorator_forwards_maximum_bytes_billed_and_check_query_params(
         self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
@@ -401,7 +420,7 @@ class TestSQLDecorators:
         def bq_fn() -> str:
             return 'SELECT 1'
 
-        op = bq_fn()
+        op = _op(bq_fn())
         assert isinstance(op, SQLAppendOperator)
         assert op.maximum_bytes_billed == 9_000_000
 
@@ -412,7 +431,7 @@ class TestSQLDecorators:
         def chk_fn() -> str:
             return 'SELECT COUNT(*) FROM public.t WHERE dt = %(ds)s'
 
-        chk_op = chk_fn()
+        chk_op = _op(chk_fn())
         assert isinstance(chk_op, SQLCheckOperator)
         assert chk_op.query_params == {'ds': '{{ ds }}'}
         assert chk_op.parameters == {'ds': '{{ ds }}'}
@@ -429,10 +448,6 @@ class TestSQLDecorators:
             'test-project.ds.dst', schema=schema
         )
         bq_hook.client.default_schema = schema
-        monkeypatch.setattr(
-            'airsql.decorators.get_current_context',
-            lambda: {'ds': '2026-01-15', 'params': {}},
-        )
         monkeypatch.setattr(BigQueryBackend, '_get_hook', lambda self: bq_hook)
 
         @sql.extract_and_merge(
@@ -444,7 +459,7 @@ class TestSQLDecorators:
         def em_fn() -> str:
             return "SELECT 1 AS id, '2026-01-15' AS dt"
 
-        cast('Any', em_fn).function()
+        _op(em_fn()).execute({'ds': '2026-01-15', 'params': {}})
         merge_sql = bq_hook.client.queries[-1][0]
         assert "target.dt = '2026-01-15'" in merge_sql
 
@@ -559,10 +574,6 @@ class TestSQLDecorators:
             'Any', __import__('pandas').DataFrame({'v': [1]})
         )
         monkeypatch.setattr(BigQueryBackend, '_get_hook', lambda self: bq_hook)
-        monkeypatch.setattr(
-            'airsql.decorators.get_current_context',
-            lambda: {'ds': '2026-01-15', 'params': {}},
-        )
 
         out_tbl = Table(conn_id='bigquery_conn', table_name='ds.ddl_out', location='EU')
 
@@ -570,7 +581,7 @@ class TestSQLDecorators:
         def ddl_with_loc() -> str:
             return 'CREATE TABLE ds.ddl_out (id INT64)'
 
-        ddl_op = ddl_with_loc()
+        ddl_op = _op(ddl_with_loc())
         assert isinstance(ddl_op, SQLToTableOperator)
         assert ddl_op.output_table is None
         assert ddl_op.location == 'EU'
@@ -584,7 +595,7 @@ class TestSQLDecorators:
         def ddl_override_loc() -> str:
             return 'CREATE TABLE ds.ddl_out (id INT64)'
 
-        ddl_override = ddl_override_loc()
+        ddl_override = _op(ddl_override_loc())
         assert ddl_override.location == 'asia-east1'
         ddl_override.execute({})
         assert bq_hook.client.queries[-1][2] == 'asia-east1'
@@ -603,13 +614,13 @@ class TestSQLDecorators:
         def df_loc() -> str:
             return 'SELECT 1'
 
-        cast('Any', rec_loc).function()
+        _op(rec_loc()).execute({})
         assert bq_hook.client.queries[-1][2] == 'asia-northeast1'
 
-        cast('Any', sc_loc).function()
+        _op(sc_loc()).execute({})
         assert bq_hook.client.queries[-1][2] == 'EU'
 
-        cast('Any', df_loc).function()
+        _op(df_loc()).execute({})
         assert bq_hook.client.queries[-1][2] == 'southamerica-east1'
 
         @sql.check(
@@ -621,7 +632,7 @@ class TestSQLDecorators:
         def chk_bq() -> str:
             return 'SELECT @v'
 
-        chk_op = chk_bq()
+        chk_op = _op(chk_bq())
         assert isinstance(chk_op, SQLCheckOperator)
         chk_op.execute({})
         _, cfg, loc = bq_hook.client.queries[-1]
@@ -631,6 +642,26 @@ class TestSQLDecorators:
     def test_location_template_variable_and_function_param_not_stripped(
         self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
     ) -> None:
+        monkeypatch.setattr(BaseSQLCheckOperator, 'execute', lambda self, ctx: None)
+
+        @sql.check(conn_id='postgres_conn')
+        def check_fn_location(location: str) -> str:
+            return "SELECT COUNT(*) > 0 FROM t WHERE loc = '{{ location }}'"
+
+        fn_op = _op(check_fn_location(location='warehouse_7'))
+        fn_op.execute({})
+        assert fn_op.location is None
+        assert fn_op.sql == "SELECT COUNT(*) > 0 FROM t WHERE loc = 'warehouse_7'"
+
+        @sql.check(conn_id='postgres_conn', location='warehouse_8')
+        def check_kw_location() -> str:
+            return "SELECT COUNT(*) > 0 FROM t WHERE loc = '{{ location }}'"
+
+        kw_op = _op(check_kw_location())
+        kw_op.execute({})
+        assert kw_op.location == 'warehouse_8'
+        assert kw_op.sql == "SELECT COUNT(*) > 0 FROM t WHERE loc = 'warehouse_8'"
+
         pg_conn = FakePGConn(
             query_handler=lambda sql_q, p: {
                 'description': [SimpleNamespace(name='id')],
@@ -642,34 +673,12 @@ class TestSQLDecorators:
             '_get_hook',
             lambda self: FakePostgresHook(self.conn_id, pg_conn),
         )
-        monkeypatch.setattr(
-            'airsql.decorators.get_current_context',
-            lambda: {'ds': '2026-01-15', 'params': {}},
-        )
-
-        @sql.check(conn_id='postgres_conn')
-        def check_fn_location(location: str) -> str:
-            return "SELECT COUNT(*) > 0 FROM t WHERE loc = '{{ location }}'"
-
-        fn_op = check_fn_location(location='warehouse_7')
-        fn_op.render_template_fields({})
-        assert fn_op.location is None
-        assert fn_op.sql == "SELECT COUNT(*) > 0 FROM t WHERE loc = 'warehouse_7'"
-
-        @sql.check(conn_id='postgres_conn', location='warehouse_8')
-        def check_kw_location() -> str:
-            return "SELECT COUNT(*) > 0 FROM t WHERE loc = '{{ location }}'"
-
-        kw_op = check_kw_location()
-        kw_op.render_template_fields({})
-        assert kw_op.location == 'warehouse_8'
-        assert kw_op.sql == "SELECT COUNT(*) > 0 FROM t WHERE loc = 'warehouse_8'"
 
         @sql.dataframe(source_conn='postgres_conn', location='warehouse_9')
         def df_kw_location() -> str:
             return "SELECT * FROM t WHERE loc = '{{ location }}'"
 
-        cast('Any', df_kw_location).function()
+        _op(df_kw_location()).execute({})
         assert any(
             q == "SELECT * FROM t WHERE loc = 'warehouse_9'"
             for q, _ in pg_conn.executed

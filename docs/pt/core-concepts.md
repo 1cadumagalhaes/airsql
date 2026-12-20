@@ -123,6 +123,27 @@ Backends de banco de dados suportados atualmente:
 
 As conexões devem ser configuradas com as credenciais apropriadas para cada tipo de banco de dados. O AirSQL detecta automaticamente o tipo de conexão com base no campo `conn_type`.
 
+## Definições Lógicas de Transformação
+
+Tanto os decorators `@sql.*` quanto os operadores diretos compartilham um modelo lógico imutável de `airsql.definition`. `op.definition` (ou `get_sql_definition(target)` para operadores, `XComArg`s e stubs de decorator) retorna um `SQLTransformationDefinition` congelado (*frozen*) que descreve:
+
+- `operation` (`write`, `ddl`, `dataframe`, `records`, `scalar` ou `check`)
+- `provider`: `StaticSQL` (SQL inline), `SQLFileSource` (arquivo SQL preguiçoso) ou `CallableSQL` (callable avaliado em tempo de execução)
+- `source_conn`, `inputs` deduplicados (entradas `TableInput`) e `output`
+- `write_mode` (`Append`, `Replace`, `Merge` etc.), `policy` (`ExecutionPolicy`), `timestamp_column` e `as_dict`
+- `parameter_names` ordenados (apenas nomes, nunca os valores dos parâmetros)
+
+`to_dict()` é seguro para JSON e exclui kwargs de operadores do Airflow, valores secretos/de parâmetros, caminhos de resolução do host (`caller_dir`/`search_dirs`) e consultas a conexões. `inspect_static()` (ou `inspect_static(target)`) retorna um `StaticSQLInspection` sem ler arquivos nem conectar: SQL inline reporta `sql_status='static'` com `is_resolved=True` (e `has_templates`), enquanto arquivos SQL reportam `sql_status='file'` e callables dinâmicos reportam `sql_status='unresolved'`; ambos permanecem com `is_resolved=False` e incluem um `unresolved_reason`.
+
+```python
+from airsql.definition import get_sql_definition, inspect_static
+from airsql.operators import SQLQueryOperator
+
+op = SQLQueryOperator(task_id='load', sql='SELECT 1', source_conn='postgres_conn')
+get_sql_definition(op) is op.definition  # True
+inspect_static(op).sql_status  # 'static'
+```
+
 ## Decorators vs Operadores Diretos
 
 O AirSQL oferece duas formas de criar operadores:
@@ -157,17 +178,16 @@ summary_task = SQLQueryOperator(
 
 A abordagem com decorators é recomendada para a maioria dos casos de uso, pois oferece uma sintaxe mais limpa e trata vários padrões comuns automaticamente.
 
+Todos os 13 decorators SQL (`@sql.query`, `@sql.append`, `@sql.replace`, `@sql.truncate`, `@sql.merge`, `@sql.delete_insert`, `@sql.ddl`, `@sql.dataframe`, `@sql.records`, `@sql.scalar`, `@sql.check`, `@sql.extract_and_load` e `@sql.extract_and_merge`) executam o callable uma vez por tentativa da task em tempo de execução, nunca durante o parsing da DAG. Eles renderizam Jinja em uma única passagem e suportam nativamente `.expand(...)`, `.partial(...).expand(...)`, `.override(...)` e entradas `XComArg`. Chamar uma função decorada retorna um `XComArg` do Airflow encapsulando o operador do AirSQL; use `.operator` quando precisar do operador subjacente.
+
+Operadores diretos compartilham a mesma definição lógica (`op.definition` / `op.inspect_static()`) e suportam `sql_file` e `File` de forma preguiçosa (*lazy*) em tempo de execução.
+
 ## Dynamic Task Mapping
 
-O AirSQL suporta o mapeamento dinâmico de tasks do Airflow por meio do parâmetro `dynamic_params`:
+Todos os decorators SQL `@sql.*` são baseados em TaskFlow e suportam `.expand(...)`, `.partial(...).expand(...)`, `.override(...)` e entradas `XComArg` diretamente. Operadores diretos (como `SQLQueryOperator`) suportam `.partial(...).expand(...)` além de `dynamic_params`:
 
 ```python
-@sql.query(
-    output_table=Table(
-        conn_id='postgres_conn', table_name='reports.{{ region }}_summary'
-    ),
-    source_conn='postgres_conn',
-)
+@sql.dataframe(source_conn='postgres_conn')
 def regional_summary(region):
     return f"SELECT COUNT(*) as total FROM orders WHERE region = '{region}'"
 
@@ -177,7 +197,27 @@ regions = ['us-east', 'us-west', 'eu-central']
 tasks = regional_summary.expand(region=regions)
 ```
 
-Isso permite criar múltiplas instâncias de tasks dinamicamente com base nos dados de entrada.
+Cada instância mapeada de task avalia seu callable decorado em tempo de execução, criando múltiplas instâncias de tasks dinamicamente com base nos dados de entrada.
+
+## Notas de Migração
+
+Se você está atualizando de uma versão em que os decorators retornavam operadores de forma imediata, revise estas mudanças de comportamento.
+
+### 1. Decorators retornam `XComArg`
+
+`@sql.query`, `@sql.append`, `@sql.replace`, `@sql.truncate`, `@sql.merge`, `@sql.delete_insert`, `@sql.ddl` e `@sql.check` agora retornam um `XComArg` do Airflow (alinhados com `@sql.dataframe`, `@sql.records`, `@sql.scalar`, `@sql.extract_and_load` e `@sql.extract_and_merge`). Use `.operator` no valor retornado para inspecionar o operador encapsulado quando precisar. `@sql.load_dataframe` e `@sql.merge_dataframe` continuam retornando `DataFrameLoadOperator` e `DataFrameMergeOperator`, com execução preguiçosa (*lazy*) de `dataframe_callable`.
+
+### 2. SQL executa no tempo da tentativa da task
+
+Callables que produzem SQL e leituras de `sql_file` executam em tempo de execução da tentativa da task (uma vez por tentativa), nunca durante o parsing da DAG. Efeitos colaterais ou erros de validação dentro de funções decoradas agora rodam no tempo de execução da task (e novamente em retries).
+
+### 3. Configure atributos do operador por argumentos
+
+Passe kwargs do Airflow (`retries`, `retry_delay`, `task_id`, `pool` etc.) diretamente para `@sql.*(...)` ou via `.override(...)`, em vez de mutar atributos no objeto retornado.
+
+### 4. Nomes reservados do contexto do Airflow
+
+Conforme o `DecoratedOperator` do Airflow, parâmetros com nomes de chaves de contexto do Airflow (por exemplo, `ds`, `ti`, `params`) não podem declarar defaults diferentes de `None` nas funções decoradas.
 
 ## Segurança e Modelo de Execução
 

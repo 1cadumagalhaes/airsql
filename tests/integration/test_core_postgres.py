@@ -29,6 +29,12 @@ if TYPE_CHECKING:
 
     from tests.integration.conftest import RealPostgresHook
 
+
+def _op(arg: object) -> Any:
+    """Return the operator wrapped by a decorator-built ``XComArg``."""
+    return cast('Any', arg).operator
+
+
 pytestmark = pytest.mark.integration
 
 
@@ -59,9 +65,9 @@ class TestDDLAndDryRun:
                 SELECT id, name, balance FROM public.accounts WHERE balance >= 0;
             """
 
-        op1 = create_base()
+        op1 = _op(create_base())
         assert op1.execute({}) == 'ddl'
-        op2 = alter_and_view()
+        op2 = _op(alter_and_view())
         assert op2.execute({}) == 'ddl'
 
         with pg_engine.connect() as conn:
@@ -88,7 +94,7 @@ class TestDDLAndDryRun:
         def dry_ddl() -> str:
             return 'CREATE TABLE public.should_not_exist (id INT)'
 
-        dry_ddl().execute({})
+        _op(dry_ddl()).execute({})
         with pg_engine.connect() as conn:
             missing = conn.execute(
                 text("SELECT to_regclass('public.should_not_exist') IS NOT NULL")
@@ -102,7 +108,7 @@ class TestDDLAndDryRun:
         def dry_query() -> str:
             return 'SELECT id, name FROM public.accounts'
 
-        dry_query().execute({})
+        _op(dry_query()).execute({})
         with pg_engine.connect() as conn:
             target_exists = conn.execute(
                 text("SELECT to_regclass('public.explain_target') IS NOT NULL")
@@ -239,13 +245,13 @@ class TestServerSideSQLDecorators:
         def initial_load() -> str:
             return 'SELECT id, status, amount FROM public.src_events WHERE id = 1'
 
-        initial_load().execute({})
+        _op(initial_load()).execute({})
 
         @sql.append(output_table=dst, source_conn='postgres_default')
         def append_second() -> str:
             return 'SELECT id, status, amount FROM public.src_events WHERE id = 2'
 
-        append_second().execute({})
+        _op(append_second()).execute({})
 
         with pg_engine.connect() as conn:
             rows = conn.execute(
@@ -258,7 +264,7 @@ class TestServerSideSQLDecorators:
         def replace_all() -> str:
             return 'SELECT id, status, amount FROM public.src_events WHERE id = 1'
 
-        replace_all().execute({})
+        _op(replace_all()).execute({})
         with pg_engine.connect() as conn:
             rows = conn.execute(
                 text('SELECT id, status, amount FROM public.dst_events ORDER BY id')
@@ -275,7 +281,7 @@ class TestServerSideSQLDecorators:
         def truncate_and_load() -> str:
             return 'SELECT id, status, amount FROM public.src_events'
 
-        truncate_and_load().execute({})
+        _op(truncate_and_load()).execute({})
         with pg_engine.connect() as conn:
             pk_count = conn.execute(
                 text("""
@@ -304,7 +310,7 @@ class TestServerSideSQLDecorators:
                 SELECT 3 AS id, 'new' AS status, 30 AS amount
             """
 
-        merge_updates().execute({})
+        _op(merge_updates()).execute({})
         with pg_engine.connect() as conn:
             rows = conn.execute(
                 text('SELECT id, status, amount FROM public.dst_events ORDER BY id')
@@ -372,7 +378,7 @@ class TestTrailingSemicolons:
         def append_row() -> str:
             return append_sql
 
-        append_row().execute({})
+        _op(append_row()).execute({})
         with pg_engine.connect() as conn:
             rows = conn.execute(
                 text('SELECT id, status, amount, tag FROM public.semi_dst ORDER BY id')
@@ -397,7 +403,7 @@ class TestTrailingSemicolons:
         def merge_rows() -> str:
             return merge_sql
 
-        merge_rows().execute({})
+        _op(merge_rows()).execute({})
         with pg_engine.connect() as conn:
             rows = conn.execute(
                 text('SELECT id, status, amount, tag FROM public.semi_dst ORDER BY id')
@@ -423,7 +429,7 @@ class TestTrailingSemicolons:
         def dry_query() -> str:
             return dry_sql
 
-        dry_query().execute({})
+        _op(dry_query()).execute({})
 
         backend = PostgresBackend('postgres_default')
         summary = backend.execute_sql_to_table(
@@ -439,7 +445,7 @@ class TestTrailingSemicolons:
         def dry_existing() -> str:
             return dry_sql
 
-        dry_existing().execute({})
+        _op(dry_existing()).execute({})
         with pg_engine.connect() as conn:
             dry_exists = conn.execute(
                 text("SELECT to_regclass('public.semi_dry') IS NOT NULL")
@@ -834,7 +840,7 @@ class TestTemporaryTablesAndSessions:
             def build_schema_tmp() -> str:
                 return "SELECT 10 AS id, 'beta' AS label"
 
-            build_schema_tmp().execute({})
+            _op(build_schema_tmp()).execute({})
             SQLQueryOperator(
                 task_id='schema_tmp_op',
                 sql="SELECT 20 AS id, 'gamma' AS label",
@@ -1344,7 +1350,7 @@ class TestDeleteInsertConditionalMergeAndTimeouts:
         def refresh_us() -> str:
             return "SELECT 4 AS id, 'US' AS region, 40 AS amount"
 
-        refresh_us().execute({})
+        _op(refresh_us()).execute({})
 
         with pg_engine.connect() as conn:
             rows = conn.execute(
@@ -1410,7 +1416,7 @@ class TestDeleteInsertConditionalMergeAndTimeouts:
                 SELECT 3 AS id, 2 AS source_priority, 'inserted' AS val
             """
 
-        merge_by_priority().execute({})
+        _op(merge_by_priority()).execute({})
 
         with pg_engine.connect() as conn:
             rows = conn.execute(
@@ -1475,7 +1481,6 @@ class TestRecordsAndScalarDecorators:
         self,
         pg_engine: Engine,
         pg_reset: Callable[[], None],
-        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         pg_reset()
         with pg_engine.begin() as conn:
@@ -1488,11 +1493,6 @@ class TestRecordsAndScalarDecorators:
                 INSERT INTO public.raw_items VALUES (1, 'alice'), (2, 'bob');
             """)
             )
-
-        monkeypatch.setattr(
-            'airsql.decorators.get_current_context',
-            lambda: {'params': {}},
-        )
 
         @sql.records(source_conn='postgres_default', as_dict=True)
         def fetch_dicts() -> str:
@@ -1514,12 +1514,12 @@ class TestRecordsAndScalarDecorators:
         def get_missing() -> str:
             return 'SELECT name FROM public.raw_items WHERE id = 999'
 
-        dicts = cast('Any', fetch_dicts).function()
-        tuples = cast('Any', fetch_tuples).function()
+        dicts = _op(fetch_dicts()).execute({})
+        tuples = _op(fetch_tuples()).execute({})
         assert dicts == [{'id': 1, 'name': 'alice'}, {'id': 2, 'name': 'bob'}]
         assert isinstance(dicts[0], dict)
         assert tuples == [(1, 'alice'), (2, 'bob')]
         assert isinstance(tuples[0], tuple)
-        assert cast('Any', count_items).function() == 2
-        assert cast('Any', get_name).function() == 'alice'
-        assert cast('Any', get_missing).function() is None
+        assert _op(count_items()).execute({}) == 2
+        assert _op(get_name()).execute({}) == 'alice'
+        assert _op(get_missing()).execute({}) is None

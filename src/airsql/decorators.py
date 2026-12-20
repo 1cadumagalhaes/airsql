@@ -4,19 +4,33 @@ import inspect
 from collections.abc import Callable, Mapping, Sequence
 from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from airflow.sdk import get_current_context, task
+from airflow.sdk.bases.decorator import (
+    DecoratedOperator,
+    determine_kwargs,
+    task_decorator_factory,
+)
+from airflow.sdk.definitions._internal.types import SET_DURING_EXECUTION
+from airflow.sdk.definitions.context import context_merge
 
 from airsql import modes
 from airsql import operators as _ops
-from airsql.file import File, resolve_sql_path
+from airsql.definition import (
+    CallableSQL,
+    SQLFileSource,
+    materialize_callable_sql,
+    resolve_file_sql,
+)
 
 if TYPE_CHECKING:
+    from airflow.sdk import Context
+    from airflow.sdk.bases.decorator import TaskDecorator
+
+    from airsql.definition import SQLProvider, SQLTransformationDefinition
     from airsql.table import Table
 
 type _Fn = Callable[..., Any]
-type _Dec = Callable[[_Fn], _Fn]
 
 
 def _fname(fn: _Fn) -> str:
@@ -39,6 +53,34 @@ def _caller_dir() -> Path | None:
     finally:
         del frame, caller
     return None
+
+
+def _bound_args(
+    fn: _Fn, args: Sequence[Any], kwargs: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Bind call arguments (plus declared defaults) without invoking ``fn``."""
+    bound = inspect.signature(fn).bind_partial(*args, **kwargs)
+    bound.apply_defaults()
+    return dict(bound.arguments)
+
+
+def _render_context(
+    context: Mapping[str, Any],
+    file_vars: Mapping[str, Any],
+    template_vars: Mapping[str, Any],
+    bound_args: Mapping[str, Any],
+    source_table: object,
+) -> dict[str, Any]:
+    """Build the single-pass render context, lowest precedence first."""
+    rctx = dict(context)
+    if 'params' in rctx:
+        rctx['params'] = _ops._sanitize_template_values(rctx['params'])
+    rctx.update(_sanitize_airflow_params(file_vars))
+    rctx.update(template_vars)
+    rctx.update(bound_args)
+    if source_table is not None:
+        rctx.setdefault('source_table', source_table)
+    return rctx
 
 
 _OP_EXEC_KEYS = (
@@ -81,89 +123,386 @@ def _prep_op(
     return op_kw, clean, bool(clean.pop('dry_run', dry))
 
 
+class _SQLCallableMixin(DecoratedOperator):
+    """TaskFlow glue that resolves SQL from a callable or file at execution time."""
+
+    overwrite_rtif_after_execution: bool = True
+
+    definition: 'SQLTransformationDefinition'
+    template_vars: dict[str, Any]
+    source_table: object
+
+    def __init__(
+        self,
+        *,
+        python_callable: _Fn,
+        op_args: Sequence[Any] | None = None,
+        op_kwargs: Mapping[str, Any] | None = None,
+        sql_file: str | None = None,
+        sql_search_dirs: Sequence[str] = (),
+        sql_caller_dir: str | None = None,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> None:
+        args = tuple(op_args or ())
+        call_kwargs = dict(op_kwargs or {})
+        provider: SQLProvider = CallableSQL.from_callable(python_callable)
+        if sql_file is not None:
+            provider = SQLFileSource(
+                file_path=str(sql_file),
+                caller_dir=None if sql_caller_dir is None else str(sql_caller_dir),
+                search_dirs=tuple(str(entry) for entry in sql_search_dirs),
+                append_sql_suffix=True,
+            )
+        super().__init__(
+            python_callable=python_callable,
+            op_args=args,
+            op_kwargs=call_kwargs,
+            sql=SET_DURING_EXECUTION,
+            _sql_provider=provider,
+            _extra_input_containers=(args, call_kwargs),
+            **kwargs,
+        )
+        self._fields_rendered: bool = False
+        self._jinja_env: object = None
+
+    @property
+    def xcom_push(self) -> bool:
+        """TaskFlow alias for ``do_xcom_push``."""
+        return self.do_xcom_push
+
+    @xcom_push.setter
+    def xcom_push(self, value: bool) -> None:
+        self.do_xcom_push = value
+
+    def render_template_fields(
+        self, context: Mapping[str, Any], jinja_env: object = None
+    ) -> None:
+        """Resolve inputs and render declarative fields; SQL stays lazy."""
+        self._jinja_env = jinja_env
+        input_render_fn = (
+            _ops._make_renderer(self, context, jinja_env) if context else None
+        )
+        self.op_args = _ops._resolve_inputs(self.op_args, context, input_render_fn)
+        self.op_kwargs = _ops._resolve_inputs(self.op_kwargs, context, input_render_fn)
+        bound_args = _bound_args(self.python_callable, self.op_args, self.op_kwargs)
+        _ops._render_sql(
+            cast('Any', self),
+            context,
+            jinja_env,
+            extra_vars=bound_args,
+            skip_sql=True,
+        )
+        self._fields_rendered = True
+
+    def execute(self, context: 'Context') -> Any:  # noqa: ANN401
+        """Materialize the SQL for this attempt, then run the concrete operator."""
+        ctx = cast('Mapping[str, Any]', context)
+        if not self._fields_rendered:
+            self.render_template_fields(ctx)
+        raw_sql, file_vars, bound_args = self._materialize_sql(ctx)
+        rctx = _render_context(
+            ctx, file_vars, self.template_vars, bound_args, self.source_table
+        )
+        render_fn = _ops._make_renderer(self, rctx, self._jinja_env)
+        self.sql = cast('str', _ops._rv(raw_sql, render_fn))
+        return super().execute(context)  # type: ignore[misc]
+
+    def _materialize_sql(
+        self, context: Mapping[str, Any]
+    ) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        args = tuple(self.op_args or ())
+        op_kwargs = dict(self.op_kwargs or {})
+        provider = self.definition.provider
+        if isinstance(provider, SQLFileSource):
+            bound = _bound_args(self.python_callable, args, op_kwargs)
+            return self._read_sql_file(provider, context, bound), {}, bound
+        # Seed with the call kwargs: ``context_merge`` swaps an empty context
+        # for a new dict, so an empty runtime context would drop them.
+        call_context: dict[str, Any] = {**op_kwargs, **dict(context)}
+        context_merge(cast('Context', call_context), op_kwargs)
+        call_kwargs = determine_kwargs(self.python_callable, args, call_context)
+        raw_sql, file_vars = materialize_callable_sql(
+            self.python_callable, args, call_kwargs
+        )
+        bound = _bound_args(self.python_callable, args, call_kwargs)
+        return raw_sql, file_vars, bound
+
+    def _read_sql_file(
+        self,
+        provider: SQLFileSource,
+        context: Mapping[str, Any],
+        bound: Mapping[str, Any],
+    ) -> str:
+        path_rctx: dict[str, Any] = {**dict(context), **self.template_vars, **bound}
+        if 'params' in path_rctx:
+            path_rctx['params'] = _ops._sanitize_template_values(path_rctx['params'])
+        render_fn = (
+            _ops._make_renderer(self, path_rctx, self._jinja_env) if path_rctx else None
+        )
+        return resolve_file_sql(provider, render_fn=render_fn)
+
+
+class _SQLQueryDecoratedOperator(_SQLCallableMixin, _ops.SQLQueryOperator):
+    """``@sql.query`` TaskFlow operator."""
+
+    # ``Any``: the MRO declares ``Sequence[str]`` (DecoratedOperator) and
+    # ``Collection[str]`` (BaseSQLOperator); only a permissive annotation
+    # satisfies both without a type ignore.
+    template_fields: Any = (
+        *DecoratedOperator.template_fields,
+        *_ops.SQLQueryOperator.template_fields,
+    )
+    template_fields_renderers: ClassVar[dict[str, str]] = {
+        **DecoratedOperator.template_fields_renderers,
+        **_ops.SQLQueryOperator.template_fields_renderers,
+    }
+    custom_operator_name = '@sql.query'
+
+
+class _SQLAppendDecoratedOperator(_SQLCallableMixin, _ops.SQLAppendOperator):
+    """``@sql.append`` TaskFlow operator."""
+
+    template_fields: Any = (
+        *DecoratedOperator.template_fields,
+        *_ops.SQLAppendOperator.template_fields,
+    )
+    template_fields_renderers: ClassVar[dict[str, str]] = {
+        **DecoratedOperator.template_fields_renderers,
+        **_ops.SQLAppendOperator.template_fields_renderers,
+    }
+    custom_operator_name = '@sql.append'
+
+
+class _SQLReplaceDecoratedOperator(_SQLCallableMixin, _ops.SQLReplaceOperator):
+    """``@sql.replace`` TaskFlow operator."""
+
+    template_fields: Any = (
+        *DecoratedOperator.template_fields,
+        *_ops.SQLReplaceOperator.template_fields,
+    )
+    template_fields_renderers: ClassVar[dict[str, str]] = {
+        **DecoratedOperator.template_fields_renderers,
+        **_ops.SQLReplaceOperator.template_fields_renderers,
+    }
+    custom_operator_name = '@sql.replace'
+
+
+class _SQLTruncateDecoratedOperator(_SQLCallableMixin, _ops.SQLTruncateOperator):
+    """``@sql.truncate`` TaskFlow operator."""
+
+    template_fields: Any = (
+        *DecoratedOperator.template_fields,
+        *_ops.SQLTruncateOperator.template_fields,
+    )
+    template_fields_renderers: ClassVar[dict[str, str]] = {
+        **DecoratedOperator.template_fields_renderers,
+        **_ops.SQLTruncateOperator.template_fields_renderers,
+    }
+    custom_operator_name = '@sql.truncate'
+
+
+class _SQLMergeDecoratedOperator(_SQLCallableMixin, _ops.SQLMergeOperator):
+    """``@sql.merge`` TaskFlow operator."""
+
+    template_fields: Any = (
+        *DecoratedOperator.template_fields,
+        *_ops.SQLMergeOperator.template_fields,
+    )
+    template_fields_renderers: ClassVar[dict[str, str]] = {
+        **DecoratedOperator.template_fields_renderers,
+        **_ops.SQLMergeOperator.template_fields_renderers,
+    }
+    custom_operator_name = '@sql.merge'
+
+
+class _SQLDeleteInsertDecoratedOperator(
+    _SQLCallableMixin, _ops.SQLDeleteInsertOperator
+):
+    """``@sql.delete_insert`` TaskFlow operator."""
+
+    template_fields: Any = (
+        *DecoratedOperator.template_fields,
+        *_ops.SQLDeleteInsertOperator.template_fields,
+    )
+    template_fields_renderers: ClassVar[dict[str, str]] = {
+        **DecoratedOperator.template_fields_renderers,
+        **_ops.SQLDeleteInsertOperator.template_fields_renderers,
+    }
+    custom_operator_name = '@sql.delete_insert'
+
+
+class _SQLDDLDecoratedOperator(_SQLCallableMixin, _ops.SQLToTableOperator):
+    """``@sql.ddl`` TaskFlow operator."""
+
+    template_fields: Any = (
+        *DecoratedOperator.template_fields,
+        *_ops.SQLToTableOperator.template_fields,
+    )
+    template_fields_renderers: ClassVar[dict[str, str]] = {
+        **DecoratedOperator.template_fields_renderers,
+        **_ops.SQLToTableOperator.template_fields_renderers,
+    }
+    custom_operator_name = '@sql.ddl'
+
+
+class _SQLExtractAndLoadDecoratedOperator(_SQLCallableMixin, _ops.SQLToTableOperator):
+    """``@sql.extract_and_load`` TaskFlow operator."""
+
+    template_fields: Any = (
+        *DecoratedOperator.template_fields,
+        *_ops.SQLToTableOperator.template_fields,
+    )
+    template_fields_renderers: ClassVar[dict[str, str]] = {
+        **DecoratedOperator.template_fields_renderers,
+        **_ops.SQLToTableOperator.template_fields_renderers,
+    }
+    custom_operator_name = '@sql.extract_and_load'
+
+
+class _SQLExtractAndMergeDecoratedOperator(_SQLCallableMixin, _ops.SQLToTableOperator):
+    """``@sql.extract_and_merge`` TaskFlow operator."""
+
+    template_fields: Any = (
+        *DecoratedOperator.template_fields,
+        *_ops.SQLToTableOperator.template_fields,
+    )
+    template_fields_renderers: ClassVar[dict[str, str]] = {
+        **DecoratedOperator.template_fields_renderers,
+        **_ops.SQLToTableOperator.template_fields_renderers,
+    }
+    custom_operator_name = '@sql.extract_and_merge'
+
+
+class _SQLDataFrameDecoratedOperator(_SQLCallableMixin, _ops.SQLDataFrameOperator):
+    """``@sql.dataframe`` TaskFlow operator."""
+
+    template_fields: Any = (
+        *DecoratedOperator.template_fields,
+        *_ops.SQLDataFrameOperator.template_fields,
+    )
+    template_fields_renderers: ClassVar[dict[str, str]] = {
+        **DecoratedOperator.template_fields_renderers,
+        **_ops.SQLDataFrameOperator.template_fields_renderers,
+    }
+    custom_operator_name = '@sql.dataframe'
+
+
+class _SQLRecordsDecoratedOperator(_SQLCallableMixin, _ops.SQLRecordsOperator):
+    """``@sql.records`` TaskFlow operator."""
+
+    template_fields: Any = (
+        *DecoratedOperator.template_fields,
+        *_ops.SQLRecordsOperator.template_fields,
+    )
+    template_fields_renderers: ClassVar[dict[str, str]] = {
+        **DecoratedOperator.template_fields_renderers,
+        **_ops.SQLRecordsOperator.template_fields_renderers,
+    }
+    custom_operator_name = '@sql.records'
+
+
+class _SQLScalarDecoratedOperator(_SQLCallableMixin, _ops.SQLScalarOperator):
+    """``@sql.scalar`` TaskFlow operator."""
+
+    template_fields: Any = (
+        *DecoratedOperator.template_fields,
+        *_ops.SQLScalarOperator.template_fields,
+    )
+    template_fields_renderers: ClassVar[dict[str, str]] = {
+        **DecoratedOperator.template_fields_renderers,
+        **_ops.SQLScalarOperator.template_fields_renderers,
+    }
+    custom_operator_name = '@sql.scalar'
+
+
+class _SQLCheckDecoratedOperator(_SQLCallableMixin, _ops.SQLCheckOperator):
+    """``@sql.check`` TaskFlow operator."""
+
+    template_fields: Any = (
+        *DecoratedOperator.template_fields,
+        *_ops.SQLCheckOperator.template_fields,
+    )
+    template_fields_renderers: ClassVar[dict[str, str]] = {
+        **DecoratedOperator.template_fields_renderers,
+        **_ops.SQLCheckOperator.template_fields_renderers,
+    }
+    custom_operator_name = '@sql.check'
+
+
+def _init_kwargs(
+    cls: type[Any],
+    template_vars: dict[str, Any],
+    output_table: 'Table | None',
+    *,
+    source_conn: str | None,
+    outlet: 'Table | None',
+    source_table: 'Table | Sequence[Table] | None',
+    dry_run: bool,
+    fixed: dict[str, Any] | None,
+    no_out: bool,
+) -> tuple[dict[str, Any], bool]:
+    op_kw, clean, eff_dry = _prep_op(
+        template_vars, outlet or output_table, dry_run, source_table
+    )
+    multiple_outputs = bool(op_kw.pop('multiple_outputs', False))
+    init_kwargs = dict(fixed or {})
+    if not no_out and 'output_table' not in init_kwargs:
+        init_kwargs['output_table'] = output_table
+    init_kwargs['source_conn'] = source_conn
+    init_kwargs.update(_pop_exec_opts(clean, source_table))
+    if issubclass(cls, _ops.SQLToTableOperator):
+        init_kwargs['dry_run_flag'] = eff_dry
+    init_kwargs.update(op_kw)
+    init_kwargs['template_vars'] = dict(clean)
+    init_kwargs['dynamic_params'] = dict(clean)
+    return init_kwargs, multiple_outputs
+
+
 class SQLDecorators:
     """Collection of SQL operation decorators."""
 
     def __init__(self, sql_files_path: str | None = None) -> None:
         self.sql_files_path = sql_files_path or str(Path.cwd() / 'dags' / 'git_sql')
 
-    def _sql_in(
-        self,
-        fn: _Fn,
-        args: tuple[Any, ...],
-        kw: dict[str, Any],
-        sf: str | None,
-        tv: dict[str, Any],
-    ) -> tuple[str, dict[str, Any]]:
-        merged = dict(tv)
-        bound = inspect.signature(fn).bind_partial(*args, **kw)
-        bound.apply_defaults()
-        merged.update(bound.arguments)
-        if sf:
-            tgt = sf if sf.endswith('.sql') else f'{sf}.sql'
-            dirs = [Path.cwd(), Path.cwd() / 'dags', Path(self.sql_files_path)]
-            return resolve_sql_path(
-                tgt, caller_dir=_caller_dir(), extra_search_dirs=dirs
-            ).read_text(encoding='utf-8'), merged
-        res = fn(*args, **kw)
-        if isinstance(res, str):
-            return res, merged
-        if isinstance(res, File):
-            return res.read_content(), {**res.variables, **merged}
-        raise ValueError(
-            f'Decorated function {_fname(fn)} must return a SQL string or airsql.File.'
-        )
-
-    def _s(
+    def _sql_task(
         self,
         cls: type[Any],
-        tv: dict[str, Any],
-        out: 'Table | None',
-        src: str | None,
-        sf: str | None = None,
-        dry: bool = False,
-        fx: dict[str, Any] | None = None,
-        outlet: 'Table | None' = None,
+        template_vars: dict[str, Any],
+        output_table: 'Table | None',
         *,
-        req: bool = False,
-        no_out: bool = False,
+        source_conn: str | None = None,
+        sql_file: str | None = None,
+        dry_run: bool = False,
+        fixed: dict[str, Any] | None = None,
+        outlet: 'Table | None' = None,
         source_table: 'Table | Sequence[Table] | None' = None,
-    ) -> _Dec:
-        fixed = dict(fx or {})
-        if not no_out and 'output_table' not in fixed:
-            fixed['output_table'] = out
-        if src is not None or 'source_conn' not in fixed:
-            fixed['source_conn'] = src
-        out_asset = outlet or out
-
-        def dec(fn: _Fn) -> _Fn:
-            @wraps(fn)
-            def wrap(*args: object, **kw: object) -> object:
-                if req and fixed.get('output_table') is None:
-                    raise ValueError(
-                        f'output_table is required for @sql.{cls.__name__}'
-                    )
-                op_kw, clean, eff_dry = _prep_op(tv, out_asset, dry, source_table)
-                exec_opts = _pop_exec_opts(clean, source_table)
-                sql_q, rvars = self._sql_in(fn, args, kw, sf, clean)
-                if source_table is not None:
-                    rvars.setdefault('source_table', source_table)
-                ex = (
-                    {'dry_run_flag': eff_dry}
-                    if issubclass(cls, _ops.SQLToTableOperator)
-                    else {}
-                )
-                op_kw.setdefault('task_id', _fname(fn))
-                base = {
-                    'sql': sql_q,
-                    'template_vars': rvars,
-                    'dynamic_params': clean,
-                }
-                return cls(**base, **fixed, **exec_opts, **ex, **op_kw)
-
-            return wrap
-
-        return dec
+        no_out: bool = False,
+    ) -> 'TaskDecorator':
+        init_kwargs, multiple_outputs = _init_kwargs(
+            cls,
+            template_vars,
+            output_table,
+            source_conn=source_conn,
+            outlet=outlet,
+            source_table=source_table,
+            dry_run=dry_run,
+            fixed=fixed,
+            no_out=no_out,
+        )
+        if sql_file is not None:
+            caller = _caller_dir()
+            init_kwargs['sql_file'] = sql_file
+            init_kwargs['sql_caller_dir'] = None if caller is None else str(caller)
+            init_kwargs['sql_search_dirs'] = (
+                str(Path.cwd()),
+                str(Path.cwd() / 'dags'),
+                self.sql_files_path,
+            )
+        return task_decorator_factory(
+            decorated_operator_class=cls,
+            multiple_outputs=multiple_outputs,
+            **init_kwargs,
+        )
 
     @staticmethod
     def _d(
@@ -173,7 +512,7 @@ class SQLDecorators:
         dry: bool,
         ekw: dict[str, Any],
         fx: dict[str, Any],
-    ) -> _Dec:
+    ) -> Callable[..., Any]:
         def dec(fn: _Fn) -> _Fn:
             @wraps(fn)
             def wrap(*args: object, **kw: object) -> object:
@@ -195,54 +534,6 @@ class SQLDecorators:
 
         return dec
 
-    def _t(
-        self,
-        cls: type[Any],
-        tv: dict[str, Any],
-        sf: str | None,
-        out: 'Table | None' = None,
-        dry: bool = False,
-        mode: modes.WriteMode | None = None,
-        src: str | None = None,
-        ts: str | None = None,
-        *,
-        source_table: 'Table | Sequence[Table] | None' = None,
-        extra_init: dict[str, Any] | None = None,
-    ) -> _Dec:
-        op_kw, clean, eff_dry = _prep_op(tv, out, dry, source_table)
-        exec_opts = _pop_exec_opts(clean, source_table)
-
-        def dec(fn: _Fn) -> _Fn:
-            tkw = dict(op_kw)
-            tid = tkw.pop('task_id', _fname(fn))
-
-            @task(task_id=tid, **tkw)
-            @wraps(fn)
-            def wrap(*args: object, **kw: object) -> object:
-                sql_q, rvars = self._sql_in(fn, args, kw, sf, clean)
-                if source_table is not None:
-                    rvars.setdefault('source_table', source_table)
-                ctx = get_current_context()
-                ex: dict[str, Any] = {'source_conn': src, **exec_opts}
-                if extra_init:
-                    ex.update(extra_init)
-                if cls is _ops.SQLToTableOperator:
-                    ex.update(
-                        output_table=out,
-                        mode=mode,
-                        dry_run_flag=eff_dry,
-                        timestamp_column=ts,
-                    )
-                op = cls(
-                    task_id=f'{tid}_internal', sql=sql_q, template_vars=rvars, **ex
-                )
-                op.render_template_fields(ctx)
-                return op.execute(ctx)
-
-            return wrap
-
-        return dec
-
     def query(
         self,
         output_table: 'Table | None' = None,
@@ -252,18 +543,17 @@ class SQLDecorators:
         pre_truncate: bool = False,
         source_table: 'Table | Sequence[Table] | None' = None,
         **template_vars: object,
-    ) -> _Dec:
-        o, s, f, d, v = output_table, source_conn, sql_file, dry_run, template_vars
-        fx = {'pre_truncate': pre_truncate}
-        return self._s(
-            _ops.SQLQueryOperator,
-            v,
-            o,
-            s,
-            f,
-            d,
-            fx,
-            req=True,
+    ) -> 'TaskDecorator':
+        if output_table is None:
+            raise ValueError('output_table is required for @sql.query')
+        return self._sql_task(
+            _SQLQueryDecoratedOperator,
+            template_vars,
+            output_table,
+            source_conn=source_conn,
+            sql_file=sql_file,
+            dry_run=dry_run,
+            fixed={'pre_truncate': pre_truncate},
             source_table=source_table,
         )
 
@@ -275,9 +565,16 @@ class SQLDecorators:
         dry_run: bool = False,
         source_table: 'Table | Sequence[Table] | None' = None,
         **template_vars: object,
-    ) -> _Dec:
-        o, s, f, d, v = output_table, source_conn, sql_file, dry_run, template_vars
-        return self._s(_ops.SQLAppendOperator, v, o, s, f, d, source_table=source_table)
+    ) -> 'TaskDecorator':
+        return self._sql_task(
+            _SQLAppendDecoratedOperator,
+            template_vars,
+            output_table,
+            source_conn=source_conn,
+            sql_file=sql_file,
+            dry_run=dry_run,
+            source_table=source_table,
+        )
 
     def replace(
         self,
@@ -288,18 +585,25 @@ class SQLDecorators:
         dry_run: bool = False,
         source_table: 'Table | Sequence[Table] | None' = None,
         **template_vars: object,
-    ) -> _Dec:
+    ) -> 'TaskDecorator':
         if method not in {'replace', 'truncate'}:
             raise ValueError(
                 f"Invalid replace method '{method}': expected 'replace' or 'truncate'"
             )
         cls = (
-            _ops.SQLTruncateOperator
+            _SQLTruncateDecoratedOperator
             if method == 'truncate'
-            else _ops.SQLReplaceOperator
+            else _SQLReplaceDecoratedOperator
         )
-        o, s, f, d, v = output_table, source_conn, sql_file, dry_run, template_vars
-        return self._s(cls, v, o, s, f, d, source_table=source_table)
+        return self._sql_task(
+            cls,
+            template_vars,
+            output_table,
+            source_conn=source_conn,
+            sql_file=sql_file,
+            dry_run=dry_run,
+            source_table=source_table,
+        )
 
     def truncate(
         self,
@@ -309,10 +613,15 @@ class SQLDecorators:
         dry_run: bool = False,
         source_table: 'Table | Sequence[Table] | None' = None,
         **template_vars: object,
-    ) -> _Dec:
-        o, s, f, d, v = output_table, source_conn, sql_file, dry_run, template_vars
-        return self._s(
-            _ops.SQLTruncateOperator, v, o, s, f, d, source_table=source_table
+    ) -> 'TaskDecorator':
+        return self._sql_task(
+            _SQLTruncateDecoratedOperator,
+            template_vars,
+            output_table,
+            source_conn=source_conn,
+            sql_file=sql_file,
+            dry_run=dry_run,
+            source_table=source_table,
         )
 
     def merge(
@@ -327,16 +636,22 @@ class SQLDecorators:
         update_where: str | None = None,
         source_table: 'Table | Sequence[Table] | None' = None,
         **template_vars: object,
-    ) -> _Dec:
-        o, s, f, d, v = output_table, source_conn, sql_file, dry_run, template_vars
-        fx = {
+    ) -> 'TaskDecorator':
+        fixed = {
             'conflict_columns': conflict_columns,
             'update_columns': update_columns,
             'pre_truncate': pre_truncate,
             'update_where': update_where,
         }
-        return self._s(
-            _ops.SQLMergeOperator, v, o, s, f, d, fx, source_table=source_table
+        return self._sql_task(
+            _SQLMergeDecoratedOperator,
+            template_vars,
+            output_table,
+            source_conn=source_conn,
+            sql_file=sql_file,
+            dry_run=dry_run,
+            fixed=fixed,
+            source_table=source_table,
         )
 
     def delete_insert(
@@ -348,11 +663,16 @@ class SQLDecorators:
         dry_run: bool = False,
         source_table: 'Table | Sequence[Table] | None' = None,
         **template_vars: object,
-    ) -> _Dec:
-        o, s, f, d, v = output_table, source_conn, sql_file, dry_run, template_vars
-        fx = {'delete_where': delete_where}
-        return self._s(
-            _ops.SQLDeleteInsertOperator, v, o, s, f, d, fx, source_table=source_table
+    ) -> 'TaskDecorator':
+        return self._sql_task(
+            _SQLDeleteInsertDecoratedOperator,
+            template_vars,
+            output_table,
+            source_conn=source_conn,
+            sql_file=sql_file,
+            dry_run=dry_run,
+            fixed={'delete_where': delete_where},
+            source_table=source_table,
         )
 
     def ddl(
@@ -363,21 +683,28 @@ class SQLDecorators:
         dry_run: bool = False,
         source_table: 'Table | Sequence[Table] | None' = None,
         **template_vars: object,
-    ) -> _Dec:
-        o, s, f, d, v = output_table, source_conn, sql_file, dry_run, template_vars
-        fx: dict[str, Any] = {'output_table': None, 'mode': modes.ExecuteDDL()}
-        if o is not None and o.location and 'location' not in v:
-            fx['location'] = o.location
-        return self._s(
-            _ops.SQLToTableOperator,
-            v,
-            None,
-            s,
-            f,
-            d,
-            fx=fx,
-            outlet=o,
+    ) -> 'TaskDecorator':
+        fixed: dict[str, Any] = {
+            'output_table': None,
+            'ddl_output_table': output_table,
+            'mode': modes.ExecuteDDL(),
+        }
+        if (
+            output_table is not None
+            and output_table.location
+            and 'location' not in template_vars
+        ):
+            fixed['location'] = output_table.location
+        return self._sql_task(
+            _SQLDDLDecoratedOperator,
+            template_vars,
+            output_table,
+            source_conn=source_conn,
+            sql_file=sql_file,
+            dry_run=dry_run,
+            fixed=fixed,
             source_table=source_table,
+            no_out=True,
         )
 
     @staticmethod
@@ -388,10 +715,16 @@ class SQLDecorators:
         dataframe: object = None,
         dry_run: bool = False,
         **extra_kwargs: object,
-    ) -> _Dec:
-        o, df, d, ekw = output_table, dataframe, dry_run, extra_kwargs
+    ) -> Callable[..., Any]:
         fx = {'timestamp_column': timestamp_column, 'if_exists': if_exists}
-        return SQLDecorators._d(_ops.DataFrameLoadOperator, o, df, d, ekw, fx)
+        return SQLDecorators._d(
+            _ops.DataFrameLoadOperator,
+            output_table,
+            dataframe,
+            dry_run,
+            extra_kwargs,
+            fx,
+        )
 
     @staticmethod
     def merge_dataframe(
@@ -404,8 +737,7 @@ class SQLDecorators:
         update_where: str | None = None,
         pre_truncate: bool = False,
         **extra_kwargs: object,
-    ) -> _Dec:
-        o, df, d, ekw = output_table, dataframe, dry_run, extra_kwargs
+    ) -> Callable[..., Any]:
         fx = {
             'conflict_columns': conflict_columns,
             'update_columns': update_columns,
@@ -413,7 +745,14 @@ class SQLDecorators:
             'pre_truncate': pre_truncate,
             'update_where': update_where,
         }
-        return SQLDecorators._d(_ops.DataFrameMergeOperator, o, df, d, ekw, fx)
+        return SQLDecorators._d(
+            _ops.DataFrameMergeOperator,
+            output_table,
+            dataframe,
+            dry_run,
+            extra_kwargs,
+            fx,
+        )
 
     def dataframe(
         self,
@@ -421,13 +760,15 @@ class SQLDecorators:
         sql_file: str | None = None,
         source_table: 'Table | Sequence[Table] | None' = None,
         **template_vars: object,
-    ) -> _Dec:
-        return self._t(
-            _ops.SQLDataFrameOperator,
+    ) -> 'TaskDecorator':
+        return self._sql_task(
+            _SQLDataFrameDecoratedOperator,
             template_vars,
-            sql_file,
-            src=source_conn,
+            None,
+            source_conn=source_conn,
+            sql_file=sql_file,
             source_table=source_table,
+            no_out=True,
         )
 
     def records(
@@ -438,14 +779,16 @@ class SQLDecorators:
         as_dict: bool = True,
         source_table: 'Table | Sequence[Table] | None' = None,
         **template_vars: object,
-    ) -> _Dec:
-        return self._t(
-            _ops.SQLRecordsOperator,
+    ) -> 'TaskDecorator':
+        return self._sql_task(
+            _SQLRecordsDecoratedOperator,
             template_vars,
-            sql_file,
-            src=source_conn,
+            None,
+            source_conn=source_conn,
+            sql_file=sql_file,
+            fixed={'as_dict': as_dict},
             source_table=source_table,
-            extra_init={'as_dict': as_dict},
+            no_out=True,
         )
 
     def scalar(
@@ -454,13 +797,15 @@ class SQLDecorators:
         sql_file: str | None = None,
         source_table: 'Table | Sequence[Table] | None' = None,
         **template_vars: object,
-    ) -> _Dec:
-        return self._t(
-            _ops.SQLScalarOperator,
+    ) -> 'TaskDecorator':
+        return self._sql_task(
+            _SQLScalarDecoratedOperator,
             template_vars,
-            sql_file,
-            src=source_conn,
+            None,
+            source_conn=source_conn,
+            sql_file=sql_file,
             source_table=source_table,
+            no_out=True,
         )
 
     def check(
@@ -470,16 +815,15 @@ class SQLDecorators:
         sql_file: str | None = None,
         source_table: 'Table | Sequence[Table] | None' = None,
         **template_vars: object,
-    ) -> _Dec:
-        v, s, f = template_vars, conn_id or source_conn, sql_file
-        return self._s(
-            _ops.SQLCheckOperator,
-            v,
+    ) -> 'TaskDecorator':
+        return self._sql_task(
+            _SQLCheckDecoratedOperator,
+            template_vars,
             None,
-            s,
-            f,
-            no_out=True,
+            source_conn=conn_id or source_conn,
+            sql_file=sql_file,
             source_table=source_table,
+            no_out=True,
         )
 
     def extract_and_merge(
@@ -494,14 +838,21 @@ class SQLDecorators:
         update_where: str | None = None,
         source_table: 'Table | Sequence[Table] | None' = None,
         **template_vars: object,
-    ) -> _Dec:
-        c, u, ts = conflict_columns, update_columns, timestamp_column
-        m = modes.Merge(
-            tuple(c), tuple(u) if u is not None else None, update_where=update_where
+    ) -> 'TaskDecorator':
+        mode = modes.Merge(
+            tuple(conflict_columns),
+            tuple(update_columns) if update_columns is not None else None,
+            update_where=update_where,
         )
-        o, s, f, d, v = output_table, source_conn, sql_file, dry_run, template_vars
-        return self._t(
-            _ops.SQLToTableOperator, v, f, o, d, m, s, ts, source_table=source_table
+        return self._sql_task(
+            _SQLExtractAndMergeDecoratedOperator,
+            template_vars,
+            output_table,
+            source_conn=source_conn,
+            sql_file=sql_file,
+            dry_run=dry_run,
+            fixed={'mode': mode, 'timestamp_column': timestamp_column},
+            source_table=source_table,
         )
 
     def extract_and_load(
@@ -514,15 +865,20 @@ class SQLDecorators:
         dry_run: bool = False,
         source_table: 'Table | Sequence[Table] | None' = None,
         **template_vars: object,
-    ) -> _Dec:
-        if (m := _ops._IF_EXISTS_MODES.get(if_exists)) is None:
+    ) -> 'TaskDecorator':
+        if (mode := _ops._IF_EXISTS_MODES.get(if_exists)) is None:
             raise ValueError(
                 f"Invalid if_exists '{if_exists}': expected one of {list(_ops._IF_EXISTS_MODES)}"
             )
-        o, s, f, d = output_table, source_conn, sql_file, dry_run
-        v, ts = template_vars, timestamp_column
-        return self._t(
-            _ops.SQLToTableOperator, v, f, o, d, m, s, ts, source_table=source_table
+        return self._sql_task(
+            _SQLExtractAndLoadDecoratedOperator,
+            template_vars,
+            output_table,
+            source_conn=source_conn,
+            sql_file=sql_file,
+            dry_run=dry_run,
+            fixed={'mode': mode, 'timestamp_column': timestamp_column},
+            source_table=source_table,
         )
 
 

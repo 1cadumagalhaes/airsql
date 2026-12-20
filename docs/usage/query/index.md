@@ -13,8 +13,12 @@ AirSQL offers two ways to work with SQL operations:
 
 | Approach | Description | Best For |
 |----------|-------------|----------|
-| **Decorators** | Python-decorated functions that return operators | Clean, Pythonic syntax; most common use |
-| **Operators** | Direct class instantiation | Maximum control; dynamic configuration |
+| **Decorators** | Python-decorated functions that return an Airflow `XComArg` wrapping an AirSQL operator; SQL is evaluated lazily at task runtime | Clean, Pythonic syntax; most common use |
+| **Operators** | Direct class instantiation; supports `sql_file` and `File` lazily at runtime | Maximum control; dynamic configuration |
+
+Both approaches share the same immutable logical definition: operators expose `op.definition` and `op.inspect_static()`, and direct operators accept `sql_file=...` or `sql=File(...)` with file reads deferred to task runtime.
+
+Upgrading from an earlier release? See the [Migration Notes](../../core-concepts.md#migration-notes) in Core Concepts.
 
 ## Operation Types
 

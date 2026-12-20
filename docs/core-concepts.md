@@ -118,6 +118,27 @@ Currently supported database backends:
 
 Connections should be configured with appropriate credentials for each database type. AirSQL automatically detects the connection type based on the `conn_type` field.
 
+## Logical Transformation Definitions
+
+Both `@sql.*` decorators and direct operators share an immutable logical model from `airsql.definition`. `op.definition` (or `get_sql_definition(target)` for operators, `XComArg`s, and decorator stubs) returns a frozen `SQLTransformationDefinition` describing:
+
+- `operation` (`write`, `ddl`, `dataframe`, `records`, `scalar`, or `check`)
+- `provider`: `StaticSQL` (inline SQL), `SQLFileSource` (lazy SQL file), or `CallableSQL` (callable evaluated at runtime)
+- `source_conn`, deduplicated `inputs` (`TableInput` entries), and `output`
+- `write_mode` (`Append`, `Replace`, `Merge`, etc.), `policy` (`ExecutionPolicy`), `timestamp_column`, and `as_dict`
+- sorted `parameter_names` (names only, never parameter values)
+
+`to_dict()` is JSON-safe and excludes Airflow operator kwargs, secret/parameter values, host-resolution paths (`caller_dir`/`search_dirs`), and connection lookups. `inspect_static()` (or `inspect_static(target)`) returns a `StaticSQLInspection` without loading files or connections: inline SQL reports `sql_status='static'` with `is_resolved=True` (plus `has_templates`), while SQL files report `sql_status='file'` and dynamic callables report `sql_status='unresolved'`; both stay `is_resolved=False` and include an `unresolved_reason`.
+
+```python
+from airsql.definition import get_sql_definition, inspect_static
+from airsql.operators import SQLQueryOperator
+
+op = SQLQueryOperator(task_id='load', sql='SELECT 1', source_conn='postgres_conn')
+get_sql_definition(op) is op.definition  # True
+inspect_static(op).sql_status  # 'static'
+```
+
 ## Decorators vs Direct Operators
 
 AirSQL provides two ways to create operators:
@@ -152,9 +173,13 @@ summary_task = SQLQueryOperator(
 
 The decorator approach is recommended for most use cases as it provides a cleaner syntax and handles many common patterns automatically.
 
+All 13 SQL decorators (`@sql.query`, `@sql.append`, `@sql.replace`, `@sql.truncate`, `@sql.merge`, `@sql.delete_insert`, `@sql.ddl`, `@sql.dataframe`, `@sql.records`, `@sql.scalar`, `@sql.check`, `@sql.extract_and_load`, and `@sql.extract_and_merge`) run their callable once per task attempt at runtime, never during DAG parsing. They render Jinja in a single pass and natively support `.expand(...)`, `.partial(...).expand(...)`, `.override(...)`, and `XComArg` inputs. Calling a decorated function returns an Airflow `XComArg` wrapping the AirSQL operator; use `.operator` when you need the underlying operator.
+
+Direct operators share the same logical definition (`op.definition` / `op.inspect_static()`) and support `sql_file` and `File` lazily at runtime.
+
 ## Dynamic Task Mapping
 
-TaskFlow-backed decorators (`@sql.dataframe`, `@sql.records`, `@sql.scalar`, `@sql.extract_and_load`, `@sql.extract_and_merge`) support `.expand(...)` directly. Direct operators (such as `SQLQueryOperator`) support `.partial(...).expand(...)` as well as `dynamic_params`:
+All `@sql.*` SQL decorators are TaskFlow-backed and support `.expand(...)`, `.partial(...).expand(...)`, `.override(...)`, and `XComArg` inputs directly. Direct operators (such as `SQLQueryOperator`) support `.partial(...).expand(...)` as well as `dynamic_params`:
 
 ```python
 @sql.dataframe(source_conn='postgres_conn')
@@ -167,7 +192,27 @@ regions = ['us-east', 'us-west', 'eu-central']
 tasks = regional_summary.expand(region=regions)
 ```
 
-This enables creating multiple task instances dynamically based on input data.
+Each mapped task instance evaluates its decorated callable at runtime, creating multiple task instances dynamically based on input data.
+
+## Migration Notes
+
+If you are upgrading from a release where decorators returned operators eagerly, review these behavior changes.
+
+### 1. Decorators return `XComArg`
+
+`@sql.query`, `@sql.append`, `@sql.replace`, `@sql.truncate`, `@sql.merge`, `@sql.delete_insert`, `@sql.ddl`, and `@sql.check` now return an Airflow `XComArg` (matching `@sql.dataframe`, `@sql.records`, `@sql.scalar`, `@sql.extract_and_load`, and `@sql.extract_and_merge`). Use `.operator` on the returned value to inspect the wrapped operator when needed. `@sql.load_dataframe` and `@sql.merge_dataframe` continue returning `DataFrameLoadOperator` and `DataFrameMergeOperator`, with lazy `dataframe_callable` execution.
+
+### 2. SQL runs at task attempt time
+
+SQL-producing callables and `sql_file` reads execute at task attempt runtime (once per attempt), never during DAG parsing. Side effects or validation errors inside decorated functions now run at task execution time (and again on retries).
+
+### 3. Configure operator attributes via arguments
+
+Pass Airflow kwargs (`retries`, `retry_delay`, `task_id`, `pool`, etc.) directly to `@sql.*(...)` or via `.override(...)` instead of mutating attributes on the returned object.
+
+### 4. Reserved Airflow context parameter names
+
+Per Airflow's `DecoratedOperator`, parameters named after Airflow context keys (e.g., `ds`, `ti`, `params`) cannot declare non-`None` defaults on decorated functions.
 
 ## Security & Execution Model
 

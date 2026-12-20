@@ -4,20 +4,21 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pandas as pd
 import pytest
 from airflow.providers.common.sql.operators.sql import (
     SQLCheckOperator as BaseSQLCheckOperator,
 )
-from airflow.sdk import DAG, BaseOperator, task
+from airflow.sdk import DAG, Asset, BaseOperator, task
 from airflow.sdk.exceptions import AirflowException
 from google.cloud import bigquery as bq
 
 from airsql import modes
 from airsql.backends.bigquery import BigQueryBackend
 from airsql.backends.postgres import PostgresBackend
+from airsql.file import File
 from airsql.operators import (
     DataFrameLoadOperator,
     DataFrameMergeOperator,
@@ -41,6 +42,9 @@ from tests.conftest import (
     FakePGConn,
     FakePostgresHook,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 class TestBaseOperatorIntegration:
@@ -1390,3 +1394,139 @@ class TestCompatibilityAndDataFrameOperators:
         assert isinstance(conflict, BigQueryBackend)
         assert conflict.location is None
         assert 'Conflicting source_table locations' in caplog.text
+
+
+class TestOperatorDefinitionWiring:
+    """Verify operators expose immutable definitions, static inspection, and outlets."""
+
+    def test_operator_definition_inspect_static_and_outlets_parity(self) -> None:
+        src = Table(
+            conn_id='postgres_conn', table_name='public.src', db_type='postgres'
+        )
+        dst = Table(
+            conn_id='postgres_conn', table_name='public.dst', db_type='postgres'
+        )
+        op = SQLAppendOperator(
+            task_id='def_append',
+            sql='SELECT 1',
+            output_table=dst,
+            source_conn='postgres_conn',
+            source_table=src,
+            query_params={'id': 1},
+        )
+        assert op.definition.operation == 'write'
+        assert op.definition.output == dst
+        assert op.definition.write_mode == modes.Append()
+        assert op.definition.source_conn == 'postgres_conn'
+        assert op.definition.parameter_names == ('id',)
+        assert op.definition.input_tables == (src,)
+        assert op.outlets == [dst.as_asset()]
+        inspection = op.inspect_static()
+        assert inspection.operation == 'write'
+        assert inspection.provider_kind == 'static'
+        assert inspection.sql_status == 'static'
+        assert inspection.sql == 'SELECT 1'
+        assert inspection.has_templates is False
+        assert inspection.is_resolved is True
+
+        custom = Asset(uri='airsql://postgres/postgres_conn/custom.out')
+        explicit = SQLAppendOperator(
+            task_id='def_explicit_outlets',
+            sql='SELECT 1',
+            output_table=dst,
+            source_conn='postgres_conn',
+            outlets=[custom],
+        )
+        assert explicit.outlets == [custom]
+
+        df = SQLDataFrameOperator(
+            task_id='def_df', sql='SELECT 1', source_conn='postgres_conn'
+        )
+        assert df.definition.operation == 'dataframe'
+        assert df.outlets == []
+        recs = SQLRecordsOperator(
+            task_id='def_rec',
+            sql='SELECT 1',
+            source_conn='postgres_conn',
+            as_dict=False,
+        )
+        assert recs.definition.operation == 'records'
+        assert recs.definition.as_dict is False
+        scalar = SQLScalarOperator(
+            task_id='def_scalar', sql='SELECT 1', source_conn='postgres_conn'
+        )
+        assert scalar.definition.operation == 'scalar'
+        chk = SQLCheckOperator(
+            task_id='def_check',
+            sql='SELECT 1',
+            source_conn='postgres_conn',
+            source_table=src,
+            query_params={'id': 1},
+        )
+        assert chk.definition.operation == 'check'
+        assert chk.definition.parameter_names == ('id',)
+        assert chk.definition.input_tables == (src,)
+        assert chk.inspect_static().sql == 'SELECT 1'
+
+    def test_ddl_ddl_output_table_definition_and_outlets(self) -> None:
+        out = Table(
+            conn_id='bigquery_conn',
+            table_name='ds.ddl_out',
+            location='EU',
+            db_type='bigquery',
+        )
+        op = SQLToTableOperator(
+            task_id='ddl_def',
+            sql='CREATE TABLE ds.ddl_out (id INT64)',
+            source_conn='bigquery_conn',
+            mode=modes.ExecuteDDL(),
+            ddl_output_table=out,
+        )
+        assert op.output_table is None
+        assert op.definition.operation == 'ddl'
+        assert op.definition.output == out
+        assert op.definition.policy.location == 'EU'
+        assert op.outlets == [out.as_asset()]
+        assert op.inspect_static().operation == 'ddl'
+
+        ignored_output = Table(
+            conn_id='bigquery_conn', table_name='ds.ignored', db_type='bigquery'
+        )
+        with_both = SQLToTableOperator(
+            task_id='ddl_def_both',
+            sql='CREATE TABLE ds.ddl_out (id INT64)',
+            source_conn='bigquery_conn',
+            mode=modes.ExecuteDDL(),
+            output_table=ignored_output,
+            ddl_output_table=out,
+        )
+        assert with_both.output_table is None
+        assert with_both.definition.output == out
+        assert with_both.definition.input_tables == ()
+
+    def test_direct_operator_sql_file_and_file_parity(self, tmp_path: Path) -> None:
+        dst = Table(
+            conn_id='postgres_conn', table_name='public.dst', db_type='postgres'
+        )
+        sql_path = tmp_path / 'direct.sql'
+        sql_path.write_text("SELECT '{{ ds }}' AS ds", encoding='utf-8')
+        append_op = SQLAppendOperator(
+            task_id='direct_file_append',
+            sql_file=str(sql_path),
+            output_table=dst,
+            source_conn='postgres_conn',
+        )
+        assert append_op.inspect_static().sql_status == 'file'
+        assert append_op.inspect_static().sql_file == str(sql_path)
+        append_op.render_template_fields({'ds': '2026-01-15'})
+        assert append_op.sql == "SELECT '2026-01-15' AS ds"
+
+        file_op = SQLScalarOperator(
+            task_id='direct_file_scalar',
+            sql=File('direct.sql', variables={'ds': 'from-file'}, base_path=tmp_path),
+            source_conn='postgres_conn',
+            template_vars={'ds': 'from-vars'},
+        )
+        assert file_op.inspect_static().sql_status == 'file'
+        file_op.render_template_fields({})
+        assert file_op.sql == "SELECT 'from-vars' AS ds"

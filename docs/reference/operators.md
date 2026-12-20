@@ -5,9 +5,19 @@ description: "API reference for the operator classes, for wiring tasks with >> i
 
 # Operators API Reference
 
+AirSQL operators share the same immutable logical definition: `op.definition` returns a `SQLTransformationDefinition` and `op.inspect_static()` returns a `StaticSQLInspection` without reading files or resolving connections. Direct operators accept inline SQL, `sql=File(...)`, or `sql_file=...`; SQL files are read lazily at task runtime.
+
 ## BaseSQLOperator
 
 ::: airsql.operators.BaseSQLOperator
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## SQLToTableOperator
+
+::: airsql.operators.SQLToTableOperator
     options:
       show_root_heading: false
       show_source: false
