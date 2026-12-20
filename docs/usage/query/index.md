@@ -167,3 +167,113 @@ Durable recovery (`durable=True` by default) applies to both synchronous and def
 | `ResumableJobMixin` (Airflow 3.4.1) | Checkpoints only *after* `submit_job()` returns (submit-before-checkpoint double-append gap); omits `get_job_result()` on reconnect; synchronous-only (no persisted phase/deadline for deferred or multi-phase work); requires `ABC`/`_apply_defaults`, incompatible with backend classes and AirSQL's Airflow 3.3.1 minimum floor. |
 | `BigQueryInsertJobOperator(durable=...)` (`apache-airflow-providers-google` 23.1.0) | Defaults to `force_rerun=True` (random job ID suffix) and raises on `Conflict` for `DONE` jobs instead of recovering the completed job. |
 | AirSQL recovery runtime (`src/airsql/_recovery.py`) | Writes deterministic job identity and phase/deadline checkpoints for both sync and deferred jobs, recovers `DONE` jobs safely, increments generation after failed jobs, and keeps checkpoint state primitive-only. |
+
+## Backend Capabilities and Execution Policies
+
+`airsql.planner` provides explicit, import-safe capability modeling and deterministic route selection before any task executes.
+
+### Engine vs Connector Capabilities
+
+Capabilities are split across three immutable types:
+
+- `EngineCapabilities`: static profile for an engine family (`postgres`, `bigquery`, `alloydb`, `unknown`), covering write modes, transfer routes, and features.
+- `ConnectorCapabilities`: per-connection metadata and declared overrides (`write_mode_overrides`, `route_overrides`, `feature_overrides`, `staging_routes`, `federation_mappings`, `read_only`, `region`, `instance_key`, `provider_available`).
+- `EffectiveCapabilities`: combines an engine profile with a connector profile and resolves each mode, route, or feature with provenance (`CapabilityResolution`).
+
+`RelationKind` classifies the target relation: `EXTERNAL_TABLE` and `FOREIGN_TABLE` are always read-only, while `BIGLAKE_TABLE` is writable unless `read_only=True` is set on the connector.
+
+### Tri-State Semantics
+
+All capability values use `CapabilityState`: `supported`, `unsupported`, and `unknown`.
+
+- `unknown` is distinct from `unsupported` (it indicates an undetermined capability rather than a hard prohibition).
+- An engine-level hard `unsupported` cannot be overridden by connector overrides.
+
+### Zero Remote Queries at DAG Import
+
+`describe_connection()` and `describe_table_capabilities()` default to `resolve_remote=False`, avoiding network calls and Airflow metadata lookups during DAG parsing. `describe_table_capabilities()` reads only `table.db_type`, `table.location`, `table.temporary`, and `table.conn_id` without calling `Table.resolve_dialect()`.
+
+Opt in to remote connection inspection only when needed via `resolve_remote=True` or `resolve_remote_facts()` using `AirflowConnectionFactResolver`:
+
+- Reads non-secret connection facts (`conn_type`, normalized `region`, and an opaque hashed `instance_key` derived from engine, host, port, schema, and project).
+- When `strict=False` (default), failures return `remote_facts_resolved=False` with `remote_fact_source='airflow_connection_error'`. When `strict=True`, failures raise a `RuntimeError` with redacted details.
+
+### Deterministic Route Precedence and Movement Policies
+
+`evaluate_execution_plan()` evaluates routes in `DEFAULT_ROUTE_ORDER`:
+
+1. `same_engine_sql`
+2. `federated_query`
+3. `direct_arrow_stream`
+4. `staged_object_storage`
+5. `bounded_local_fallback`
+
+- Endpoints already colocated with the execution target reject `federated_query` and physical movement routes with `NO_MOVEMENT_REQUIRED`.
+- Different engine kinds fail colocation with `ENGINE_MISMATCH`; matching engine kinds on separate connections (without a shared `instance_key`) fail with `ISOLATED_CONNECTIONS`.
+- `MovementMode` controls allowed data movement:
+  - `deny`: blocks both physical movement routes and `federated_query`.
+  - `federated_only`: permits approved `federated_query` and blocks physical movement.
+  - `allow` (default): permits physical movement routes.
+
+### Policy Controls and Redaction
+
+- **Region policy**: `allow_cross_region=False` rejects known mismatched regions (`REGION_MISMATCH`); `require_known_region=False` leaves unknown regions allowed unless enabled (`UNKNOWN_REGION`); `require_same_region_staging=True` enforces matching staging regions when cross-region movement is disallowed.
+- **Provider verification**: `require_verified_provider=False` rejects `unsupported` providers (`PROVIDER_UNAVAILABLE`) while allowing `unknown` ones until enabled (`UNKNOWN_PROVIDER`). For `federated_query`, local Python provider checks are skipped for remote sources.
+- **Staging routes**: when request-level `staging_routes` are supplied, each `(scheme, bucket)` pair must be allowed by every participating endpoint that declares connector-level `staging_routes` (request routes cannot bypass connector allowlists). Without request-level routes, only the intersection of connector-level routes is used.
+- **Federation mappings**: `FederationMapping` entries must be `approved=True` and compatible with the source/target engine pair (`bigquery_external_query`, `biglake_connection`, `postgres_fdw`, `bigquery_fdw`). `read_only=True` (default) marks read-only external federation connections (for example BigQuery `EXTERNAL_QUERY` or Postgres foreign tables).
+- **Bounded local fallback**: `BoundedLocalPolicy` defaults to `enabled=False` and requires `max_rows` or `max_bytes` (otherwise `LOCAL_EXECUTION_UNBOUNDED`). Set `require_known_estimate=True` to require matching request estimates.
+- **Secret-safe explanations**: `decision.explain()` and `ExecutionPolicyError` sanitize output with `redact_secrets()` (PEM blocks, auth headers, bearer tokens, secret key-value pairs, and credentials). URI credential redaction intentionally stops before `?` and `#`, leaving query strings and fragments intact.
+
+### Example
+
+```python
+from airsql.planner import (
+    ConnectorCapabilities,
+    EngineKind,
+    ExecutionRequest,
+    FederationMapping,
+    FederationMechanism,
+    MovementMode,
+    PlannerPolicy,
+    describe_connection,
+    evaluate_execution_plan,
+)
+
+pg = describe_connection(
+    ConnectorCapabilities(
+        conn_id='postgres_prod',
+        engine=EngineKind.POSTGRES,
+        region='us-central1',
+    ),
+    check_provider=False,
+)
+bq = describe_connection(
+    ConnectorCapabilities(
+        conn_id='bigquery_wh',
+        engine=EngineKind.BIGQUERY,
+        region='us-central1',
+    ),
+    check_provider=False,
+)
+
+decision = evaluate_execution_plan(
+    ExecutionRequest(
+        sources=(pg,),
+        destination=bq,
+        write_mode='append',
+        federation_mappings=(
+            FederationMapping(
+                source_conn_id='postgres_prod',
+                target_conn_id='bigquery_wh',
+                federation_conn_id='bq_pg_ext',
+                mechanism=FederationMechanism.BIGQUERY_EXTERNAL_QUERY,
+                region='us-central1',
+            ),
+        ),
+    ),
+    policy=PlannerPolicy(movement=MovementMode.FEDERATED_ONLY),
+)
+print(decision.explain())
+```
+
+See the [Operators API Reference](../../reference/operators.md#planner-capabilities-and-policies) for class and function signatures.

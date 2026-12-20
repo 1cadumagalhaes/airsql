@@ -170,3 +170,114 @@ O runtime próprio do AirSQL preenche lacunas encontradas no `ResumableJobMixin`
 | `ResumableJobMixin` (Airflow 3.4.1) | Só grava o checkpoint *após* `submit_job()` (deixando a lacuna submit-antes-do-checkpoint sujeita a append duplo), omite `get_job_result()` na reconexão, é apenas síncrono e depende de `ABC`/`_apply_defaults`, incompatíveis com classes de backend e com o piso Airflow 3.3.1 |
 | `BigQueryInsertJobOperator(durable=...)` (provider Google 23.1.0) | Usa `force_rerun=True` por padrão e lança erro em `Conflict` para jobs `DONE` em vez de recuperar o job concluído |
 | AirSQL (`src/airsql/_recovery.py`) | Reutilizável para jobs síncronos e diferidos, com identidade determinística pré-submit, recuperação de resultados concluídos, retry com nova geração (`g0 -> g1`) e compatibilidade com Airflow 3.3+ |
+
+## Capacidades de Backend e Políticas de Execução
+
+`airsql.planner` oferece modelagem explícita de capacidades (segura no import da DAG) e seleção determinística de rotas antes da execução de qualquer task.
+
+### Separação entre Engine e Conector
+
+As capacidades são divididas em três tipos imutáveis:
+
+- `EngineCapabilities`: perfil estático da família do engine (`postgres`, `bigquery`, `alloydb`, `unknown`), abrangendo modos de escrita, rotas de transferência e recursos.
+- `ConnectorCapabilities`: metadados e overrides declarados por conexão (`write_mode_overrides`, `route_overrides`, `feature_overrides`, `staging_routes`, `federation_mappings`, `read_only`, `region`, `instance_key`, `provider_available`).
+- `EffectiveCapabilities`: combina o perfil do engine com o do conector e resolve cada modo, rota ou recurso com proveniência (`CapabilityResolution`).
+
+`RelationKind` classifica a relação alvo: `EXTERNAL_TABLE` e `FOREIGN_TABLE` são sempre somente leitura, enquanto `BIGLAKE_TABLE` é gravável a menos que `read_only=True` esteja definido no conector.
+
+### Semântica Tri-state
+
+Todos os valores de capacidade usam `CapabilityState`: `supported`, `unsupported` e `unknown`.
+
+- `unknown` é distinto de `unsupported` (indica capacidade não determinada, não uma proibição explícita).
+- Um `unsupported` definido pelo engine não pode ser sobrescrito por overrides de conector.
+
+### Zero Consultas Remotas no Import da DAG
+
+`describe_connection()` e `describe_table_capabilities()` usam `resolve_remote=False` por padrão, evitando chamadas de rede e consultas ao Airflow durante o parse da DAG. `describe_table_capabilities()` lê apenas `table.db_type`, `table.location`, `table.temporary` e `table.conn_id`, sem chamar `Table.resolve_dialect()`.
+
+A resolução remota é opcional via `resolve_remote=True` ou `resolve_remote_facts()` com `AirflowConnectionFactResolver`:
+
+- Extrai apenas fatos não secretos (`conn_type`, `region` normalizada e `instance_key` opaco com hash derivado de engine, host, porta, schema e projeto).
+- Com `strict=False` (padrão), falhas retornam `remote_facts_resolved=False` e `remote_fact_source='airflow_connection_error'`. Com `strict=True`, falhas levantam `RuntimeError` com mensagem sanitizada.
+
+### Precedência Determinística de Rotas e Movimento
+
+`evaluate_execution_plan()` avalia as rotas na ordem `DEFAULT_ROUTE_ORDER`:
+
+1. `same_engine_sql`
+2. `federated_query`
+3. `direct_arrow_stream`
+4. `staged_object_storage`
+5. `bounded_local_fallback`
+
+- Quando os endpoints já estão colocalizados com o destino de execução, `federated_query` e rotas de movimento físico são rejeitadas com `NO_MOVEMENT_REQUIRED`.
+- Engines diferentes falham colocalização com `ENGINE_MISMATCH`; mesmo engine em conexões isoladas (sem `instance_key` compartilhado) falha com `ISOLATED_CONNECTIONS`.
+- `MovementMode` controla o movimento permitido:
+  - `deny`: bloqueia movimento físico e `federated_query`.
+  - `federated_only`: permite apenas federação aprovada (`federated_query`) e bloqueia movimento físico.
+  - `allow` (padrão): permite rotas de movimento físico.
+
+### Controles de Política e Sanitização
+
+- **Política de região**: `allow_cross_region=False` rejeita regiões conhecidas divergentes (`REGION_MISMATCH`); `require_known_region=False` permite regiões desconhecidas até ser ativado (`UNKNOWN_REGION`); `require_same_region_staging=True` exige staging na mesma região quando movimento entre regiões não é permitido.
+- **Verificação de provider**: `require_verified_provider=False` rejeita providers `unsupported` (`PROVIDER_UNAVAILABLE`) e só rejeita `unknown` quando ativado (`UNKNOWN_PROVIDER`). Em `federated_query`, a checagem local do provider Python é ignorada para origens remotas.
+- **Rotas de staging**: quando você fornece `staging_routes` na requisição, cada par `(scheme, bucket)` precisa ser permitido por todos os endpoints que declaram `staging_routes` no conector (rotas da requisição não burlam restrições do conector). Sem rotas na requisição, apenas a interseção das rotas de conector é usada.
+- **Mapeamentos de federação**: `FederationMapping` exige `approved=True` e compatibilidade com o par de engines origem/destino (`bigquery_external_query`, `biglake_connection`, `postgres_fdw`, `bigquery_fdw`). `read_only=True` (padrão) marca conexões de federação externas somente leitura (por exemplo BigQuery `EXTERNAL_QUERY` ou foreign tables do Postgres).
+- **Fallback local limitado**: `BoundedLocalPolicy` começa com `enabled=False` e exige `max_rows` ou `max_bytes` (caso contrário `LOCAL_EXECUTION_UNBOUNDED`). Use `require_known_estimate=True` para exigir estimativas correspondentes na requisição.
+- **Explicações sem segredos**: `decision.explain()` e `ExecutionPolicyError` sanitizam a saída com `redact_secrets()` (blocos PEM, headers de autorização, bearer tokens, pares chave/valor sensíveis e credenciais). A redação de credenciais em URIs para intencionalmente antes de `?` e `#`, preservando query strings e fragmentos.
+
+### Exemplo
+
+```python
+from airsql.planner import (
+    ConnectorCapabilities,
+    EngineKind,
+    ExecutionRequest,
+    FederationMapping,
+    FederationMechanism,
+    MovementMode,
+    PlannerPolicy,
+    describe_connection,
+    evaluate_execution_plan,
+)
+
+pg = describe_connection(
+    ConnectorCapabilities(
+        conn_id='postgres_prod',
+        engine=EngineKind.POSTGRES,
+        region='us-central1',
+    ),
+    check_provider=False,
+)
+bq = describe_connection(
+    ConnectorCapabilities(
+        conn_id='bigquery_wh',
+        engine=EngineKind.BIGQUERY,
+        region='us-central1',
+    ),
+    check_provider=False,
+)
+
+decision = evaluate_execution_plan(
+    ExecutionRequest(
+        sources=(pg,),
+        destination=bq,
+        write_mode='append',
+        federation_mappings=(
+            FederationMapping(
+                source_conn_id='postgres_prod',
+                target_conn_id='bigquery_wh',
+                federation_conn_id='bq_pg_ext',
+                mechanism=FederationMechanism.BIGQUERY_EXTERNAL_QUERY,
+                region='us-central1',
+            ),
+        ),
+    ),
+    policy=PlannerPolicy(movement=MovementMode.FEDERATED_ONLY),
+)
+print(decision.explain())
+```
+
+Consulte a [Referência da API de Operadores](../../reference/operators.md#capacidades-e-politicas-do-planner) para as assinaturas de classes e funções.
+

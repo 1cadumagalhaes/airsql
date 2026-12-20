@@ -129,3 +129,143 @@ All SQL operators, `SQLCheckOperator`, `DataFrameLoadOperator`, `DataFrameMergeO
       show_root_heading: false
       show_source: false
       members: false
+
+## Planner Capabilities and Policies
+
+See the [Query Guide](../usage/query/index.md#backend-capabilities-and-execution-policies) for capability semantics, route precedence, policy controls, and an end-to-end example.
+
+### EngineCapabilities
+
+::: airsql.planner.EngineCapabilities
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### ConnectorCapabilities
+
+::: airsql.planner.ConnectorCapabilities
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### EffectiveCapabilities
+
+::: airsql.planner.EffectiveCapabilities
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### StagingRoute
+
+::: airsql.planner.StagingRoute
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### FederationMapping
+
+::: airsql.planner.FederationMapping
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### AirflowConnectionFactResolver
+
+::: airsql.planner.AirflowConnectionFactResolver
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### describe_connection
+
+::: airsql.planner.describe_connection
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### describe_table_capabilities
+
+::: airsql.planner.describe_table_capabilities
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### resolve_remote_facts
+
+::: airsql.planner.resolve_remote_facts
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### BoundedLocalPolicy
+
+::: airsql.planner.BoundedLocalPolicy
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### PlannerPolicy
+
+::: airsql.planner.PlannerPolicy
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### ExecutionRequest
+
+::: airsql.planner.ExecutionRequest
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### CandidateEvaluation
+
+::: airsql.planner.CandidateEvaluation
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### ExecutionPlanDecision
+
+::: airsql.planner.ExecutionPlanDecision
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### ExecutionPolicyError
+
+::: airsql.planner.ExecutionPolicyError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### evaluate_execution_plan
+
+::: airsql.planner.evaluate_execution_plan
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### select_execution_route
+
+::: airsql.planner.select_execution_route
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
