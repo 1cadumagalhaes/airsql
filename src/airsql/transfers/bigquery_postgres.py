@@ -1,4 +1,4 @@
-"""Operator to transfer data from BigQuery to PostgreSQL via GCS staging."""
+"""Operator to transfer data from BigQuery to PostgreSQL."""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ import re
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, NoReturn
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from airflow.sdk import BaseOperator
 from airflow.sdk.exceptions import (
@@ -15,7 +16,7 @@ from airflow.sdk.exceptions import (
     TaskDeferred,
 )
 
-from airsql import enums
+from airsql import enums, modes
 from airsql._extras import optional_exception_types, require_attr, require_module
 from airsql._lineage import build_openlineage_facets
 from airsql._recovery import (
@@ -38,7 +39,6 @@ from airsql.transfers.gcs_postgres import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
-    from datetime import datetime
     from types import ModuleType
 
     import jinja2
@@ -48,8 +48,8 @@ if TYPE_CHECKING:
     )
     from airflow.sdk import Context
 
-    from airsql import modes
     from airsql._recovery import ReconciledJob, RecoveryPhase
+    from airsql.schema import SchemaContract
 else:
     BigQueryInsertJobOperator: Any = None
     BigQueryHook: Any = None
@@ -97,6 +97,9 @@ _BQ_EXPORT_PHASE_KEY = 'bq_export'
 _TRANSFER_OPERATION = 'bigquery_to_postgres'
 _BQ_EXPORT_OPERATION = 'bq_export'
 _BQ_TABLE_PARTS = 3
+_TRANSFER_MODES = frozenset({'gcs_staging', 'direct_arrow'})
+_ARROW_COMPRESSIONS = frozenset({'uncompressed', 'lz4', 'zstd'})
+_COPY_FORMATS = frozenset({'csv', 'binary', 'adbc', 'auto'})
 
 
 @dataclass(slots=True)
@@ -303,8 +306,123 @@ def _validate_init_params(
     )
 
 
+def _validate_non_bool_int(name: str, value: object, *, minimum: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        op = '> 0' if minimum == 1 else f'>= {minimum}'
+        raise ValueError(f'{name} must be an integer {op}, got {value!r}')
+
+
+def _validate_snapshot_time(snapshot_time: datetime | None, sql: str | None) -> None:
+    if snapshot_time is None:
+        return
+    if not isinstance(snapshot_time, datetime):
+        raise ValueError(  # noqa: TRY004
+            f'snapshot_time must be a timezone-aware datetime, got {type(snapshot_time).__name__}'
+        )
+    if sql is not None:
+        raise ValueError('snapshot_time cannot be used with sql')
+    if snapshot_time.tzinfo is None or snapshot_time.utcoffset() is None:
+        raise ValueError('snapshot_time must be timezone-aware')
+
+
+def _validate_selected_fields(selected_fields: Sequence[str] | None) -> None:
+    if selected_fields is None:
+        return
+    if isinstance(selected_fields, (str, bytes)):
+        raise ValueError(  # noqa: TRY004
+            'selected_fields must be a sequence of column names, not str'
+        )
+    for field_name in selected_fields:
+        if not isinstance(field_name, str) or not field_name.strip():
+            raise ValueError(
+                f'selected_fields entries must be non-empty strings, got {field_name!r}'
+            )
+
+
+def _validate_direct_arrow_options(
+    *,
+    transfer_mode: str,
+    gcs_bucket: str | None,
+    deferrable: bool,
+    sql: str | None,
+    selected_fields: Sequence[str] | None,
+    snapshot_time: datetime | None,
+    copy_format: str,
+    arrow_compression: str,
+    max_stream_count: int,
+    parallel_copy_workers: int,
+    max_queue_batches: int,
+    max_queue_bytes: int,
+) -> None:
+    if transfer_mode not in _TRANSFER_MODES:
+        raise ValueError(
+            f"Unsupported transfer_mode {transfer_mode!r}; expected 'gcs_staging' or 'direct_arrow'"
+        )
+    if transfer_mode == 'gcs_staging' and gcs_bucket is None:
+        raise ValueError("gcs_bucket is required when transfer_mode='gcs_staging'")
+    if transfer_mode == 'direct_arrow' and deferrable:
+        raise ValueError(
+            "deferrable=True is not supported when transfer_mode='direct_arrow'"
+        )
+    _validate_selected_fields(selected_fields)
+    _validate_snapshot_time(snapshot_time, sql)
+    if copy_format not in _COPY_FORMATS:
+        raise ValueError(f'Unsupported copy_format {copy_format!r}')
+    if arrow_compression not in _ARROW_COMPRESSIONS:
+        raise ValueError(f'Unsupported arrow_compression {arrow_compression!r}')
+    _validate_non_bool_int('max_stream_count', max_stream_count, minimum=0)
+    _validate_non_bool_int('parallel_copy_workers', parallel_copy_workers, minimum=1)
+    _validate_non_bool_int('max_queue_batches', max_queue_batches, minimum=1)
+    _validate_non_bool_int('max_queue_bytes', max_queue_bytes, minimum=1)
+
+
+def _build_load_strategy(
+    op: BigQueryToPostgresOperator, bq_schema: Mapping[str, str]
+) -> modes.LoadStrategy:
+    if op.update_where and not op.conflict_columns:
+        raise ValueError('update_where requires conflict_columns')
+    if op.replace:
+        if op.replace_mode == 'reader_safe':
+            return modes.LoadReaderSafeReplace(
+                writer_lock=op.replace_writer_lock or 'serialize',
+                allow_empty_snapshot=(
+                    True if op.allow_empty_snapshot is None else op.allow_empty_snapshot
+                ),
+            )
+        return modes.LoadReplace()
+    if op.conflict_columns:
+        return modes.LoadUpsert(
+            tuple(op.conflict_columns),
+            modes.DEFAULT_AUDIT_EXCLUDE_COLS,
+            op.update_where,
+        )
+    if pc := op.partition_column:
+        bq_type = bq_schema.get(pc, '').upper()
+        pg_type = op.postgres_type_overrides.get(pc) or cmn.BQ_TO_PG_TYPE_MAP.get(
+            bq_type
+        )
+        return modes.LoadPartitionSwap(column=pc, pg_type=pg_type)
+    if w := op.delete_where:
+        return modes.LoadDeleteInsert(w)
+    return modes.LoadAppend()
+
+
+def _build_table_creation(
+    op: BigQueryToPostgresOperator, bq_schema: Mapping[str, str]
+) -> modes.TableCreation:
+    if op.create_if_missing or op.create_if_empty or op.evolve_schema:
+        return modes.CreateTable(
+            op.create_if_empty,
+            op.postgres_type_overrides,
+            bq_schema,
+            op.primary_key,
+            op.evolve_schema,
+        )
+    return modes.RequireExisting()
+
+
 class BigQueryToPostgresOperator(BaseOperator):
-    """Transfer data from BigQuery to PostgreSQL via GCS staging."""
+    """Transfer data from BigQuery to PostgreSQL via GCS staging or direct Arrow."""
 
     template_fields: Collection[str] = _TF
     ui_color = '#336791'
@@ -318,7 +436,7 @@ class BigQueryToPostgresOperator(BaseOperator):
         postgres_conn_id: str,
         destination_table: str,
         gcp_conn_id: str = 'google_cloud_default',
-        gcs_bucket: str,
+        gcs_bucket: str | None = None,
         gcs_temp_path: str | None = None,
         export_format: str = enums.BigQueryExportFormat.PARQUET,
         auto_detect_json_columns: bool = True,
@@ -351,6 +469,17 @@ class BigQueryToPostgresOperator(BaseOperator):
         cancel_on_kill: bool = True,
         durable: bool = True,
         job_timeout_ms: int | None = None,
+        transfer_mode: Literal['gcs_staging', 'direct_arrow'] = 'gcs_staging',
+        selected_fields: Sequence[str] | None = None,
+        snapshot_time: datetime | None = None,
+        max_stream_count: int = 0,
+        arrow_compression: Literal['uncompressed', 'lz4', 'zstd'] = 'lz4',
+        copy_format: Literal['csv', 'binary', 'adbc', 'auto'] = 'csv',
+        parallel_copy_workers: int = 1,
+        max_queue_batches: int = 8,
+        max_queue_bytes: int = 64 * 1024 * 1024,
+        allow_query_fallback: bool = True,
+        schema_contract: SchemaContract | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         super().__init__(**kwargs)
@@ -361,6 +490,22 @@ class BigQueryToPostgresOperator(BaseOperator):
             cancel_on_kill=cancel_on_kill,
             durable=durable,
             job_timeout_ms=job_timeout_ms,
+        )
+        self._init_direct_arrow(
+            transfer_mode=transfer_mode,
+            gcs_bucket=gcs_bucket,
+            deferrable=deferrable,
+            sql=sql,
+            selected_fields=selected_fields,
+            snapshot_time=snapshot_time,
+            max_stream_count=max_stream_count,
+            arrow_compression=arrow_compression,
+            copy_format=copy_format,
+            parallel_copy_workers=parallel_copy_workers,
+            max_queue_batches=max_queue_batches,
+            max_queue_bytes=max_queue_bytes,
+            allow_query_fallback=allow_query_fallback,
+            schema_contract=schema_contract,
         )
         _validate_init_params(
             source_project_dataset_table=source_project_dataset_table,
@@ -441,6 +586,59 @@ class BigQueryToPostgresOperator(BaseOperator):
         self.durable = durable
         self.job_timeout_ms = job_timeout_ms
         self._active_bq_job: tuple[str, str | None, str | None] | None = None
+
+    def _init_direct_arrow(
+        self,
+        *,
+        transfer_mode: Literal['gcs_staging', 'direct_arrow'],
+        gcs_bucket: str | None,
+        deferrable: bool,
+        sql: str | None,
+        selected_fields: Sequence[str] | None,
+        snapshot_time: datetime | None,
+        max_stream_count: int,
+        arrow_compression: Literal['uncompressed', 'lz4', 'zstd'],
+        copy_format: Literal['csv', 'binary', 'adbc', 'auto'],
+        parallel_copy_workers: int,
+        max_queue_batches: int,
+        max_queue_bytes: int,
+        allow_query_fallback: bool,
+        schema_contract: SchemaContract | None,
+    ) -> None:
+        _validate_direct_arrow_options(
+            transfer_mode=transfer_mode,
+            gcs_bucket=gcs_bucket,
+            deferrable=deferrable,
+            sql=sql,
+            selected_fields=selected_fields,
+            snapshot_time=snapshot_time,
+            copy_format=copy_format,
+            arrow_compression=arrow_compression,
+            max_stream_count=max_stream_count,
+            parallel_copy_workers=parallel_copy_workers,
+            max_queue_batches=max_queue_batches,
+            max_queue_bytes=max_queue_bytes,
+        )
+        self.transfer_mode = transfer_mode
+        self.selected_fields: tuple[str, ...] = (
+            tuple(selected_fields) if selected_fields else ()
+        )
+        self.snapshot_time = snapshot_time
+        self.max_stream_count = max_stream_count
+        self.arrow_compression = arrow_compression
+        self.copy_format = copy_format
+        self.parallel_copy_workers = parallel_copy_workers
+        self.max_queue_batches = max_queue_batches
+        self.max_queue_bytes = max_queue_bytes
+        self.allow_query_fallback = allow_query_fallback
+        self.schema_contract = schema_contract
+        self.last_summary: modes.OperationSummary | None = None
+        self._active_arrow_reader: Any | None = None
+
+    def _require_gcs_bucket(self) -> str:
+        if not self.gcs_bucket:
+            raise ValueError("gcs_bucket is required when transfer_mode='gcs_staging'")
+        return self.gcs_bucket
 
     def _init_assets(self, emit_asset: bool) -> None:
         if not emit_asset:
@@ -598,9 +796,17 @@ class BigQueryToPostgresOperator(BaseOperator):
         raise FileNotFoundError(f'No objects matched gs://{bkt}/{out}')
 
     def on_kill(self) -> None:
-        """Cancel the active BigQuery export job when the task is killed."""
+        """Cancel active BigQuery export job or Arrow reader when the task is killed."""
         if not self.cancel_on_kill:
             return
+        arrow_reader = self._active_arrow_reader
+        if arrow_reader is not None:
+            try:
+                arrow_reader.cancel()
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning(
+                    'Failed to cancel active Arrow reader during on_kill: %s', exc
+                )
         active = self._active_bq_job
         if active is None:
             return
@@ -855,7 +1061,7 @@ class BigQueryToPostgresOperator(BaseOperator):
         )
         return _ManagedState(
             destination_table=self.destination_table,
-            bucket=self.gcs_bucket,
+            bucket=self._require_gcs_bucket(),
             conn_id=self.gcp_conn_id,
             eff_loc=_extract_str(meta, 'eff_location') or eff_loc,
             deadline_dt=deadline_dt,
@@ -884,7 +1090,9 @@ class BigQueryToPostgresOperator(BaseOperator):
     ) -> str:
         receipts = cmn.decode_gcs_receipts(prior.metadata.get('receipts_json'))
         if self.cleanup_temp_files and receipts:
-            cmn.cleanup_gcs_owned(gcs_hook, self.gcs_bucket, receipts, log=self.log)
+            cmn.cleanup_gcs_owned(
+                gcs_hook, self._require_gcs_bucket(), receipts, log=self.log
+            )
         self._complete_transfer_from_prior(store, prior)
         return self.destination_table
 
@@ -897,30 +1105,25 @@ class BigQueryToPostgresOperator(BaseOperator):
         meta: Mapping[str, Any],
         eff_loc: str | None,
     ) -> str | None:
+        bkt = self._require_gcs_bucket()
         state = self._state_from_metadata(
             prior, meta, stage='bq_export_done', eff_loc=eff_loc
         )
         remaining = remaining_timeout(state.deadline_dt)
         if remaining is not None and remaining.total_seconds() <= 0:
             if self.cleanup_temp_files and state.receipts:
-                cmn.cleanup_gcs_owned(
-                    gcs_hook, self.gcs_bucket, state.receipts, log=self.log
-                )
+                cmn.cleanup_gcs_owned(gcs_hook, bkt, state.receipts, log=self.log)
             self._mark_transfer_failed(store, state)
             raise AirflowTaskTimeout(
                 f'BigQuery export job '
                 f'{state.bq_job_id or state.checkpoint_job_id} timed out.'
             )
-        if cmn.verify_gcs_receipts(
-            gcs_hook, self.gcs_bucket, state.receipts, state.staged_objects
-        ):
+        if cmn.verify_gcs_receipts(gcs_hook, bkt, state.receipts, state.staged_objects):
             return self._load_staged_to_postgres_and_cleanup(
                 context=context, store=store, state=state, gcs_hook=gcs_hook
             )
         if self.cleanup_temp_files and state.receipts:
-            cmn.cleanup_gcs_owned(
-                gcs_hook, self.gcs_bucket, state.receipts, log=self.log
-            )
+            cmn.cleanup_gcs_owned(gcs_hook, bkt, state.receipts, log=self.log)
         return None
 
     def _prepare_fresh_state(
@@ -934,7 +1137,7 @@ class BigQueryToPostgresOperator(BaseOperator):
         deadline_dt: datetime | None = None,
         deadline_iso: str | None = None,
     ) -> _ManagedState:
-        cid, bkt = self.gcp_conn_id, self.gcs_bucket
+        cid, bkt = self.gcp_conn_id, self._require_gcs_bucket()
         if self.check_source_exists:
             cmn.run_source_sensor(
                 'bigquery',
@@ -1600,7 +1803,7 @@ class BigQueryToPostgresOperator(BaseOperator):
         dst = _extract_str(ds_map, 'destination_table') or self.destination_table
         return _ManagedState(
             destination_table=dst,
-            bucket=self.gcs_bucket,
+            bucket=self._require_gcs_bucket(),
             conn_id=self.gcp_conn_id,
             eff_loc=location,
             deadline_dt=deadline_dt,
@@ -1734,13 +1937,13 @@ class BigQueryToPostgresOperator(BaseOperator):
         if stage == 'pg_load_committed':
             if self.cleanup_temp_files and state.receipts:
                 cmn.cleanup_gcs_owned(
-                    gcs_hook, self.gcs_bucket, state.receipts, log=self.log
+                    gcs_hook, state.bucket, state.receipts, log=self.log
                 )
             self._complete_transfer_from_prior(store, prior_tr)
             return dst
         try:
             if stage == 'bq_export_done' and cmn.verify_gcs_receipts(
-                gcs_hook, self.gcs_bucket, state.receipts, state.staged_objects
+                gcs_hook, state.bucket, state.receipts, state.staged_objects
             ):
                 return self._load_staged_to_postgres_and_cleanup(
                     context=context, store=store, state=state, gcs_hook=gcs_hook
@@ -1808,18 +2011,96 @@ class BigQueryToPostgresOperator(BaseOperator):
             raise
 
     def execute(self, context: Context) -> str:
-        """Execute BigQuery-to-PostgreSQL transfer via GCS staging."""
+        """Execute BigQuery-to-PostgreSQL transfer."""
         dst = self.destination_table
         if self._dry_run:
             self.log.info('[DRY RUN] BQ -> %s', dst)
             return dst
+        if self.transfer_mode == 'direct_arrow':
+            return self._execute_direct_arrow(context)
         store = TaskStateCheckpointStore(context, durable=self.durable)
         if not self.deferrable and not store.is_active and self.job_timeout_ms is None:
             return self._execute_legacy_sync(context)
         return self._execute_managed(context, store)
 
+    def _execute_direct_arrow(self, context: Context) -> str:
+        eff_loc = cmn.resolve_bq_location(self.gcp_conn_id, self.location)
+        if self.check_source_exists:
+            cmn.run_source_sensor(
+                'bigquery',
+                context,
+                self.task_id,
+                self.gcp_conn_id,
+                self._get_source_query(),
+                self.source_table_check_sql,
+                maximum_bytes_billed=self.maximum_bytes_billed,
+                location=eff_loc,
+            )
+        from airsql.transfers._arrow import ArrowTransportConfig  # noqa: PLC0415
+        from airsql.transfers._bq_storage_read import (  # noqa: PLC0415
+            BigQueryStorageArrowReader,
+            BigQueryStorageReadConfig,
+        )
+        from airsql.transfers._pg_copy import load_arrow_to_postgres  # noqa: PLC0415
+
+        cfg = BigQueryStorageReadConfig(
+            selected_fields=self.selected_fields,
+            row_restriction=self.where,
+            snapshot_time=self.snapshot_time,
+            max_stream_count=self.max_stream_count,
+            arrow_compression=self.arrow_compression,
+            max_queue_batches=self.max_queue_batches,
+            max_queue_bytes=self.max_queue_bytes,
+            maximum_bytes_billed=self.maximum_bytes_billed,
+            location=eff_loc,
+            job_timeout_ms=self.job_timeout_ms,
+            allow_query_fallback=self.allow_query_fallback,
+        )
+        reader = BigQueryStorageArrowReader(
+            self._make_bq_hook(eff_loc),
+            table=None if self.sql else self.source_table,
+            sql=self.sql,
+            config=cfg,
+            log=self.log,
+        )
+        self._active_arrow_reader = reader
+        try:
+            reader.open()
+            bq_schema = reader.bq_schema
+            strategy = _build_load_strategy(self, bq_schema)
+            table_creation = _build_table_creation(self, bq_schema)
+            stream_cfg = ArrowTransportConfig(
+                max_queue_batches=self.max_queue_batches,
+                max_queue_bytes=self.max_queue_bytes,
+            )
+            self.last_summary = load_arrow_to_postgres(
+                self.postgres_conn_id,
+                self.destination_table,
+                reader,
+                strategy,
+                table_creation,
+                schema=reader.schema,
+                source_schema=bq_schema,
+                copy_format=self.copy_format,
+                parallel_copy_workers=self.parallel_copy_workers,
+                grant_table_privileges=self.grant_table_privileges,
+                lock_timeout=self.lock_timeout,
+                statement_timeout=self.statement_timeout,
+                log=self.log,
+                schema_contract=self.schema_contract,
+                stream_config=stream_cfg,
+            )
+        finally:
+            self._active_arrow_reader = None
+            reader.close()
+        return self.destination_table
+
     def _execute_legacy_sync(self, context: Context) -> str:
-        dst, bkt, cid = self.destination_table, self.gcs_bucket, self.gcp_conn_id
+        dst, bkt, cid = (
+            self.destination_table,
+            self._require_gcs_bucket(),
+            self.gcp_conn_id,
+        )
         eff_loc = cmn.resolve_bq_location(cid, self.location)
         if self.check_source_exists:
             cmn.run_source_sensor(
