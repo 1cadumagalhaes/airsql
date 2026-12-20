@@ -40,11 +40,17 @@ import json
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 from airsql._extras import require_attr
+from airsql.planner.fingerprint import (
+    ExecutionPlanFingerprint,
+    PlanComparison,
+    PlanComponent,
+    compare_plan_fingerprints,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -62,10 +68,12 @@ __all__ = [
     'RecoveryCapabilities',
     'RecoveryMode',
     'RecoveryPhase',
+    'RecoveryPlanMismatchError',
     'TaskExecutionIdentity',
     'TaskStateCheckpointStore',
     'build_bigquery_job_trigger',
     'build_deterministic_job_id',
+    'compare_checkpoint_plan',
     'compute_operation_fingerprint',
     'detect_recovery_capabilities',
     'extract_task_identity',
@@ -106,6 +114,11 @@ _VERSION_RE = re.compile(r'(\d+)\.(\d+)(?:\.(\d+))?')
 _LABEL_RE = re.compile(r'[^A-Za-z0-9_-]+')
 _REQUIRED_STR_FIELDS = ('backend', 'operation', 'job_id', 'fingerprint')
 _OPTIONAL_STR_FIELDS = ('project_id', 'location', 'conn_id', 'deadline_iso')
+_HEX_CHARS = frozenset('0123456789abcdef')
+_ALLOWED_COMPONENT_DIGEST_LENS = frozenset({16, 32, 64})
+_VALID_COMPONENT_KEYS: Final[frozenset[str]] = frozenset(
+    comp.value for comp in PlanComponent
+)
 
 _FORBIDDEN_METADATA_KEYS: tuple[str, ...] = (
     'password',
@@ -292,6 +305,44 @@ def _validate_generation(value: object) -> int:
     return cast('int', value)
 
 
+def _is_valid_fingerprint_version(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value > 0
+
+
+def _validate_fingerprint_version(value: object) -> int | None:
+    if value is None:
+        return None
+    if not _is_valid_fingerprint_version(value):
+        raise ValueError('fingerprint_version must be a positive integer')
+    return cast('int', value)
+
+
+def _is_valid_digest_hex(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) in _ALLOWED_COMPONENT_DIGEST_LENS
+        and all(ch in _HEX_CHARS for ch in value)
+    )
+
+
+def _validate_component_digests(value: object) -> dict[str, str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError('component_digests must be a mapping')  # noqa: TRY004
+    validated: dict[str, str] = {}
+    for key, digest in value.items():
+        if not isinstance(key, str) or key not in _VALID_COMPONENT_KEYS:
+            raise ValueError(f'component_digests key is not allowed: {key!r}')
+        if not _is_valid_digest_hex(digest):
+            raise ValueError(
+                f'component_digests value for {key!r} must be a '
+                'lowercase hex digest of length 16, 32, or 64'
+            )
+        validated[key] = digest
+    return validated
+
+
 def _as_phase(value: object) -> RecoveryPhase | None:
     if isinstance(value, str) and value in _VALID_PHASES:
         return value
@@ -337,11 +388,13 @@ class JobCheckpoint:
     generation: int = 0
     deadline_iso: str | None = None
     schema_version: int = CHECKPOINT_SCHEMA_VERSION
+    fingerprint_version: int | None = None
+    component_digests: Mapping[str, str] | None = None
     metadata: Mapping[str, CheckpointPrimitive] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the checkpoint as a validated, JSON-safe dictionary."""
-        return {
+        payload: dict[str, Any] = {
             'schema_version': self.schema_version,
             'backend': _require_safe_string('backend', self.backend),
             'operation': _require_safe_string('operation', self.operation),
@@ -356,6 +409,13 @@ class JobCheckpoint:
             'deadline_iso': self.deadline_iso,
             'metadata': sanitize_checkpoint_metadata(self.metadata),
         }
+        fp_version = _validate_fingerprint_version(self.fingerprint_version)
+        if fp_version is not None:
+            payload['fingerprint_version'] = fp_version
+        digests = _validate_component_digests(self.component_digests)
+        if digests is not None:
+            payload['component_digests'] = digests
+        return payload
 
     @classmethod
     def from_dict(cls, raw: object) -> JobCheckpoint | None:
@@ -383,6 +443,10 @@ class JobCheckpoint:
         if metadata_raw is not None and not isinstance(metadata_raw, Mapping):
             return None
         try:
+            fp_version = _validate_fingerprint_version(data.get('fingerprint_version'))
+            component_digests = _validate_component_digests(
+                data.get('component_digests')
+            )
             checkpoint = cls(
                 backend=required['backend'],
                 operation=required['operation'],
@@ -395,12 +459,82 @@ class JobCheckpoint:
                 conn_id=optional['conn_id'],
                 generation=cast('int', generation),
                 deadline_iso=optional['deadline_iso'],
+                fingerprint_version=fp_version,
+                component_digests=component_digests,
                 metadata=sanitize_checkpoint_metadata(metadata_raw),
             )
             checkpoint.to_dict()
         except (TypeError, ValueError):
             return None
         return checkpoint
+
+
+class RecoveryPlanMismatchError(RuntimeError):
+    """Raised when a stored recovery checkpoint does not match the current plan."""
+
+    checkpoint: JobCheckpoint
+    comparison: PlanComparison
+    changed_components: tuple[PlanComponent, ...]
+
+    def __init__(self, checkpoint: JobCheckpoint, comparison: PlanComparison) -> None:
+        self.checkpoint = checkpoint
+        self.comparison = comparison
+        self.changed_components = comparison.changed_components
+        super().__init__(comparison.explain())
+
+
+def compare_checkpoint_plan(
+    checkpoint: JobCheckpoint,
+    plan: ExecutionPlanFingerprint | str,
+    *,
+    fingerprint_version: int | None = None,
+) -> PlanComparison:
+    """Compare a stored checkpoint against a target plan or legacy digest."""
+    if isinstance(plan, ExecutionPlanFingerprint):
+        return compare_plan_fingerprints(
+            checkpoint.fingerprint,
+            plan,
+            expected_version=checkpoint.fingerprint_version,
+            expected_component_digests=checkpoint.component_digests,
+        )
+    exp_ver = checkpoint.fingerprint_version
+    act_ver = fingerprint_version
+    if exp_ver is not None and act_ver is not None and exp_ver != act_ver:
+        return PlanComparison(
+            matched=False,
+            expected_digest=checkpoint.fingerprint,
+            actual_digest=plan,
+            expected_version=exp_ver,
+            actual_version=act_ver,
+            version_mismatch=True,
+            changed_components=(),
+            component_diffs=(),
+            reason=f'fingerprint_version_mismatch: expected v{exp_ver}, got v{act_ver}',
+        )
+    if not checkpoint.fingerprint or not plan:
+        return PlanComparison(
+            matched=False,
+            expected_digest=checkpoint.fingerprint,
+            actual_digest=plan,
+            expected_version=exp_ver,
+            actual_version=act_ver,
+            version_mismatch=False,
+            changed_components=(),
+            component_diffs=(),
+            reason='empty_or_invalid_digest',
+        )
+    matched = checkpoint.fingerprint == plan
+    return PlanComparison(
+        matched=matched,
+        expected_digest=checkpoint.fingerprint,
+        actual_digest=plan,
+        expected_version=exp_ver,
+        actual_version=act_ver,
+        version_mismatch=False,
+        changed_components=(),
+        component_diffs=(),
+        reason='plan_fingerprints_match' if matched else 'plan_digest_mismatch',
+    )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -478,9 +612,20 @@ def extract_task_identity(
     )
 
 
+def _fingerprint_json_default(value: object) -> str:
+    if isinstance(value, ExecutionPlanFingerprint):
+        return value.versioned_digest
+    return str(value)
+
+
 def compute_operation_fingerprint(*parts: object) -> str:
     """Hash operation inputs into a stable 32-character fingerprint."""
-    payload = json.dumps(parts, sort_keys=True, separators=(',', ':'), default=str)
+    payload = json.dumps(
+        parts,
+        sort_keys=True,
+        separators=(',', ':'),
+        default=_fingerprint_json_default,
+    )
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:32]
 
 
@@ -493,7 +638,7 @@ def build_deterministic_job_id(
     identity: TaskExecutionIdentity,
     *,
     operation: str,
-    fingerprint: str,
+    fingerprint: str | ExecutionPlanFingerprint,
     phase_key: str = 'main',
     generation: int = 0,
     prefix: str = 'airsql',
@@ -502,6 +647,11 @@ def build_deterministic_job_id(
     _validate_generation(generation)
     safe_prefix = _sanitize_label(prefix, max_length=16, fallback='airsql')
     safe_operation = _sanitize_label(operation, max_length=24, fallback='job')
+    fp_value = (
+        fingerprint.versioned_digest
+        if isinstance(fingerprint, ExecutionPlanFingerprint)
+        else fingerprint
+    )
     payload = {
         'dag_id': identity.dag_id,
         'run_id': identity.run_id,
@@ -509,7 +659,7 @@ def build_deterministic_job_id(
         'map_index': identity.map_index,
         'operation': operation,
         'phase_key': phase_key,
-        'fingerprint': fingerprint,
+        'fingerprint': fp_value,
         'generation': generation,
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(',', ':'))
@@ -685,6 +835,21 @@ class ExternalJobAdapter[JobT](Protocol):
     def is_conflict(self, exc: Exception) -> bool: ...
 
 
+def _validate_plan_component_digests(
+    plan_fingerprint: ExecutionPlanFingerprint,
+    component_digests: Mapping[str, str],
+) -> None:
+    validated_digests = _validate_component_digests(component_digests)
+    if validated_digests is None:
+        return
+    for key, digest in validated_digests.items():
+        expected = plan_fingerprint.component_digest(key)
+        if not expected.startswith(digest):
+            raise ValueError(
+                'component_digests does not match plan_fingerprint.component_digests'
+            )
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ReconciliationRequest:
     """Inputs controlling one external job reconciliation attempt."""
@@ -693,7 +858,11 @@ class ReconciliationRequest:
     identity: TaskExecutionIdentity | None
     backend: str
     operation: str
-    fingerprint: str
+    fingerprint: str = ''
+    plan_fingerprint: ExecutionPlanFingerprint | None = None
+    fingerprint_version: int | None = None
+    component_digests: Mapping[str, str] | None = None
+    reject_on_plan_mismatch: bool = False
     phase_key: str = 'main'
     conn_id: str | None = None
     project_id: str | None = None
@@ -702,6 +871,36 @@ class ReconciliationRequest:
     metadata: Mapping[str, CheckpointPrimitive] = field(default_factory=dict)
     target_phase: RecoveryPhase = 'submitted'
     max_generations: int = 32
+
+    def __post_init__(self) -> None:
+        if self.plan_fingerprint is not None:
+            if not self.fingerprint:
+                object.__setattr__(self, 'fingerprint', self.plan_fingerprint.digest)
+            elif self.fingerprint != self.plan_fingerprint.digest:
+                raise ValueError('fingerprint does not match plan_fingerprint.digest')
+            if self.fingerprint_version is None:
+                object.__setattr__(
+                    self,
+                    'fingerprint_version',
+                    self.plan_fingerprint.fingerprint_version,
+                )
+            elif self.fingerprint_version != self.plan_fingerprint.fingerprint_version:
+                raise ValueError(
+                    'fingerprint_version does not match '
+                    'plan_fingerprint.fingerprint_version'
+                )
+            if self.component_digests is None:
+                object.__setattr__(
+                    self,
+                    'component_digests',
+                    self.plan_fingerprint.short_component_digests,
+                )
+            else:
+                _validate_plan_component_digests(
+                    self.plan_fingerprint, self.component_digests
+                )
+        if not self.fingerprint:
+            raise ValueError('fingerprint or plan_fingerprint is required')
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -712,6 +911,7 @@ class ReconciledJob[JobT]:
     state: ReconciledState
     checkpoint: JobCheckpoint
     reattached: bool
+    plan_mismatch: PlanComparison | None = None
 
 
 def _persist_checkpoint(
@@ -739,6 +939,8 @@ def _persist_checkpoint(
         deadline_iso=(
             deadline_iso if deadline_iso is not None else request.deadline_iso
         ),
+        fingerprint_version=request.fingerprint_version,
+        component_digests=request.component_digests,
         metadata=dict(metadata) if metadata is not None else dict(request.metadata),
     )
     request.store.save(checkpoint)
@@ -1018,13 +1220,30 @@ def reconcile_external_job[JobT](
     """Recover or submit an external job without duplicate appends."""
     prior = request.store.load(request.phase_key)
     start_generation = 0
-    if prior is not None and prior.fingerprint == request.fingerprint:
-        outcome, start_generation = _probe_prior(request, adapter, prior)
-        if outcome is not None:
-            return outcome
+    plan_mismatch: PlanComparison | None = None
+    if prior is not None:
+        comparison = compare_checkpoint_plan(
+            prior,
+            request.plan_fingerprint
+            if request.plan_fingerprint is not None
+            else request.fingerprint,
+            fingerprint_version=request.fingerprint_version,
+        )
+        if comparison.matched:
+            outcome, start_generation = _probe_prior(request, adapter, prior)
+            if outcome is not None:
+                return outcome
+        elif request.reject_on_plan_mismatch:
+            raise RecoveryPlanMismatchError(prior, comparison)
+        else:
+            plan_mismatch = comparison
     if request.identity is None:
-        return _submit_without_identity(request, adapter)
-    return _reconcile_with_identity(request, adapter, start_generation)
+        outcome = _submit_without_identity(request, adapter)
+    else:
+        outcome = _reconcile_with_identity(request, adapter, start_generation)
+    if plan_mismatch is not None:
+        return replace(outcome, plan_mismatch=plan_mismatch)
+    return outcome
 
 
 def build_bigquery_job_trigger(

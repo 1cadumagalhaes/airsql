@@ -27,10 +27,20 @@ from airsql._recovery import (
     JobCheckpoint,
     RecoveryPhase,
     TaskStateCheckpointStore,
+    compare_checkpoint_plan,
     compute_operation_fingerprint,
     extract_task_identity,
 )
 from airsql.operators import split_operator_kwargs
+from airsql.planner.fingerprint import (
+    ComponentDiff,
+    ExecutionPlanSpec,
+    PlanComparison,
+    PlanComponent,
+    RunFreshnessIdentity,
+    compare_plan_fingerprints,
+    fingerprint_execution_plan,
+)
 from airsql.transfers import _common as cmn
 from airsql.transfers.bigquery_postgres import BigQueryToPostgresOperator
 from airsql.transfers.gcs_postgres import GCSToPostgresOperator
@@ -42,6 +52,8 @@ if TYPE_CHECKING:
     from concurrent.futures import Future
 
     from airflow.sdk import Context
+
+    from airsql.planner.fingerprint import ExecutionPlanFingerprint
 
 _DagContext: type[Any] | None
 try:
@@ -60,6 +72,22 @@ class MultiTransferCheckpointError(RuntimeError):
 
 class CheckpointPlanMismatchError(MultiTransferCheckpointError):
     """Raised when stored checkpoint state does not match the runtime plan."""
+
+    comparison: PlanComparison | None
+    changed_components: tuple[PlanComponent, ...]
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        comparison: PlanComparison | None = None,
+        changed_components: tuple[PlanComponent, ...] = (),
+    ) -> None:
+        self.comparison = comparison
+        self.changed_components = changed_components or (
+            comparison.changed_components if comparison is not None else ()
+        )
+        super().__init__(message)
 
 
 class AmbiguousNonIdempotentRetryError(MultiTransferCheckpointError):
@@ -113,35 +141,47 @@ _BEARER_RE = re.compile(r'\bbearer\s+\S+', re.IGNORECASE)
 _URI_CRED_RE = re.compile(r'://[^/\s:@]+:[^/\s@]+@')
 _CHECKPOINT_BACKEND = 'multi_transfer'
 _PLAN_PHASE_KEY = 'plan'
-_FINGERPRINT_ATTR_FIELDS = (
+_DIRECTION_SOURCE_ENGINE: dict[str, str | None] = {
+    'bigquery_to_postgres': 'bigquery',
+    'postgres_to_bigquery': 'postgres',
+    'postgres_to_gcs': 'postgres',
+    'gcs_to_postgres': None,
+}
+_SQL_FINGERPRINT_FIELDS = ('sql', 'where', 'source_table_check_sql')
+_BINDINGS_FINGERPRINT_FIELDS = (
     'source_project_dataset_table',
     'source_table',
-    'sql',
-    'where',
     'bucket_name',
     'object_name',
     'schema_filename',
-    'source_table_check_sql',
     'postgres_conn_id',
     'gcp_conn_id',
     'gcs_bucket',
+)
+_SCHEMA_FINGERPRINT_FIELDS = (
+    'schema_overrides',
+    'postgres_type_overrides',
+    'create_if_empty',
+    'create_if_missing',
+    'evolve_schema',
+    'primary_key',
+)
+_POLICY_FINGERPRINT_FIELDS = (
+    'allow_empty_snapshot',
+    'replace_writer_lock',
+    'transfer_mode',
+    'location',
+    'dataset_location',
+)
+_WRITE_MODE_FINGERPRINT_FIELDS = (
     'replace',
     'replace_mode',
-    'replace_writer_lock',
-    'allow_empty_snapshot',
     'conflict_columns',
     'partition_column',
     'delete_where',
     'update_where',
     'write_disposition',
     'create_disposition',
-    'create_if_empty',
-    'create_if_missing',
-    'evolve_schema',
-    'export_format',
-    'primary_key',
-    'schema_overrides',
-    'postgres_type_overrides',
 )
 
 _DIRECTION_REGISTRY: dict[str, type[BaseOperator]] = {
@@ -173,6 +213,7 @@ class _PreparedItem:
     index: int
     item_id: str
     item_fingerprint: str
+    item_plan_fingerprint: ExecutionPlanFingerprint
     direction: str
     op: BaseOperator
     destination: str
@@ -206,6 +247,7 @@ class _WorkerOutcome:
 class _RunState:
     store: TaskStateCheckpointStore
     plan_fingerprint: str
+    fingerprint_version: int
     generations: dict[int, int]
     results_by_index: dict[int, dict[str, Any]]
     resumed_count: int = 0
@@ -666,27 +708,14 @@ def _validate_rendered_item(
     return dest_key, dest_label
 
 
-def _json_safe_value(value: object) -> object:
-    if value is None or isinstance(value, (str, int, bool)):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else str(value)
-    if isinstance(value, Mapping):
-        return {
-            str(k): _json_safe_value(v)
-            for k, v in sorted(value.items(), key=lambda pair: str(pair[0]))
-        }
-    if isinstance(value, (list, tuple)):
-        return [_json_safe_value(v) for v in value]
-    if isinstance(value, (set, frozenset)):
-        return sorted(
-            (_json_safe_value(v) for v in value),
-            key=str,
-        )
-    return str(value)
+def _collect_op_attrs(
+    op: BaseOperator,
+    attrs: tuple[str, ...],
+) -> dict[str, Any]:
+    return {attr: getattr(op, attr) for attr in attrs if hasattr(op, attr)}
 
 
-def _compute_item_fingerprint(
+def _compute_item_plan_fingerprint(
     idx: int,
     direction: str,
     explicit_item_id: str | None,
@@ -695,22 +724,43 @@ def _compute_item_fingerprint(
     *,
     effective_dry_run: bool,
     isolated_temp: bool,
-) -> str:
-    payload: dict[str, object] = {
+) -> ExecutionPlanFingerprint:
+    bindings: dict[str, Any] = {
         'direction': direction,
-        'explicit_item_id': explicit_item_id,
         'destination_key': list(dest_key) if dest_key is not None else None,
-        'dry_run': effective_dry_run,
         'explicit_gcs_temp_path': (
             _normalize_gcs_path(getattr(op, 'gcs_temp_path', '')) or None
             if direction in _STAGING_DIRECTIONS and not isolated_temp
             else None
         ),
+        **_collect_op_attrs(op, _BINDINGS_FINGERPRINT_FIELDS),
     }
-    for attr in _FINGERPRINT_ATTR_FIELDS:
-        if hasattr(op, attr):
-            payload[attr] = _json_safe_value(getattr(op, attr))
-    return compute_operation_fingerprint('multi_transfer_item', idx, payload)
+    engine: dict[str, Any] = {'direction': direction}
+    source_engine = _DIRECTION_SOURCE_ENGINE.get(direction)
+    if source_engine is not None:
+        engine['source_engine'] = source_engine
+    if hasattr(op, 'export_format'):
+        engine['export_format'] = op.export_format
+    schema_contract = (
+        getattr(op, 'schema_contract', None) if hasattr(op, 'schema_contract') else None
+    )
+    spec = ExecutionPlanSpec(
+        sql=_collect_op_attrs(op, _SQL_FINGERPRINT_FIELDS),
+        bindings=bindings,
+        schema=_collect_op_attrs(op, _SCHEMA_FINGERPRINT_FIELDS),
+        schema_contract=schema_contract,
+        policy={
+            'dry_run': effective_dry_run,
+            **_collect_op_attrs(op, _POLICY_FINGERPRINT_FIELDS),
+        },
+        engine=engine,
+        write_mode=_collect_op_attrs(op, _WRITE_MODE_FINGERPRINT_FIELDS),
+        artifacts={
+            'index': idx,
+            'explicit_item_id': explicit_item_id,
+        },
+    )
+    return fingerprint_execution_plan(spec)
 
 
 def _resolve_item_id(
@@ -725,19 +775,52 @@ def _resolve_item_id(
     return f'item_{idx:03d}_{digest}'
 
 
-def _compute_plan_fingerprint(prepared: Sequence[_PreparedItem]) -> str:
-    entries = tuple((p.index, p.item_id, p.item_fingerprint) for p in prepared)
-    return compute_operation_fingerprint('multi_transfer_plan', len(prepared), entries)
+def _batch_component_entries(
+    prepared: Sequence[_PreparedItem],
+    component: PlanComponent,
+) -> list[tuple[str, str]]:
+    return sorted(
+        (p.item_id, p.item_plan_fingerprint.component_digest(component))
+        for p in prepared
+    )
+
+
+def _compute_plan_fingerprint_obj(
+    prepared: Sequence[_PreparedItem],
+) -> ExecutionPlanFingerprint:
+    spec = ExecutionPlanSpec(
+        sql=_batch_component_entries(prepared, PlanComponent.SQL),
+        bindings=_batch_component_entries(prepared, PlanComponent.BINDINGS),
+        schema=_batch_component_entries(prepared, PlanComponent.SCHEMA),
+        policy=_batch_component_entries(prepared, PlanComponent.POLICY),
+        engine=_batch_component_entries(prepared, PlanComponent.ENGINE),
+        write_mode=_batch_component_entries(prepared, PlanComponent.WRITE_MODE),
+        artifacts={
+            'item_count': len(prepared),
+            'items': [
+                (
+                    p.index,
+                    p.item_id,
+                    p.item_plan_fingerprint.component_digest(PlanComponent.ARTIFACTS),
+                )
+                for p in prepared
+            ],
+        },
+    )
+    return fingerprint_execution_plan(spec)
 
 
 def _build_checkpoint_prefix(task_id: str, context: Mapping[str, Any]) -> str:
     identity = extract_task_identity(context, fallback_task_id=task_id)
     if identity is not None:
+        # Keep the 0.22 scope hash format so mid-run 0.22 -> 0.23 upgrades still
+        # locate legacy checkpoints and fail closed with CheckpointPlanMismatchError.
+        run_identity = RunFreshnessIdentity.from_task_identity(identity)
         scope = compute_operation_fingerprint(
-            identity.dag_id,
-            identity.run_id,
-            identity.task_id,
-            identity.map_index,
+            run_identity.dag_id,
+            run_identity.run_id,
+            run_identity.task_id,
+            run_identity.map_index,
         )[:16]
         return f'{DEFAULT_CHECKPOINT_PREFIX}:multi_transfer:{scope}'
     safe_task = cmn.sanitize_gcs_segment(task_id, 'task')[:32]
@@ -978,6 +1061,13 @@ def _build_item_checkpoint(
     deferred_method_name: str | None = None,
     deferred_gcs_temp_path: str | None = None,
 ) -> JobCheckpoint:
+    """Build an item checkpoint.
+
+    ``fingerprint`` stores the batch ``plan_fingerprint`` digest while
+    ``component_digests`` stores the item's own component digests; callers must
+    NOT pass an item checkpoint to ``compare_checkpoint_plan(..., plan_fp)``
+    directly.
+    """
     meta: dict[str, CheckpointPrimitive] = {
         'index': item.index,
         'item_id': item.item_id,
@@ -1023,6 +1113,8 @@ def _build_item_checkpoint(
         fingerprint=plan_fingerprint,
         phase_key=_item_phase_key(item.item_id),
         generation=generation,
+        fingerprint_version=item.item_plan_fingerprint.fingerprint_version,
+        component_digests=item.item_plan_fingerprint.short_component_digests,
         metadata=meta,
     )
 
@@ -1035,6 +1127,7 @@ def _save_plan_checkpoint(
     item_count: int,
     on_item_failure: str,
     dry_run: bool,
+    fingerprint_version: int | None = None,
     generation: int = 0,
     deferred_item_index: int | None = None,
     deferred_item_id: str | None = None,
@@ -1057,6 +1150,7 @@ def _save_plan_checkpoint(
             fingerprint=plan_fingerprint,
             phase_key=_PLAN_PHASE_KEY,
             generation=generation,
+            fingerprint_version=fingerprint_version,
             metadata=meta,
         )
     )
@@ -1091,18 +1185,93 @@ def _restore_completed_result(
     return res
 
 
+def _compare_item_checkpoint(
+    item: _PreparedItem,
+    prior: JobCheckpoint,
+) -> PlanComparison:
+    raw_item_fp = prior.metadata.get('item_fingerprint')
+    prior_item_fp = raw_item_fp if isinstance(raw_item_fp, str) else ''
+    return compare_plan_fingerprints(
+        prior_item_fp,
+        item.item_plan_fingerprint,
+        expected_version=prior.fingerprint_version,
+        expected_component_digests=prior.component_digests,
+    )
+
+
+def _diagnose_plan_mismatch(
+    store: TaskStateCheckpointStore,
+    prior_plan: JobCheckpoint,
+    plan_fp: ExecutionPlanFingerprint,
+    prepared: Sequence[_PreparedItem],
+) -> PlanComparison:
+    """Diagnose changed plan components between stored and runtime state.
+
+    Changing auto-derived ``item_id`` inputs (such as ``postgres_conn_id``
+    without an explicit ``item_id``) or crashing before item checkpoints exist
+    attributes the mismatch to ``PlanComponent.ARTIFACTS``; changing
+    ``item_id`` changes all 7 batch component digests.
+    """
+    base = compare_checkpoint_plan(prior_plan, plan_fp)
+    if base.version_mismatch:
+        return base
+    changed: set[PlanComponent] = set(base.changed_components)
+    diffs_by_comp: dict[PlanComponent, ComponentDiff] = {
+        diff.component: diff for diff in base.component_diffs
+    }
+    if prior_plan.metadata.get('item_count') != len(prepared):
+        changed.add(PlanComponent.ARTIFACTS)
+    for item in prepared:
+        prior_item = store.load(_item_phase_key(item.item_id))
+        if prior_item is None:
+            changed.add(PlanComponent.ARTIFACTS)
+            continue
+        if prior_item.metadata.get('index') != item.index:
+            changed.add(PlanComponent.ARTIFACTS)
+        item_comp = _compare_item_checkpoint(item, prior_item)
+        for diff in item_comp.component_diffs:
+            changed.add(diff.component)
+            diffs_by_comp.setdefault(diff.component, diff)
+    sorted_changed = tuple(sorted(changed, key=lambda comp: comp.value))
+    sorted_diffs = tuple(
+        diffs_by_comp[comp] for comp in sorted_changed if comp in diffs_by_comp
+    )
+    reason = (
+        f'plan_components_changed: {", ".join(comp.value for comp in sorted_changed)}'
+        if sorted_changed
+        else base.reason
+    )
+    return PlanComparison(
+        matched=False,
+        expected_digest=base.expected_digest,
+        actual_digest=base.actual_digest,
+        expected_version=base.expected_version,
+        actual_version=base.actual_version,
+        version_mismatch=False,
+        changed_components=sorted_changed,
+        component_diffs=sorted_diffs,
+        reason=reason,
+    )
+
+
 def _verify_item_checkpoint(
     item: _PreparedItem,
     prior: JobCheckpoint,
-    plan_fingerprint: str,
+    plan_fp: ExecutionPlanFingerprint,
 ) -> None:
-    if (
-        prior.fingerprint != plan_fingerprint
-        or prior.metadata.get('item_fingerprint') != item.item_fingerprint
-    ):
+    plan_comp = compare_plan_fingerprints(
+        prior.fingerprint,
+        plan_fp,
+        expected_version=prior.fingerprint_version,
+    )
+    item_comp = _compare_item_checkpoint(item, prior)
+    if not plan_comp.matched or not item_comp.matched:
+        comparison = item_comp if not item_comp.matched else plan_comp
         raise CheckpointPlanMismatchError(
             f'Checkpoint mismatch for item {item.index} ({item.item_id!r}); '
-            'transfer plan changed since checkpoint was recorded'
+            f'{comparison.explain()}',
+            comparison=comparison,
+            changed_components=comparison.changed_components,
         )
 
 
@@ -1593,7 +1762,7 @@ class MultiTransferOperator(BaseOperator):
             )
             explicit_id = self._explicit_item_ids.get(idx)
             item_id = _resolve_item_id(idx, direction, explicit_id, dest_key)
-            item_fp = _compute_item_fingerprint(
+            item_plan_fp = _compute_item_plan_fingerprint(
                 idx,
                 direction,
                 explicit_id,
@@ -1606,7 +1775,8 @@ class MultiTransferOperator(BaseOperator):
                 _PreparedItem(
                     index=idx,
                     item_id=item_id,
-                    item_fingerprint=item_fp,
+                    item_fingerprint=item_plan_fp.digest,
+                    item_plan_fingerprint=item_plan_fp,
                     direction=direction,
                     op=op,
                     destination=dest_label,
@@ -1620,7 +1790,8 @@ class MultiTransferOperator(BaseOperator):
     def _init_checkpoint_store(
         self,
         context: Context,
-        plan_fingerprint: str,
+        plan_fp: ExecutionPlanFingerprint,
+        prepared: Sequence[_PreparedItem],
     ) -> tuple[TaskStateCheckpointStore, int]:
         ctx_map: Mapping[str, Any] = context if isinstance(context, Mapping) else {}
         prefix = _build_checkpoint_prefix(self.task_id, ctx_map)
@@ -1630,9 +1801,16 @@ class MultiTransferOperator(BaseOperator):
             prefix=prefix,
         )
         prior_plan = store.load(_PLAN_PHASE_KEY)
-        if prior_plan is not None and prior_plan.fingerprint != plan_fingerprint:
+        if (
+            prior_plan is not None
+            and not compare_checkpoint_plan(prior_plan, plan_fp).matched
+        ):
+            comparison = _diagnose_plan_mismatch(store, prior_plan, plan_fp, prepared)
             raise CheckpointPlanMismatchError(
-                'Stored multi-transfer plan checkpoint does not match current items'
+                'Stored multi-transfer plan checkpoint does not match current items; '
+                f'{comparison.explain()}',
+                comparison=comparison,
+                changed_components=comparison.changed_components,
             )
         next_gen = prior_plan.generation + 1 if prior_plan is not None else 0
         return store, next_gen
@@ -1702,7 +1880,7 @@ class MultiTransferOperator(BaseOperator):
         self,
         prepared: Sequence[_PreparedItem],
         store: TaskStateCheckpointStore,
-        plan_fingerprint: str,
+        plan_fp: ExecutionPlanFingerprint,
     ) -> tuple[list[_PreparedItem], dict[int, dict[str, Any]], dict[int, int], int]:
         to_run: list[_PreparedItem] = []
         results_by_index: dict[int, dict[str, Any]] = {}
@@ -1715,7 +1893,7 @@ class MultiTransferOperator(BaseOperator):
                 generations[item.index] = 0
                 to_run.append(item)
                 continue
-            _verify_item_checkpoint(item, prior, plan_fingerprint)
+            _verify_item_checkpoint(item, prior, plan_fp)
             if prior.phase == 'completed':
                 results_by_index[item.index] = _restore_completed_result(item, prior)
                 generations[item.index] = prior.generation
@@ -1732,7 +1910,7 @@ class MultiTransferOperator(BaseOperator):
                     item,
                     prior,
                     store,
-                    plan_fingerprint,
+                    plan_fp.digest,
                     results_by_index,
                 )
                 if not should_run:
@@ -1772,6 +1950,7 @@ class MultiTransferOperator(BaseOperator):
             item_count=item_count,
             on_item_failure=self.on_item_failure,
             dry_run=self.is_dry_run,
+            fingerprint_version=state.fingerprint_version,
             generation=plan_gen,
             deferred_item_index=item.index,
             deferred_item_id=item.item_id,
@@ -2151,6 +2330,7 @@ class MultiTransferOperator(BaseOperator):
             item_count=item_count,
             on_item_failure=self.on_item_failure,
             dry_run=self.is_dry_run,
+            fingerprint_version=state.fingerprint_version,
             generation=plan_gen + 1,
         )
         self.log.info(
@@ -2193,6 +2373,7 @@ class MultiTransferOperator(BaseOperator):
             item_count=item_count,
             on_item_failure=self.on_item_failure,
             dry_run=self.is_dry_run,
+            fingerprint_version=state.fingerprint_version,
             generation=plan_gen + 1,
         )
         succeeded = sum(1 for r in results if r['status'] == 'success')
@@ -2296,23 +2477,25 @@ class MultiTransferOperator(BaseOperator):
         started_at = time.monotonic()
         self.last_results = []
         prepared = self._prepare_runtime_items(context)
-        plan_fp = _compute_plan_fingerprint(prepared)
-        store, plan_gen = self._init_checkpoint_store(context, plan_fp)
+        plan_fp = _compute_plan_fingerprint_obj(prepared)
+        store, plan_gen = self._init_checkpoint_store(context, plan_fp, prepared)
         to_run, results_by_index, generations, resumed = self._resolve_items_for_run(
             prepared, store, plan_fp
         )
         _save_plan_checkpoint(
             store,
-            plan_fp,
+            plan_fp.digest,
             'preparing',
             item_count=len(prepared),
             on_item_failure=self.on_item_failure,
             dry_run=self.is_dry_run,
+            fingerprint_version=plan_fp.fingerprint_version,
             generation=plan_gen,
         )
         state = _RunState(
             store=store,
-            plan_fingerprint=plan_fp,
+            plan_fingerprint=plan_fp.digest,
+            fingerprint_version=plan_fp.fingerprint_version,
             generations=generations,
             results_by_index=results_by_index,
             resumed_count=resumed,
@@ -2333,7 +2516,7 @@ class MultiTransferOperator(BaseOperator):
         item: _PreparedItem,
         item_index: int,
         store: TaskStateCheckpointStore,
-        plan_fp: str,
+        plan_fp: ExecutionPlanFingerprint,
         results_by_index: dict[int, dict[str, Any]],
         generations: dict[int, int],
     ) -> tuple[bool, bool]:
@@ -2366,7 +2549,7 @@ class MultiTransferOperator(BaseOperator):
                 item,
                 prior,
                 store,
-                plan_fp,
+                plan_fp.digest,
                 results_by_index,
             )
             if not should_run:
@@ -2380,7 +2563,7 @@ class MultiTransferOperator(BaseOperator):
         prepared: Sequence[_PreparedItem],
         item_index: int,
         store: TaskStateCheckpointStore,
-        plan_fp: str,
+        plan_fp: ExecutionPlanFingerprint,
     ) -> tuple[list[_PreparedItem], dict[int, dict[str, Any]], dict[int, int], int]:
         if item_index > 0 and not store.is_active:
             raise MultiTransferCheckpointError(
@@ -2520,23 +2703,33 @@ class MultiTransferOperator(BaseOperator):
 
         started_at = time.monotonic()
         prepared = self._prepare_runtime_items(context)
-        plan_fp = _compute_plan_fingerprint(prepared)
+        plan_fp = _compute_plan_fingerprint_obj(prepared)
+        resume_comp = compare_plan_fingerprints(resume_plan_fp, plan_fp)
+        if not resume_comp.matched:
+            raise CheckpointPlanMismatchError(
+                'Deferred multi-transfer resume payload does not match current plan; '
+                f'{resume_comp.explain()}',
+                comparison=resume_comp,
+                changed_components=resume_comp.changed_components,
+            )
         if (
             not (0 <= item_index < len(prepared))
-            or resume_plan_fp != plan_fp
             or prepared[item_index].item_id != resume_item_id
         ):
             raise CheckpointPlanMismatchError(
-                'Deferred multi-transfer resume payload does not match current plan'
+                'Deferred multi-transfer resume payload does not match current plan',
+                comparison=None,
+                changed_components=(PlanComponent.ARTIFACTS,),
             )
 
-        store, plan_gen = self._init_checkpoint_store(context, plan_fp)
+        store, plan_gen = self._init_checkpoint_store(context, plan_fp, prepared)
         remaining, results_by_index, generations, resumed = self._restore_for_resume(
             prepared, item_index, store, plan_fp
         )
         state = _RunState(
             store=store,
-            plan_fingerprint=plan_fp,
+            plan_fingerprint=plan_fp.digest,
+            fingerprint_version=plan_fp.fingerprint_version,
             generations=generations,
             results_by_index=results_by_index,
             resumed_count=resumed,

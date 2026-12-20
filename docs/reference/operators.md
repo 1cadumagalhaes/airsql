@@ -357,3 +357,187 @@ See the [Query Guide](../usage/query/index.md#backend-capabilities-and-execution
       show_root_heading: false
       show_source: false
       members: false
+
+### PlanComponent
+
+::: airsql.planner.PlanComponent
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### SensitiveParameterPolicy
+
+::: airsql.planner.SensitiveParameterPolicy
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### ApprovalStatus
+
+::: airsql.planner.ApprovalStatus
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### DefinitionIdentity
+
+::: airsql.planner.DefinitionIdentity
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### ExecutionPlanSpec
+
+::: airsql.planner.ExecutionPlanSpec
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### ExecutionPlanFingerprint
+
+::: airsql.planner.ExecutionPlanFingerprint
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### RunFreshnessIdentity
+
+::: airsql.planner.RunFreshnessIdentity
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### ExecutionReuseDecision
+
+::: airsql.planner.ExecutionReuseDecision
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### ExecutionIdentityEnvelope
+
+::: airsql.planner.ExecutionIdentityEnvelope
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### ComponentDiff
+
+::: airsql.planner.ComponentDiff
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### PlanComparison
+
+::: airsql.planner.PlanComparison
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### ApprovalToken
+
+::: airsql.planner.ApprovalToken
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### ApprovalVerification
+
+::: airsql.planner.ApprovalVerification
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### StaleApprovalError
+
+::: airsql.planner.StaleApprovalError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### normalize_semantic_sql
+
+::: airsql.planner.normalize_semantic_sql
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### canonical_json
+
+::: airsql.planner.canonical_json
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### canonicalize_plan_value
+
+::: airsql.planner.canonicalize_plan_value
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### compute_definition_identity
+
+::: airsql.planner.compute_definition_identity
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### fingerprint_execution_plan
+
+::: airsql.planner.fingerprint_execution_plan
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### fingerprint_from_definition
+
+::: airsql.planner.fingerprint_from_definition
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### compare_plan_fingerprints
+
+::: airsql.planner.compare_plan_fingerprints
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### create_approval_token
+
+::: airsql.planner.create_approval_token
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### verify_approval_token
+
+::: airsql.planner.verify_approval_token
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false

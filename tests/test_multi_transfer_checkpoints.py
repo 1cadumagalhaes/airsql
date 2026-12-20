@@ -1925,3 +1925,396 @@ class TestGracefulDegradation:
         assert store.data == {}
         assert store.set_calls == []
         assert store.get_calls == []
+
+
+class TestPlanFingerprintingIntegration:
+    """Integration tests for versioned plan fingerprinting in MultiTransferOperator (#86)."""
+
+    @staticmethod
+    def _patch_all_execs(
+        monkeypatch: pytest.MonkeyPatch,
+        executed: list[str] | None = None,
+    ) -> None:
+        def fake_gcs(op: GCSToPostgresOperator, ctx: Any) -> str:
+            _ = ctx
+            label = str(op.target_table_name)
+            if executed is not None:
+                executed.append(label)
+            return label
+
+        def fake_pg_gcs(op: PostgresToGCSOperator, ctx: Any) -> str:
+            _ = ctx
+            label = f'gs://{op.bucket_name}/{op.object_name}'
+            if executed is not None:
+                executed.append(label)
+            return label
+
+        def fake_pg_bq(op: PostgresToBigQueryOperator, ctx: Any) -> str:
+            _ = ctx
+            label = str(op.destination_table)
+            if executed is not None:
+                executed.append(label)
+            return label
+
+        monkeypatch.setattr(GCSToPostgresOperator, 'execute', fake_gcs)
+        monkeypatch.setattr(PostgresToGCSOperator, 'execute', fake_pg_gcs)
+        monkeypatch.setattr(PostgresToBigQueryOperator, 'execute', fake_pg_bq)
+
+    def test_semantic_sql_equivalence_resumes_completed_items(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        executed: list[str] = []
+        self._patch_all_execs(monkeypatch, executed)
+        store = RichStore()
+        context = _ctx(store)
+
+        transfers_v1 = [
+            _pg_gcs_item(
+                '',
+                item_id='export_orders',
+                object_name='orders.csv',
+                sql='SELECT id, total FROM public.orders WHERE total > 0',
+            ),
+            _gcs_item('public.t1', item_id='load_t1'),
+        ]
+        transfers_v1[0].pop('source_table', None)
+
+        MultiTransferOperator(task_id='ckpt_task', transfers=transfers_v1).execute(
+            cast('Any', context)
+        )
+        assert executed == ['gs://export-bkt/orders.csv', 'public.t1']
+
+        executed.clear()
+        transfers_v2 = [
+            _pg_gcs_item(
+                '',
+                item_id='export_orders',
+                object_name='orders.csv',
+                sql=(
+                    '-- retry comment\n'
+                    'SELECT   id,\n'
+                    '         total /* inline */\n'
+                    'FROM     public.orders\n'
+                    'WHERE    total > 0;'
+                ),
+            ),
+            _gcs_item('public.t1', item_id='load_t1'),
+        ]
+        transfers_v2[0].pop('source_table', None)
+
+        results = MultiTransferOperator(
+            task_id='ckpt_task', transfers=transfers_v2
+        ).execute(cast('Any', context))
+        assert executed == []
+        assert [r['status'] for r in results] == ['success', 'success']
+
+    @staticmethod
+    def _base_fingerprint_transfers() -> list[dict[str, Any]]:
+        pg_gcs = _pg_gcs_item(
+            '',
+            item_id='export_orders',
+            object_name='orders.csv',
+            sql='SELECT id, total FROM public.orders WHERE total > 0',
+        )
+        pg_gcs.pop('source_table', None)
+        return [
+            _gcs_item('public.t0', item_id='load0'),
+            pg_gcs,
+            _pg_bq_item('proj.ds.out', item_id='bq_out'),
+        ]
+
+    @staticmethod
+    def _mutated_with_component(kind: str) -> tuple[list[dict[str, Any]], set[str]]:
+        from airsql.planner.fingerprint import PlanComponent  # noqa: PLC0415
+
+        items = TestPlanFingerprintingIntegration._base_fingerprint_transfers()
+        expected: dict[str, PlanComponent] = {
+            'sql': PlanComponent.SQL,
+            'bindings_table': PlanComponent.BINDINGS,
+            'bindings_object': PlanComponent.BINDINGS,
+            'schema_overrides': PlanComponent.SCHEMA,
+            'schema_evolve': PlanComponent.SCHEMA,
+            'policy_dry_run': PlanComponent.POLICY,
+            'write_mode': PlanComponent.WRITE_MODE,
+            'artifacts_added': PlanComponent.ARTIFACTS,
+            'artifacts_removed': PlanComponent.ARTIFACTS,
+            'artifacts_reordered': PlanComponent.ARTIFACTS,
+        }
+        mutations: dict[str, Any] = {
+            'sql': lambda: items[1].__setitem__(
+                'sql', 'SELECT id FROM public.orders WHERE total > 10'
+            ),
+            'bindings_table': lambda: items[0].__setitem__(
+                'target_table_name', 'public.t0_renamed'
+            ),
+            'bindings_object': lambda: items[1].__setitem__(
+                'object_name', 'orders_v2.csv'
+            ),
+            'schema_overrides': lambda: items[1].__setitem__(
+                'schema_overrides', {'total': 'NUMERIC'}
+            ),
+            'schema_evolve': lambda: items[0].__setitem__('evolve_schema', True),
+            'policy_dry_run': lambda: items[0].__setitem__('dry_run', True),
+            'write_mode': lambda: items[0].update({
+                'replace': False,
+                'conflict_columns': ['id'],
+            }),
+            'artifacts_added': lambda: items.append(
+                _gcs_item('public.extra', item_id='extra')
+            ),
+            'artifacts_removed': items.pop,
+        }
+        if kind == 'artifacts_reordered':
+            items[0], items[1] = items[1], items[0]
+        else:
+            mutations[kind]()
+        return items, {expected[kind].value}
+
+    @pytest.mark.parametrize(
+        'kind',
+        [
+            'sql',
+            'bindings_table',
+            'bindings_object',
+            'schema_overrides',
+            'schema_evolve',
+            'policy_dry_run',
+            'write_mode',
+            'artifacts_added',
+            'artifacts_removed',
+            'artifacts_reordered',
+        ],
+    )
+    def test_plan_mismatch_reports_changed_components_without_mutating_store(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        kind: str,
+    ) -> None:
+        self._patch_all_execs(monkeypatch)
+        store = RichStore()
+        context = _ctx(store)
+
+        MultiTransferOperator(
+            task_id='ckpt_task',
+            transfers=self._base_fingerprint_transfers(),
+        ).execute(cast('Any', context))
+        snapshot = json.loads(json.dumps(store.data))
+        set_count = len(store.set_calls)
+
+        mutated_items, expected_components = self._mutated_with_component(kind)
+        with pytest.raises(CheckpointPlanMismatchError) as exc_info:
+            MultiTransferOperator(
+                task_id='ckpt_task',
+                transfers=mutated_items,
+            ).execute(cast('Any', context))
+
+        actual_components = {comp.value for comp in exc_info.value.changed_components}
+        assert actual_components == expected_components
+        assert exc_info.value.comparison is not None
+        assert exc_info.value.comparison.matched is False
+        assert store.data == snapshot
+        assert len(store.set_calls) == set_count
+
+    def test_schema_contract_dict_order_invariance(self) -> None:
+        from airsql.schema import SchemaContract  # noqa: PLC0415
+        from airsql.transfers.multi import (  # noqa: PLC0415
+            _compute_plan_fingerprint_obj,
+        )
+
+        c1 = SchemaContract(type_overrides={'a': 'text', 'b': 'int'})
+        c2 = SchemaContract(type_overrides={'b': 'int', 'a': 'text'})
+        op1 = MultiTransferOperator(
+            task_id='ckpt_task',
+            transfers=[_gcs_item('public.t0', item_id='load0', schema_contract=c1)],
+        )
+        op2 = MultiTransferOperator(
+            task_id='ckpt_task',
+            transfers=[_gcs_item('public.t0', item_id='load0', schema_contract=c2)],
+        )
+        ctx = cast('Any', _ctx(RichStore()))
+        p1 = op1._prepare_runtime_items(ctx)
+        p2 = op2._prepare_runtime_items(ctx)
+        assert p1[0].item_plan_fingerprint.digest == p2[0].item_plan_fingerprint.digest
+        assert (
+            _compute_plan_fingerprint_obj(p1).digest
+            == _compute_plan_fingerprint_obj(p2).digest
+        )
+
+    def test_v022_checkpoint_prefix_and_legacy_plan_fail_closed(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from airsql.transfers.multi import _build_checkpoint_prefix  # noqa: PLC0415
+
+        self._patch_all_execs(monkeypatch)
+        ti_try1 = FakeTI(
+            dag_id='legacy_dag',
+            run_id='run_legacy',
+            task_id='ckpt_task',
+            map_index=2,
+            try_number=1,
+        )
+        ti_try3 = FakeTI(
+            dag_id='legacy_dag',
+            run_id='run_legacy',
+            task_id='ckpt_task',
+            map_index=2,
+            try_number=3,
+        )
+        expected_scope = recovery.compute_operation_fingerprint(
+            'legacy_dag', 'run_legacy', 'ckpt_task', 2
+        )[:16]
+        expected_prefix = (
+            f'{recovery.DEFAULT_CHECKPOINT_PREFIX}:multi_transfer:{expected_scope}'
+        )
+        prefix_1 = _build_checkpoint_prefix('ckpt_task', _ctx(ti=ti_try1))
+        prefix_3 = _build_checkpoint_prefix('ckpt_task', _ctx(ti=ti_try3))
+        assert prefix_1 == expected_prefix
+        assert prefix_3 == expected_prefix
+
+        store = RichStore()
+        legacy_plan_digest = 'deadbeef' * 4
+        store.data[f'{expected_prefix}:plan'] = recovery.JobCheckpoint(
+            backend='multi_transfer',
+            operation='plan',
+            phase='completed',
+            job_id=f'plan_{legacy_plan_digest[:16]}',
+            fingerprint=legacy_plan_digest,
+            phase_key='plan',
+            metadata={
+                'item_count': 1,
+                'on_item_failure': 'fail_fast',
+                'dry_run': False,
+            },
+        ).to_dict()
+        snapshot = json.loads(json.dumps(store.data))
+
+        op = MultiTransferOperator(
+            task_id='ckpt_task',
+            transfers=[_gcs_item('public.t0', item_id='load0')],
+        )
+        with pytest.raises(CheckpointPlanMismatchError) as exc_info:
+            op.execute(cast('Any', _ctx(store, ti=ti_try3)))
+        assert exc_info.value.comparison is not None
+        assert exc_info.value.comparison.matched is False
+        assert store.data == snapshot
+
+    def test_new_dag_run_with_identical_plan_runs_all_items_fresh(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        executed: list[str] = []
+        self._patch_all_execs(monkeypatch, executed)
+        shared_store = RichStore()
+        transfers = self._base_fingerprint_transfers()
+
+        ctx_run_1 = _ctx(shared_store, ti=FakeTI(run_id='run_1'))
+        ctx_run_2 = _ctx(shared_store, ti=FakeTI(run_id='run_2'))
+
+        MultiTransferOperator(task_id='ckpt_task', transfers=transfers).execute(
+            cast('Any', ctx_run_1)
+        )
+        assert len(executed) == 3
+
+        executed.clear()
+        results = MultiTransferOperator(
+            task_id='ckpt_task', transfers=transfers
+        ).execute(cast('Any', ctx_run_2))
+        assert len(executed) == 3
+        assert [r['status'] for r in results] == ['success', 'success', 'success']
+
+    def test_mapped_task_isolation_uses_separate_prefixes(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from airsql.transfers.multi import _build_checkpoint_prefix  # noqa: PLC0415
+
+        executed: list[str] = []
+        self._patch_all_execs(monkeypatch, executed)
+        shared_store = RichStore()
+        transfers = [_gcs_item('public.t0', item_id='load0')]
+
+        ti_0 = FakeTI(task_id='mapped_ckpt', map_index=0)
+        ti_1 = FakeTI(task_id='mapped_ckpt', map_index=1)
+        prefix_0 = _build_checkpoint_prefix('mapped_ckpt', _ctx(ti=ti_0))
+        prefix_1 = _build_checkpoint_prefix('mapped_ckpt', _ctx(ti=ti_1))
+        assert prefix_0 != prefix_1
+
+        MultiTransferOperator(task_id='mapped_ckpt', transfers=transfers).execute(
+            cast('Any', _ctx(shared_store, ti=ti_0))
+        )
+        assert executed == ['public.t0']
+
+        executed.clear()
+        MultiTransferOperator(task_id='mapped_ckpt', transfers=transfers).execute(
+            cast('Any', _ctx(shared_store, ti=ti_1))
+        )
+        assert executed == ['public.t0']
+        assert f'{prefix_0}:plan' in shared_store.data
+        assert f'{prefix_1}:plan' in shared_store.data
+
+    def test_stored_checkpoint_invariants_and_no_credential_leaks(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from airsql.planner.fingerprint import (  # noqa: PLC0415
+            PLAN_FINGERPRINT_VERSION,
+            PlanComponent,
+        )
+
+        self._patch_all_execs(monkeypatch)
+        store = RichStore()
+        marker = 's3cr3t-sql-marker-999'
+        pg_gcs = _pg_gcs_item(
+            '',
+            item_id='export_secret',
+            object_name='secret.csv',
+            sql="SELECT 's3cr3t-sql-marker-999' AS token FROM public.orders",
+        )
+        pg_gcs.pop('source_table', None)
+        transfers = [_gcs_item('public.t0', item_id='load0'), pg_gcs]
+
+        MultiTransferOperator(task_id='ckpt_task', transfers=transfers).execute(
+            cast('Any', _ctx(store))
+        )
+        plan = _plan_checkpoint(store)
+        plan_payload = plan.to_dict()
+        assert plan.fingerprint_version == PLAN_FINGERPRINT_VERSION
+        assert 'component_digests' not in plan_payload
+        assert set(plan.metadata) == {'item_count', 'on_item_failure', 'dry_run'}
+        assert len(json.dumps(plan_payload, sort_keys=True)) < 600
+
+        valid_components = {comp.value for comp in PlanComponent}
+        item_cps = [
+            cp for cp in _checkpoints(store) if cp.phase_key.startswith('item:')
+        ]
+        assert len(item_cps) == 2
+        for item_cp in item_cps:
+            assert item_cp.fingerprint_version == PLAN_FINGERPRINT_VERSION
+            assert item_cp.component_digests is not None
+            assert set(item_cp.component_digests) == valid_components
+            assert all(
+                len(digest) == 16 and digest == digest.lower()
+                for digest in item_cp.component_digests.values()
+            )
+            encoded_item = json.dumps(item_cp.to_dict(), sort_keys=True)
+            assert len(encoded_item) < 1200
+
+        encoded_all = json.dumps(store.data)
+        assert marker not in encoded_all
+        assert 'Bearer ' not in encoded_all
+        assert 'private_key' not in encoded_all.lower()
+
+        mutated = list(transfers)
+        mutated[1] = {
+            **mutated[1],
+            'sql': "SELECT 'Bearer leaked-token-777' AS tok FROM public.orders",
+        }
+        with pytest.raises(CheckpointPlanMismatchError) as exc_info:
+            MultiTransferOperator(task_id='ckpt_task', transfers=mutated).execute(
+                cast('Any', _ctx(store))
+            )
+        err_msg = str(exc_info.value)
+        assert marker not in err_msg
+        assert 'leaked-token-777' not in err_msg
