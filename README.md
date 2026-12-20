@@ -42,7 +42,10 @@ AirSQL is a modern Python framework that provides clean, intuitive decorators fo
 
 ## Requirements
 
-AirSQL is built for **Apache Airflow 3** and is not compatible with Airflow 2.x. API changes are planned, but no roadmap is set yet.
+- **Python** `>= 3.12` (`3.12` and `3.13` are tested).
+- **Apache Airflow** `>= 3.3.1` (`apache-airflow-task-sdk >= 1.3.1`). AirSQL is built on the Airflow 3 Task SDK, so **Apache Airflow 2.x is unsupported**.
+
+The verified minimum set, the current supported set, every documented incompatible combination, and the CI that validates them are in the [compatibility matrix](docs/compatibility.md) (published at <https://cadumagalhaes.dev/airsql/compatibility/>). API changes are planned, but no roadmap is set yet.
 
 ## Installation
 
@@ -65,7 +68,7 @@ Install only the integrations your DAGs need:
 | `postgres` | `apache-airflow-providers-postgres>=6.5.4`, `psycopg[binary,pool]>=3.3.0`, `sqlalchemy>=2.0.0` |
 | `bigquery` (alias: `google`) | `apache-airflow-providers-google>=19.5.0`, `db-dtypes>=1.4.4` |
 | `dataframe` (alias: `pandas`) | `pandas>=3.0.1`, `pyarrow>=23.0.1` |
-| `openlineage` | `apache-airflow-providers-openlineage>=2.0.0` |
+| `openlineage` | `apache-airflow-providers-openlineage>=2.10.0` |
 | `all` | Union of `postgres`, `bigquery`, `dataframe`, and `openlineage` |
 
 ```bash

@@ -1,0 +1,181 @@
+name: Compatibility Matrix
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    name: ${{ matrix.name }} (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: minimum-py312
+            python-version: "3.12"
+            profile: minimum
+            install-mode: minimum
+          - name: minimum-py313
+            python-version: "3.13"
+            profile: minimum
+            install-mode: minimum
+          - name: current-all-py312
+            python-version: "3.12"
+            profile: current
+            install-mode: all
+          - name: current-all-py313
+            python-version: "3.13"
+            profile: current
+            install-mode: all
+          - name: extra-core-py312
+            python-version: "3.12"
+            profile: core
+            install-mode: core
+          - name: extra-postgres-py312
+            python-version: "3.12"
+            profile: postgres
+            install-mode: postgres
+          - name: extra-bigquery-py312
+            python-version: "3.12"
+            profile: bigquery
+            install-mode: bigquery
+          - name: extra-dataframe-py312
+            python-version: "3.12"
+            profile: dataframe
+            install-mode: dataframe
+          - name: extra-openlineage-py312
+            python-version: "3.12"
+            profile: openlineage
+            install-mode: openlineage
+          - name: extra-default-py312
+            python-version: "3.12"
+            profile: default
+            install-mode: default
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          version: "latest"
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Build wheel
+        run: uv build --wheel --out-dir dist
+
+      - name: Create clean venv and install ${{ matrix.install-mode }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv venv --python "${{ matrix.python-version }}" /tmp/compat-venv
+          PYTHON=/tmp/compat-venv/bin/python
+          WHEEL_PATH=$(ls dist/*.whl)
+          case "${{ matrix.install-mode }}" in
+            minimum)
+              uv pip install --python "$PYTHON" --no-deps "$WHEEL_PATH"
+              uv pip install --python "$PYTHON" \
+                "apache-airflow==3.3.1" \
+                "apache-airflow-providers-common-sql==1.31.0" \
+                "apache-airflow-providers-postgres==6.5.4" \
+                "apache-airflow-providers-google==19.5.0" \
+                "apache-airflow-providers-openlineage==2.10.0" \
+                "pandas==3.0.1" \
+                "pyarrow==23.0.1" \
+                "pydantic==2.12.5" \
+                "minijinja==3.1.0" \
+                "psycopg[binary,pool]==3.3.0" \
+                "db-dtypes==1.4.4"
+              ;;
+            all)
+              uv pip install --python "$PYTHON" \
+                "${WHEEL_PATH}[all]" \
+                "apache-airflow>=3.3.1"
+              ;;
+            default)
+              uv pip install --python "$PYTHON" \
+                "$WHEEL_PATH" \
+                "apache-airflow>=3.3.1"
+              ;;
+            core)
+              uv pip install --python "$PYTHON" --no-deps "$WHEEL_PATH"
+              uv pip install --python "$PYTHON" \
+                "apache-airflow>=3.3.1" \
+                "apache-airflow-providers-common-sql>=1.31.0" \
+                "pydantic>=2.12.5" \
+                "minijinja>=3.1.0"
+              ;;
+            postgres)
+              uv pip install --python "$PYTHON" --no-deps "$WHEEL_PATH"
+              uv pip install --python "$PYTHON" \
+                "apache-airflow>=3.3.1" \
+                "apache-airflow-providers-common-sql>=1.31.0" \
+                "pydantic>=2.12.5" \
+                "minijinja>=3.1.0" \
+                "apache-airflow-providers-postgres>=6.5.4" \
+                "psycopg[binary,pool]>=3.3.0" \
+                "sqlalchemy>=2.0.0"
+              ;;
+            bigquery)
+              uv pip install --python "$PYTHON" --no-deps "$WHEEL_PATH"
+              uv pip install --python "$PYTHON" \
+                "apache-airflow>=3.3.1" \
+                "apache-airflow-providers-common-sql>=1.31.0" \
+                "pydantic>=2.12.5" \
+                "minijinja>=3.1.0" \
+                "apache-airflow-providers-google>=19.5.0" \
+                "db-dtypes>=1.4.4"
+              ;;
+            dataframe)
+              uv pip install --python "$PYTHON" --no-deps "$WHEEL_PATH"
+              uv pip install --python "$PYTHON" \
+                "apache-airflow>=3.3.1" \
+                "apache-airflow-providers-common-sql>=1.31.0" \
+                "pydantic>=2.12.5" \
+                "minijinja>=3.1.0" \
+                "pandas>=3.0.1" \
+                "pyarrow>=23.0.1"
+              ;;
+            openlineage)
+              uv pip install --python "$PYTHON" --no-deps "$WHEEL_PATH"
+              uv pip install --python "$PYTHON" \
+                "apache-airflow>=3.3.1" \
+                "apache-airflow-providers-common-sql>=1.31.0" \
+                "pydantic>=2.12.5" \
+                "minijinja>=3.1.0" \
+                "apache-airflow-providers-openlineage>=2.10.0"
+              ;;
+            *)
+              echo "Unknown install mode: ${{ matrix.install-mode }}" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Run compatibility checks
+        run: |
+          /tmp/compat-venv/bin/python scripts/check_compatibility.py \
+            --profile "${{ matrix.profile }}" \
+            --label "${{ matrix.name }}" \
+            --json-out "/tmp/compat-${{ matrix.name }}.json" \
+            --markdown-out "/tmp/compat-${{ matrix.name }}.md" \
+            --github-step-summary
+
+      - name: Upload compatibility report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compat-report-${{ matrix.name }}
+          path: /tmp/compat-${{ matrix.name }}.*

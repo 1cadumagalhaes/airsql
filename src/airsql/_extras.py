@@ -40,7 +40,7 @@ CANONICAL_EXTRAS: dict[str, tuple[str, ...]] = {
         'pandas>=3.0.1',
         'pyarrow>=23.0.1',
     ),
-    'openlineage': ('apache-airflow-providers-openlineage>=2.0.0',),
+    'openlineage': ('apache-airflow-providers-openlineage>=2.10.0',),
 }
 EXTRA_ALIASES: dict[str, str] = {
     'google': 'bigquery',

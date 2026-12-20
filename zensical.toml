@@ -21,6 +21,7 @@ nav = [
     "index.md",
     { "Getting Started" = "getting-started.md" },
     { "Core Concepts" = "core-concepts.md" },
+    { "Compatibility Matrix" = "compatibility.md" },
     { "Release Notes" = "changelog.md" }
   ]},
   { Usage = [
@@ -200,6 +201,7 @@ markdown_description = "AirSQL is a decorator-based SQL execution and transfer f
   { "index.md" = "AirSQL overview, PostgreSQL/BigQuery/GCS capabilities, and Airflow 3 compatibility" },
   { "getting-started.md" = "Install airsql for Airflow 3, define Table, and run a first @sql.dataframe DAG" },
   { "core-concepts.md" = "Table metadata, Airflow conn_id resolution, dynamic_params, and execution model" },
+  { "compatibility.md" = "Supported Python, Apache Airflow, Task SDK, provider, pandas, and modular extra compatibility matrix and documented incompatibilities" },
 ]
 "Query Decorators" = [
   { "usage/index.md" = "Overview of AirSQL decorators, SQL sensors, and cross-database transfer operators" },

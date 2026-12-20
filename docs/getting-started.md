@@ -5,7 +5,7 @@ description: "Install AirSQL with uv or pip and write your first decorated query
 
 # Getting Started with AirSQL
 
-AirSQL requires **Apache Airflow 3** (`>= 3.0.0`) and **Python ≥ 3.12**. Airflow 2.x is unsupported.
+AirSQL requires **Apache Airflow 3** (`>= 3.3.1`, with `apache-airflow-task-sdk >= 1.3.1`) and **Python ≥ 3.12**. Airflow 2.x is unsupported. Every verified version and documented incompatibility lives in the [Compatibility Matrix](compatibility.md).
 
 ## Installation
 
@@ -30,7 +30,7 @@ AirSQL splits provider, DataFrame, and lineage integrations into composable extr
 | `postgres` | `apache-airflow-providers-postgres>=6.5.4`, `psycopg[binary,pool]>=3.3.0`, `sqlalchemy>=2.0.0` | PostgreSQL backend, sensor, and transfer SQL support (`sqlalchemy` is retained for `PostgresHook.get_sqlalchemy_engine()` and integration tooling). |
 | `bigquery` (alias: `google`) | `apache-airflow-providers-google>=19.5.0`, `db-dtypes>=1.4.4` | BigQuery/GCS backend, sensors, and transfers (`db-dtypes` is required for `BigQueryBackend.read_dataframe()` alongside the `dataframe` extra). |
 | `dataframe` (alias: `pandas`) | `pandas>=3.0.1`, `pyarrow>=23.0.1` | DataFrame operators (`@sql.dataframe`, `DataFrameLoadOperator`, `DataFrameMergeOperator`), Arrow dtype normalization, and Arrow/Parquet/CSV staging in transfers. |
-| `openlineage` | `apache-airflow-providers-openlineage>=2.0.0` | Optional OpenLineage facet emission (`get_openlineage_facets_on_start` / `get_openlineage_facets_on_complete`). |
+| `openlineage` | `apache-airflow-providers-openlineage>=2.10.0` | Optional OpenLineage facet emission (`get_openlineage_facets_on_start` / `get_openlineage_facets_on_complete`). |
 | `all` | Deduplicated union of `postgres`, `bigquery`, `dataframe`, and `openlineage` | Full-feature environments. |
 
 Install only what your DAGs need:
@@ -143,3 +143,4 @@ bq_table = Table(
 - Explore [sensor usage](usage/sensors/index.md)
 - Understand [data transfer options](usage/transfers/index.md)
 - Check out [complete examples](examples/index.md)
+- Confirm your versions in the [Compatibility Matrix](compatibility.md)
