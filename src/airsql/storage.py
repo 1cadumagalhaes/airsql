@@ -880,6 +880,16 @@ class _OwnedWriteStream(_StreamIOAdapter):
     def token(self) -> ObjectOwnershipToken | None:
         return self._token
 
+    @property
+    def bytes_written(self) -> int:
+        return self._bytes_written
+
+    def tell(self) -> int:
+        try:
+            return int(self._wrapper.tell())
+        except (OSError, io.UnsupportedOperation, AttributeError):
+            return self._bytes_written
+
     def write(self, data: Any) -> int:  # noqa: ANN401
         view = memoryview(data).cast('B')
         result = self._wrapper.write(data)
