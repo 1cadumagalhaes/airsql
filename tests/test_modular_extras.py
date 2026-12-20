@@ -131,12 +131,51 @@ def _install(
     *,
     wheel: Path | None = None,
     no_deps: bool = True,
+    constraints: Path | None = None,
 ) -> None:
     base = ['pip', 'install', '--python', str(venv_python), '--offline']
+    constraint_args = (
+        ['--constraint', str(constraints)] if constraints is not None else []
+    )
     if wheel is not None:
-        _uv([*base, *(['--no-deps'] if no_deps else []), str(wheel)])
+        _uv([
+            *base,
+            *(['--no-deps'] if no_deps else constraint_args),
+            str(wheel),
+        ])
     if requirements:
-        _uv([*base, *requirements])
+        _uv([*base, *constraint_args, *requirements])
+
+
+@pytest.fixture(scope='module')
+def constraints_file(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path = tmp_path_factory.mktemp('constraints') / 'constraints.txt'
+    lockfile = REPO_ROOT / 'uv.lock'
+    if lockfile.is_file():
+        _uv([
+            'export',
+            '--frozen',
+            '--all-groups',
+            '--no-hashes',
+            '--no-emit-project',
+            '--no-annotate',
+            '-o',
+            str(path),
+        ])
+    else:
+        stdout = _uv(['pip', 'freeze', '--python', PYTHON])
+        lines: list[str] = []
+        for line in stdout.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith(('#', '-e ')):
+                continue
+            if ' @ ' in stripped:
+                continue
+            if not stripped.startswith('-') and _requirement_name(stripped) == 'airsql':
+                continue
+            lines.append(stripped)
+        path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    return path
 
 
 @pytest.fixture(scope='module')
@@ -165,26 +204,37 @@ def wheel_metadata(wheel: Path) -> Message:
 
 
 @pytest.fixture(scope='module')
-def venv_core(wheel: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+def venv_core(
+    wheel: Path,
+    constraints_file: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Path:
     venv_python = _create_venv(tmp_path_factory.mktemp('venv-core'), 'core')
-    _install(venv_python, CORE_DEPENDENCIES, wheel=wheel)
+    _install(venv_python, CORE_DEPENDENCIES, wheel=wheel, constraints=constraints_file)
     return venv_python
 
 
 @pytest.fixture(scope='module')
-def venv_postgres(wheel: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+def venv_postgres(
+    wheel: Path,
+    constraints_file: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Path:
     venv_python = _create_venv(tmp_path_factory.mktemp('venv-pg'), 'postgres')
     _install(
         venv_python,
         [*CORE_DEPENDENCIES, *OPTIONAL_EXTRAS['postgres']],
         wheel=wheel,
+        constraints=constraints_file,
     )
     return venv_python
 
 
 @pytest.fixture(scope='module')
 def venv_postgres_dataframe(
-    wheel: Path, tmp_path_factory: pytest.TempPathFactory
+    wheel: Path,
+    constraints_file: Path,
+    tmp_path_factory: pytest.TempPathFactory,
 ) -> Path:
     """Separate postgres+dataframe venv so the single-provider venv stays clean."""
     venv_python = _create_venv(tmp_path_factory.mktemp('venv-pg-df'), 'postgres')
@@ -196,25 +246,41 @@ def venv_postgres_dataframe(
             *OPTIONAL_EXTRAS['dataframe'],
         ],
         wheel=wheel,
+        constraints=constraints_file,
     )
     return venv_python
 
 
 @pytest.fixture(scope='module')
-def venv_bigquery(wheel: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+def venv_bigquery(
+    wheel: Path,
+    constraints_file: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Path:
     venv_python = _create_venv(tmp_path_factory.mktemp('venv-bq'), 'bigquery')
     _install(
         venv_python,
         [*CORE_DEPENDENCIES, *OPTIONAL_EXTRAS['bigquery']],
         wheel=wheel,
+        constraints=constraints_file,
     )
     return venv_python
 
 
 @pytest.fixture(scope='module')
-def venv_default(wheel: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+def venv_default(
+    wheel: Path,
+    constraints_file: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Path:
     venv_python = _create_venv(tmp_path_factory.mktemp('venv-default'), 'default')
-    _install(venv_python, (), wheel=wheel, no_deps=False)
+    _install(
+        venv_python,
+        (),
+        wheel=wheel,
+        no_deps=False,
+        constraints=constraints_file,
+    )
     return venv_python
 
 
@@ -308,7 +374,7 @@ class TestOfflineDependencyResolution:
     """Verify optional extras resolve in isolation without network access."""
 
     @staticmethod
-    def _resolve(extras: Sequence[str]) -> set[str]:
+    def _resolve(extras: Sequence[str], *, constraints: Path) -> set[str]:
         requirements = list(CORE_DEPENDENCIES)
         for extra in extras:
             requirements.extend(OPTIONAL_EXTRAS[extra])
@@ -321,6 +387,8 @@ class TestOfflineDependencyResolution:
                 '--offline',
                 '--python',
                 PYTHON,
+                '--constraint',
+                str(constraints),
                 '--no-header',
                 '--no-annotate',
                 '-',
@@ -387,8 +455,9 @@ class TestOfflineDependencyResolution:
         extras: Sequence[str],
         present: frozenset[str],
         absent: frozenset[str],
+        constraints_file: Path,
     ) -> None:
-        resolved = self._resolve(extras)
+        resolved = self._resolve(extras, constraints=constraints_file)
         missing = present - resolved
         leaked = absent & resolved
         assert not missing, f'missing from {list(extras)} resolution: {sorted(missing)}'
