@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import re
 import time
 from contextlib import contextmanager
@@ -13,6 +14,16 @@ from uuid import uuid4
 from airsql import backends as _bk
 from airsql import modes
 from airsql._extras import require_attr, require_module
+from airsql.schema import (
+    ColumnSpec,
+    SchemaContractError,
+    SchemaSpec,
+    column_spec_to_postgres_ddl,
+    evaluate_schema_contract,
+    parse_postgres_type,
+    schema_from_dataframe,
+    schema_from_postgres_columns,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping, Sequence
@@ -25,9 +36,11 @@ if TYPE_CHECKING:
     from psycopg import Connection, Cursor
     from psycopg.sql import SQL, Composable, Composed, Identifier
 
+    from airsql.schema import SchemaContract, SchemaDiff
     from airsql.table import Table
 
 _DOLLAR_TAG_RE = re.compile(r'\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$')
+_logger = logging.getLogger(__name__)
 
 
 def _skip_quoted(sql: str, i: int, quote: str, *, escape_backslash: bool) -> int:
@@ -164,11 +177,65 @@ def _cdef(name: str, pg_t: str) -> Composed:
 
 
 def _sum(
-    op: str, t0: float, fmt: str, rows: int = 0, ld: int = 0, *, dry: bool = False
+    op: str,
+    t0: float,
+    fmt: str,
+    rows: int = 0,
+    ld: int = 0,
+    *,
+    dry: bool = False,
+    errors: tuple[str, ...] = (),
+    warnings: tuple[str, ...] = (),
 ) -> modes.OperationSummary:
     return modes.OperationSummary(
-        op, rows, ld, 0, time.monotonic() - t0, None, fmt, (), (), dry
+        op, rows, ld, 0, time.monotonic() - t0, None, fmt, errors, warnings, dry
     )
+
+
+def _projection_exprs(diff: SchemaDiff) -> tuple[list[str], list[Composable]]:
+    pg_sql = _pg_sql()
+    cols = [*diff.matched_columns, *(col.name for col in diff.columns_to_add)]
+    exprs: list[Composable] = []
+    for name in cols:
+        cast_col = diff.cast_columns.get(name)
+        if cast_col is None:
+            exprs.append(pg_sql.Identifier(name))
+            continue
+        pg_type = cast_col.raw_type.strip() or column_spec_to_postgres_ddl(cast_col)
+        exprs.append(
+            pg_sql.SQL('CAST({c} AS {t}) AS {c}').format(
+                c=pg_sql.Identifier(name), t=pg_sql.SQL(_lit(pg_type))
+            )
+        )
+    return cols, exprs
+
+
+def _project_query(
+    raw: SQL, diff: SchemaDiff, *, alias: str
+) -> tuple[list[str], Composed]:
+    pg_sql = _pg_sql()
+    cols, exprs = _projection_exprs(diff)
+    query = pg_sql.SQL('SELECT {} FROM ({}) AS {}').format(
+        pg_sql.SQL(', ').join(exprs), raw, pg_sql.Identifier(alias)
+    )
+    return cols, query
+
+
+def _probe_catalog_meta(
+    cur: Cursor[Any], count: int
+) -> list[tuple[int | None, int | None, int, int]]:
+    pgresult = getattr(cur, 'pgresult', None)
+    if pgresult is None:
+        return [(None, None, 0, 0) for _ in range(count)]
+    return [
+        (
+            int(pgresult.ftype(i)),
+            int(pgresult.fmod(i)),
+            int(pgresult.ftable(i)),
+            int(pgresult.ftablecol(i)),
+        )
+        for i in range(count)
+    ]
 
 
 def _serialize(df: pd.DataFrame) -> pd.DataFrame:
@@ -285,6 +352,11 @@ class PostgresBackend:
         self._session_conn: Any | None = None
         self._pending_on_created: list[Callable[[], None]] = []
 
+    @property
+    def in_session(self) -> bool:
+        """Return True while backend.session() holds a pinned connection."""
+        return self._session_conn is not None
+
     def _get_hook(self) -> PostgresHook:
         hook_cls = require_attr(
             'airflow.providers.postgres.hooks.postgres',
@@ -381,6 +453,17 @@ class PostgresBackend:
                     rollback()
 
     @contextmanager
+    def _rolled_back_savepoint(self) -> Generator[Cursor[Any]]:
+        with self._cur(commit=False) as cur:
+            sp = f'_airsql_dry_{uuid4().hex[:8]}'
+            cur.execute(_lit(f'SAVEPOINT {sp}'))
+            try:
+                yield cur
+            finally:
+                cur.execute(_lit(f'ROLLBACK TO SAVEPOINT {sp}'))
+                cur.execute(_lit(f'RELEASE SAVEPOINT {sp}'))
+
+    @contextmanager
     def _rollback_cur(self) -> Generator[Cursor[Any]]:
         conn = self._get_hook().get_conn()
         try:
@@ -469,6 +552,23 @@ class PostgresBackend:
                 tid = _ident(target)
             cur.execute(pg_sql.SQL('DROP TABLE IF EXISTS {}').format(tid))
 
+    def truncate_table(self, target: Table, *, restart_identity: bool = True) -> None:
+        """Truncate a regular, schema-scoped, or session-scoped temp table."""
+        pg_sql = _pg_sql()
+        with self._cur(commit=True) as cur:
+            if is_session_temp(target):
+                tid = self._resolve_existing_ident(cur, target)
+                if tid is None:
+                    raise ValueError(f'Session temporary table {target} does not exist')
+            else:
+                tid = _ident(target)
+            stmt = (
+                pg_sql.SQL('TRUNCATE TABLE {} RESTART IDENTITY')
+                if restart_identity
+                else pg_sql.SQL('TRUNCATE TABLE {}')
+            )
+            cur.execute(stmt.format(tid))
+
     def table_exists(self, table: Table) -> bool:
         with self._cur() as cur:
             return self._exists(cur, table)
@@ -476,6 +576,10 @@ class PostgresBackend:
     def get_table_schema(self, target: Table) -> dict[str, str]:
         with self._cur() as cur:
             return self._schema(cur, target)
+
+    def get_table_schema_spec(self, target: Table) -> SchemaSpec:
+        with self._cur() as cur:
+            return self._schema_spec(cur, target)
 
     def _notify_created(self, on_table_created: Callable[[], None] | None) -> None:
         if on_table_created is None:
@@ -495,10 +599,14 @@ class PostgresBackend:
         timestamp_column: str | None = None,
         params: Mapping[str, Any] | None = None,
         on_table_created: Callable[[], None] | None = None,
+        schema_contract: SchemaContract | None = None,
     ) -> modes.OperationSummary:
         _ = timestamp_column
         if isinstance(mode, modes.ExecuteDDL):
             return self.execute_ddl(sql, dry_run=dry_run, params=params)
+        contract = (
+            schema_contract if schema_contract is not None else target.schema_contract
+        )
         t0, qp, op = (
             time.monotonic(),
             dict(params) if params else None,
@@ -506,19 +614,39 @@ class PostgresBackend:
         )
         if dry_run:
             normalized = _validate_single_statement(sql)
-            pg_sql = _pg_sql()
-            with self._rollback_cur() as cur:
-                cur.execute('SET LOCAL TRANSACTION READ ONLY')
-                cur.execute(
-                    pg_sql.SQL('EXPLAIN {}').format(pg_sql.SQL(_lit(normalized))), qp
-                )
-                return _sum(op, t0, 'sql', dry=True)
+            if contract is None:
+                pg_sql = _pg_sql()
+                with self._rollback_cur() as cur:
+                    cur.execute('SET LOCAL TRANSACTION READ ONLY')
+                    cur.execute(
+                        pg_sql.SQL('EXPLAIN {}').format(pg_sql.SQL(_lit(normalized))),
+                        qp,
+                    )
+                    return _sum(op, t0, 'sql', dry=True)
+            errors, warnings = self._dry_run_sql_contract(
+                target, contract, normalized, qp
+            )
+            return _sum(op, t0, 'sql', dry=True, errors=errors, warnings=warnings)
+        if is_session_temp(target) and not self.in_session:
+            _logger.warning(
+                'Writing to PostgreSQL session-scoped TEMP table %s outside '
+                'backend.session(); session TEMP tables require backend.session() '
+                'to stay visible across operations.',
+                target,
+            )
         created_in_tx = False
+        warnings: tuple[str, ...] = ()
         with self._cur(commit=True) as cur:
-            rows, created_in_tx = self._run_sql(cur, sql, target, mode, qp)
+            if contract is None:
+                rows, created_in_tx = self._run_sql(cur, sql, target, mode, qp)
+            else:
+                normalized = _validate_single_statement(sql)
+                rows, created_in_tx, warnings = self._run_sql_contract(
+                    cur, normalized, target, mode, qp, contract
+                )
         if created_in_tx:
             self._notify_created(on_table_created)
-        return _sum(op, t0, 'sql', rows, rows)
+        return _sum(op, t0, 'sql', rows, rows, warnings=warnings)
 
     def write_dataframe(
         self,
@@ -529,12 +657,36 @@ class PostgresBackend:
         dry_run: bool = False,
         timestamp_column: str | None = None,
         on_table_created: Callable[[], None] | None = None,
+        schema_contract: SchemaContract | None = None,
     ) -> modes.OperationSummary:
         if isinstance(mode, modes.ExecuteDDL):
             raise TypeError('ExecuteDDL mode is not supported for write_dataframe')
+        contract = (
+            schema_contract if schema_contract is not None else target.schema_contract
+        )
         t0, op = time.monotonic(), type(mode).__name__.lower()
         if dry_run:
-            return _sum(op, t0, 'csv', len(df), dry=True)
+            if contract is None:
+                return _sum(op, t0, 'csv', len(df), dry=True)
+            errors, warnings = self._dry_run_df_contract(
+                df, target, contract, timestamp_column=timestamp_column
+            )
+            return _sum(
+                op,
+                t0,
+                'csv',
+                len(df),
+                dry=True,
+                errors=errors,
+                warnings=warnings,
+            )
+        if is_session_temp(target) and not self.in_session:
+            _logger.warning(
+                'Writing to PostgreSQL session-scoped TEMP table %s outside '
+                'backend.session(); session TEMP tables require backend.session() '
+                'to stay visible across operations.',
+                target,
+            )
         _ = require_module(
             'pandas', extra='dataframe', feature='PostgresBackend.write_dataframe'
         )
@@ -545,8 +697,319 @@ class PostgresBackend:
         if not orig_cols:
             raise ValueError('Source DataFrame has no columns')
         created_in_tx = False
+        warnings: tuple[str, ...] = ()
         with self._cur(commit=True) as cur:
-            loaded, rows_in, created_in_tx = self._run_df(
+            if contract is None:
+                loaded, rows_in, created_in_tx = self._run_df(
+                    cur,
+                    df,
+                    target,
+                    mode,
+                    orig_cols=orig_cols,
+                    timestamp_column=timestamp_column,
+                )
+            else:
+                loaded, rows_in, created_in_tx, warnings = self._run_df_contract(
+                    cur,
+                    df,
+                    target,
+                    mode,
+                    timestamp_column=timestamp_column,
+                    contract=contract,
+                )
+        if created_in_tx:
+            self._notify_created(on_table_created)
+        return _sum(op, t0, 'csv', rows_in, loaded, warnings=warnings)
+
+    def _dry_sql_diff(
+        self,
+        cur: Cursor[Any],
+        target: Table,
+        raw: SQL,
+        qp: dict[str, Any] | None,
+        contract: SchemaContract,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        pg_sql = _pg_sql()
+        cur.execute(pg_sql.SQL('EXPLAIN {}').format(raw), qp)
+        src_spec = self._probe_sql_schema(cur, raw, qp)
+        if not self._exists(cur, target):
+            return (), ()
+        tgt_spec = self._schema_spec(cur, target)
+        if not tgt_spec.columns:
+            return (), ()
+        diff = evaluate_schema_contract(
+            src_spec, tgt_spec, contract, allow_target_ddl=True
+        )
+        return diff.errors, diff.warnings
+
+    def _dry_run_sql_contract(
+        self,
+        target: Table,
+        contract: SchemaContract,
+        normalized: str,
+        qp: dict[str, Any] | None,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        raw = _pg_sql().SQL(_lit(normalized))
+        if is_session_temp(target) and self.in_session:
+            with self._rolled_back_savepoint() as cur:
+                return self._dry_sql_diff(cur, target, raw, qp, contract)
+        with self._rollback_cur() as cur:
+            cur.execute('SET LOCAL TRANSACTION READ ONLY')
+            return self._dry_sql_diff(cur, target, raw, qp, contract)
+
+    def _dry_run_df_contract(
+        self,
+        df: pd.DataFrame,
+        target: Table,
+        contract: SchemaContract,
+        *,
+        timestamp_column: str | None = None,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        with self._cur(commit=False) as cur:
+            if not self._exists(cur, target):
+                return (), ()
+            tgt_spec = self._schema_spec(cur, target)
+            if not tgt_spec.columns:
+                return (), ()
+            tgt_schema = {col.name: col.raw_type for col in tgt_spec.columns}
+            prep = _bk.apply_automatic_timestamps(
+                self, df, target, timestamp_column, schema=tgt_schema
+            )
+            src_spec = schema_from_dataframe(
+                prep, dialect='postgres', type_overrides=contract.type_overrides or None
+            )
+            diff = evaluate_schema_contract(
+                src_spec, tgt_spec, contract, allow_target_ddl=True
+            )
+            return diff.errors, diff.warnings
+
+    def _evolve_target_columns(
+        self,
+        cur: Cursor[Any],
+        existing: Identifier,
+        diff: SchemaDiff,
+        mode: modes.WriteMode,
+        contract: SchemaContract,
+    ) -> None:
+        if not diff.columns_to_add:
+            return
+        if isinstance(mode, modes.Replace) and not mode.truncate:
+            return
+        pg_sql = _pg_sql()
+        for col in diff.columns_to_add:
+            ddl = column_spec_to_postgres_ddl(
+                col, type_overrides=contract.type_overrides
+            )
+            cur.execute(
+                pg_sql.SQL('ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} {}').format(
+                    existing, pg_sql.Identifier(col.name), pg_sql.SQL(_lit(ddl))
+                )
+            )
+
+    def _insert_projected(
+        self,
+        cur: Cursor[Any],
+        tid: Identifier,
+        diff: SchemaDiff,
+        raw: SQL,
+        qp: dict[str, Any] | None,
+    ) -> int:
+        pg_sql = _pg_sql()
+        cols, exprs = _projection_exprs(diff)
+        if not cols:
+            raise ValueError('No source columns match target table columns')
+        cur.execute(
+            pg_sql.SQL('INSERT INTO {} ({}) SELECT {} FROM ({}) AS _src').format(
+                tid,
+                _jc('{c}', cols),
+                pg_sql.SQL(', ').join(exprs),
+                raw,
+            ),
+            qp,
+        )
+        return max(cur.rowcount or 0, 0)
+
+    def _contract_create_raw(
+        self,
+        cur: Cursor[Any],
+        raw: Composable,
+        target: Table,
+        contract: SchemaContract,
+        qp: dict[str, Any] | None,
+    ) -> Composable:
+        if not contract.type_overrides or target.postgres_partition_by:
+            return raw
+        src_spec = self._probe_sql_schema(cur, raw, qp)
+        if not src_spec.columns:
+            return raw
+        pg_sql = _pg_sql()
+        exprs: list[Composable] = []
+        for col in src_spec.columns:
+            override = contract.type_overrides.get(col.name)
+            if override:
+                exprs.append(
+                    pg_sql.SQL('CAST({c} AS {t}) AS {c}').format(
+                        c=pg_sql.Identifier(col.name),
+                        t=pg_sql.SQL(_lit(override.strip())),
+                    )
+                )
+            else:
+                exprs.append(pg_sql.Identifier(col.name))
+        return pg_sql.SQL('SELECT {} FROM ({}) AS _src_raw').format(
+            pg_sql.SQL(', ').join(exprs), raw
+        )
+
+    def _run_sql_contract(
+        self,
+        cur: Cursor[Any],
+        normalized: str,
+        target: Table,
+        mode: modes.WriteMode,
+        qp: dict[str, Any] | None,
+        contract: SchemaContract,
+    ) -> tuple[int, bool, tuple[str, ...]]:
+        pg_sql = _pg_sql()
+        raw = pg_sql.SQL(_lit(normalized))
+        existing = self._resolve_existing_ident(cur, target)
+        if isinstance(mode, modes.FailIfExists) and existing is not None:
+            raise ValueError(f'Table {target} already exists')
+        warnings: tuple[str, ...] = ()
+        if existing is not None:
+            tgt_spec = self._schema_spec(cur, target)
+            if not tgt_spec.columns:
+                rows, created = self._run_sql(cur, normalized, target, mode, qp)
+                return rows, created, warnings
+            src_spec = self._probe_sql_schema(cur, raw, qp)
+            diff = evaluate_schema_contract(
+                src_spec, tgt_spec, contract, allow_target_ddl=True
+            )
+            if not diff.is_compatible:
+                raise SchemaContractError(diff, str(target))
+            warnings = diff.warnings
+            self._evolve_target_columns(cur, existing, diff, mode, contract)
+            if isinstance(mode, modes.Merge):
+                cols, proj_query = _project_query(raw, diff, alias='_src_raw')
+                merged = self._exec_merge(
+                    cur,
+                    target,
+                    pg_sql.Identifier('_src'),
+                    cols,
+                    mode,
+                    raw=proj_query,
+                    qp=qp,
+                )
+                return merged, False, warnings
+            write_tid = self._prep(cur, target, mode, qp)
+            if write_tid is not None:
+                rows = self._insert_projected(cur, write_tid, diff, raw, qp)
+                return rows, False, warnings
+            _, proj_raw = _project_query(raw, diff, alias='_src_raw')
+            create_raw = self._contract_create_raw(cur, proj_raw, target, contract, qp)
+            self._create_sql(cur, target, _ident(target), create_raw, qp)
+            return max(cur.rowcount or 0, 0), True, warnings
+        if isinstance(mode, modes.Merge):
+            cur.execute(
+                pg_sql.SQL('SELECT * FROM ({}) AS _src WHERE false').format(raw), qp
+            )
+            cols = [str(d.name) for d in (cur.description or ())]
+            merged = self._exec_merge(
+                cur,
+                target,
+                pg_sql.Identifier('_src'),
+                cols,
+                mode,
+                raw=raw,
+                qp=qp,
+            )
+            return merged, False, warnings
+        self._prep(cur, target, mode, qp)
+        create_raw = self._contract_create_raw(cur, raw, target, contract, qp)
+        self._create_sql(cur, target, _ident(target), create_raw, qp)
+        return max(cur.rowcount or 0, 0), True, warnings
+
+    def _run_df_contract(
+        self,
+        cur: Cursor[Any],
+        df: pd.DataFrame,
+        target: Table,
+        mode: modes.WriteMode,
+        *,
+        timestamp_column: str | None,
+        contract: SchemaContract,
+    ) -> tuple[int, int, bool, tuple[str, ...]]:
+        existing = self._resolve_existing_ident(cur, target)
+        if isinstance(mode, modes.FailIfExists) and existing is not None:
+            raise ValueError(f'Table {target} already exists')
+        if existing is not None:
+            return self._run_df_existing_contract(
+                cur, df, target, mode, existing, timestamp_column, contract
+            )
+        return self._run_df_fresh_contract(
+            cur, df, target, mode, timestamp_column, contract
+        )
+
+    def _run_df_fresh_contract(
+        self,
+        cur: Cursor[Any],
+        df: pd.DataFrame,
+        target: Table,
+        mode: modes.WriteMode,
+        timestamp_column: str | None,
+        contract: SchemaContract,
+    ) -> tuple[int, int, bool, tuple[str, ...]]:
+        needs_match = not isinstance(mode, modes.FailIfExists) and not (
+            isinstance(mode, modes.Replace) and not mode.truncate
+        )
+        schema_for_ts: dict[str, str] | None = {} if needs_match else None
+        timed = _bk.apply_automatic_timestamps(
+            self, df, target, timestamp_column, schema=schema_for_ts
+        )
+        prep = _serialize(timed)
+        scols = [str(c) for c in prep.columns]
+        if isinstance(mode, modes.Merge):
+            if is_session_temp(target):
+                raise ValueError(f'Session temporary table {target} does not exist')
+            schema = self._schema(cur, target)
+            orig_cols = [str(c) for c in df.columns]
+            _bk.validate_matched_columns(
+                orig_cols, list(schema), is_empty=df.empty, target_label=target
+            )
+            pg_sql = _pg_sql()
+            stg = pg_sql.Identifier(f'_airsql_stg_{uuid4().hex[:8]}')
+            loaded = self._exec_merge(cur, target, stg, scols, mode, df=prep)
+            return loaded, len(prep), False, ()
+        _ = self._prep(cur, target, mode)
+        tid = _ident(target)
+        self._create_df(
+            cur, prep, target, tid, type_overrides=contract.type_overrides or None
+        )
+        write_tid = self._created_target_ident(cur, target, tid)
+        loaded = _copy_df(cur, prep, write_tid, scols)
+        if (
+            len(prep) > 0
+            and loaded == 0
+            and isinstance(mode, (modes.Replace, modes.DeleteInsert))
+        ):
+            raise ValueError(
+                f'Refusing to commit {type(mode).__name__}: '
+                f'0 of {len(prep)} source rows loaded into {target}'
+            )
+        return loaded, len(prep), True, ()
+
+    def _run_df_existing_contract(
+        self,
+        cur: Cursor[Any],
+        df: pd.DataFrame,
+        target: Table,
+        mode: modes.WriteMode,
+        existing: Identifier,
+        timestamp_column: str | None,
+        contract: SchemaContract,
+    ) -> tuple[int, int, bool, tuple[str, ...]]:
+        tgt_spec = self._schema_spec(cur, target)
+        orig_cols = [str(c) for c in df.columns]
+        if not tgt_spec.columns:
+            loaded, rows_in, created = self._run_df(
                 cur,
                 df,
                 target,
@@ -554,9 +1017,61 @@ class PostgresBackend:
                 orig_cols=orig_cols,
                 timestamp_column=timestamp_column,
             )
-        if created_in_tx:
-            self._notify_created(on_table_created)
-        return _sum(op, t0, 'csv', rows_in, loaded)
+            return loaded, rows_in, created, ()
+        tgt_schema = {col.name: col.raw_type for col in tgt_spec.columns}
+        _bk.validate_matched_columns(
+            orig_cols,
+            list(tgt_schema),
+            is_empty=df.empty,
+            target_label=target,
+        )
+        timed = _bk.apply_automatic_timestamps(
+            self, df, target, timestamp_column, schema=tgt_schema
+        )
+        src_spec = schema_from_dataframe(
+            timed,
+            dialect='postgres',
+            type_overrides=contract.type_overrides or None,
+        )
+        prep = _serialize(timed)
+        diff = evaluate_schema_contract(
+            src_spec, tgt_spec, contract, allow_target_ddl=True
+        )
+        if not diff.is_compatible:
+            raise SchemaContractError(diff, str(target))
+        self._evolve_target_columns(cur, existing, diff, mode, contract)
+        cols = [*diff.matched_columns, *(c.name for c in diff.columns_to_add)]
+        if isinstance(mode, modes.Merge):
+            stg = _pg_sql().Identifier(f'_airsql_stg_{uuid4().hex[:8]}')
+            loaded = self._exec_merge(cur, target, stg, cols, mode, df=prep)
+            return loaded, len(prep), False, diff.warnings
+        write_tid = self._prep(cur, target, mode)
+        created = write_tid is None
+        if write_tid is None:
+            tid = _ident(target)
+            create_df = prep[cols] if cols else prep
+            self._create_df(
+                cur,
+                create_df,
+                target,
+                tid,
+                type_overrides=contract.type_overrides or None,
+            )
+            write_tid = self._created_target_ident(cur, target, tid)
+            copy_cols = cols or [str(c) for c in create_df.columns]
+        else:
+            copy_cols = cols
+        loaded = _copy_df(cur, prep, write_tid, copy_cols)
+        if (
+            len(prep) > 0
+            and loaded == 0
+            and isinstance(mode, (modes.Replace, modes.DeleteInsert))
+        ):
+            raise ValueError(
+                f'Refusing to commit {type(mode).__name__}: '
+                f'0 of {len(prep)} source rows loaded into {target}'
+            )
+        return loaded, len(prep), created, diff.warnings
 
     def _prep_replace(
         self, cur: Cursor[Any], target: Table, *, truncate: bool
@@ -770,7 +1285,7 @@ class PostgresBackend:
         cur: Cursor[Any],
         target: Table,
         tid: Identifier,
-        raw: SQL,
+        raw: Composable,
         qp: dict[str, Any] | None,
     ) -> None:
         pg_sql = _pg_sql()
@@ -817,9 +1332,18 @@ class PostgresBackend:
         df: pd.DataFrame,
         target: Table,
         tid: Identifier,
+        *,
+        type_overrides: Mapping[str, str] | None = None,
     ) -> None:
         pg_sql = _pg_sql()
-        defs = [_cdef(str(c), _pg_type(df[c])) for c in df.columns]
+        defs = []
+        for c in df.columns:
+            name = str(c)
+            override = (type_overrides or {}).get(name)
+            pg_t = (
+                override.strip() if override and override.strip() else _pg_type(df[c])
+            )
+            defs.append(_cdef(name, pg_t))
         if target.postgres_partition_by:
             pcol = target.postgres_partition_by.split(',')[0].strip()
             if (
@@ -871,7 +1395,7 @@ class PostgresBackend:
         scols: list[str],
         mode: modes.Merge,
         *,
-        raw: SQL | None = None,
+        raw: Composable | None = None,
         qp: dict[str, Any] | None = None,
         df: pd.DataFrame | None = None,
     ) -> int:
@@ -978,6 +1502,115 @@ class PostgresBackend:
                 (schema_name, table_name),
             )
         return {str(r[0]): str(r[1]) for r in cur.fetchall()}
+
+    def _schema_spec(self, cur: Cursor[Any], target: Table) -> SchemaSpec:
+        schema_name, table_name = target.effective_postgres_name()
+        query = (
+            'SELECT a.attname, format_type(a.atttypid, a.atttypmod), '
+            "NOT a.attnotnull, (a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> ''), "
+            'pg_get_expr(d.adbin, d.adrelid) '
+            'FROM pg_attribute a '
+            'JOIN pg_class c ON c.oid = a.attrelid '
+            'JOIN pg_namespace n ON n.oid = c.relnamespace '
+            'LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid '
+            'AND d.adnum = a.attnum '
+            'WHERE c.relname = %s AND a.attnum > 0 AND NOT a.attisdropped AND '
+        )
+        if schema_name is None:
+            cur.execute(
+                query + 'n.oid = pg_my_temp_schema() ORDER BY a.attnum', (table_name,)
+            )
+        else:
+            cur.execute(
+                query + 'n.nspname = %s ORDER BY a.attnum',
+                (table_name, schema_name),
+            )
+        rows = cur.fetchall()
+        if not rows:
+            return SchemaSpec(columns=(), dialect='postgres')
+        return schema_from_postgres_columns(rows)
+
+    def _probe_type_names(
+        self,
+        cur: Cursor[Any],
+        desc: Sequence[Any],
+        meta: Sequence[tuple[int | None, int | None, int, int]],
+    ) -> list[str]:
+        fallback = [getattr(col, 'type_display', None) or 'unknown' for col in desc]
+        oids = [m[0] for m in meta]
+        mods = [m[1] for m in meta]
+        if not oids or any(oid is None for oid in oids):
+            return fallback
+        cur.execute(
+            'SELECT format_type(t.oid, t.typmod) '
+            'FROM unnest(%s::oid[], %s::int4[]) WITH ORDINALITY AS t(oid, typmod, ord) '
+            'ORDER BY t.ord',
+            (oids, mods),
+        )
+        rows = cur.fetchall()
+        if len(rows) != len(desc):
+            return fallback
+        return [str(row[0]) for row in rows]
+
+    def _probe_nullability(
+        self,
+        cur: Cursor[Any],
+        meta: Sequence[tuple[int | None, int | None, int, int]],
+    ) -> list[bool | None]:
+        pairs = [(m[2], m[3]) for m in meta if m[2] and m[3]]
+        if not pairs:
+            return [None for _ in meta]
+        cur.execute(
+            'SELECT t.relid, t.attnum, NOT a.attnotnull '
+            'FROM unnest(%s::oid[], %s::int4[]) AS t(relid, attnum) '
+            'JOIN pg_attribute a '
+            'ON a.attrelid = t.relid AND a.attnum = t.attnum',
+            ([p[0] for p in pairs], [p[1] for p in pairs]),
+        )
+        found = {(int(row[0]), int(row[1])): bool(row[2]) for row in cur.fetchall()}
+        return [
+            found.get((int(m[2]), int(m[3]))) if m[2] and m[3] else None for m in meta
+        ]
+
+    def _probe_sql_schema(
+        self,
+        cur: Cursor[Any],
+        raw: Composable,
+        qp: dict[str, Any] | None,
+    ) -> SchemaSpec:
+        pg_sql = _pg_sql()
+        cur.execute(
+            pg_sql.SQL('SELECT * FROM ({}) AS _src WHERE false').format(raw), qp
+        )
+        desc = list(cur.description or ())
+        if not desc:
+            return SchemaSpec(columns=(), dialect='postgres')
+        meta = _probe_catalog_meta(cur, len(desc))
+        names = [str(col.name) for col in desc]
+        raw_types = self._probe_type_names(cur, desc, meta)
+        nullables = self._probe_nullability(cur, meta)
+        columns: list[ColumnSpec] = []
+        for i, name in enumerate(names):
+            raw_type = raw_types[i]
+            canonical, precision, scale, max_length, element_type = parse_postgres_type(
+                raw_type
+            )
+            columns.append(
+                ColumnSpec(
+                    name=name,
+                    raw_type=raw_type,
+                    canonical_type=canonical,
+                    nullable=nullables[i],
+                    has_default=False,
+                    default_expression=None,
+                    precision=precision,
+                    scale=scale,
+                    max_length=max_length,
+                    element_type=element_type,
+                    ordinal=i,
+                )
+            )
+        return SchemaSpec(columns=tuple(columns), dialect='postgres')
 
 
 __all__ = ['PostgresBackend', 'is_session_temp']

@@ -36,9 +36,11 @@ Tabelas podem representar diversos objetos de banco de dados:
 
 - Tabelas regulares
 - Views
-- Tabelas temporárias
-- Tabelas particionadas (BigQuery)
+- Tabelas temporárias (`temporary=True`): por padrão no escopo de schema com `temporary_mode='schema'` (opcionalmente `temp_schema`), ou no escopo de conexão/sessão no PostgreSQL com `temporary_mode='session'` — veja [Tabelas Temporárias no PostgreSQL](#tabelas-temporarias-no-postgresql)
+- Tabelas particionadas (BigQuery `partition_by`/`partition_type` e PostgreSQL `postgres_partition_by`/`postgres_partition_type`)
 - Tabelas fragmentadas (*sharded tables*)
+
+Toda `Table` também pode carregar opcionalmente um `schema_contract` aplicado antes da materialização — veja [Contratos de Schema](#contratos-de-schema).
 
 ### Referências Entre Bancos de Dados
 
@@ -67,9 +69,495 @@ analysis = analyze_user_behavior(
 
 ### Tabelas Temporárias e Asset URIs
 
-Para tabelas temporárias no PostgreSQL, `temporary=True` suporta `temporary_mode='schema'` (padrão, usando `temp_schema`) ou `temporary_mode='session'` (tabela temporária de sessão sem schema).
+Para tabelas temporárias no PostgreSQL, `temporary=True` suporta `temporary_mode='schema'` (padrão, usando `temp_schema`) ou `temporary_mode='session'` (tabela temporária de sessão sem schema). Veja os detalhes, trade-offs e exemplos em [Tabelas Temporárias no PostgreSQL](#tabelas-temporarias-no-postgresql).
 
 Toda `Table` também gera um Airflow `Asset` via `.as_asset()` / `.get_asset_uri()` no formato unificado `airsql://{dialect}/{conn_id}/{fq_table}`.
+
+## Tabelas Temporárias no PostgreSQL
+
+No PostgreSQL, `Table(temporary=True, ...)` tem dois modos de tabela temporária:
+
+- `temporary_mode='schema'` (padrão): grava em um schema dedicado (`temp_schema`), criado automaticamente quando necessário.
+- `temporary_mode='session'`: cria uma tabela `TEMP` real do PostgreSQL, restrita à conexão/sessão atual.
+
+O caminho legado `Table(..., temporary=True)` sem `temp_schema` continua funcionando: o nome em `table_name` é usado como está (sem criar schema e sem reescrever o nome), e `str(table)` devolve o próprio `table_name`. Os dois modos acima são opt-in e permitem evoluir esse uso com segurança.
+
+### Modo `schema` (`temporary_mode='schema'`)
+
+Ao informar `temp_schema`, o AirSQL executa `CREATE SCHEMA IF NOT EXISTS <temp_schema>` antes de criar a tabela. A tabela resultante é uma tabela comum dentro desse schema:
+
+- O nome efetivo é `<temp_schema>.<table>`, onde `<table>` é o último segmento de `table_name` (um prefixo de schema em `table_name` é descartado).
+- `str(table)` retorna `<temp_schema>.<table>`; use esse valor em templates Jinja/SQL.
+- `effective_postgres_name()` retorna `(temp_schema, <table>)`.
+- É visível entre conexões e sessões que tenham acesso ao schema (sujeito a privilégios), então funciona em fluxos com várias tasks, desde que o schema/tabela sejam gerenciados de forma coordenada.
+- Os operadores e decorators do AirSQL removem automaticamente a tabela temporária de escopo de schema ao final da task que a criou, apenas quando ela não existia previamente. Tabelas preexistentes são preservadas, e o schema em si nunca é removido pelos operadores. Use `backend.drop_table(table)` para removê-la manualmente e `DROP SCHEMA IF EXISTS <temp_schema> CASCADE` quando quiser remover o schema.
+- O validador de `temp_schema` rejeita valores vazios ou só com espaços (`temp_schema must not be empty or whitespace-only`), espaços nas pontas (`temp_schema must not have leading or trailing whitespace`) e pontos (`temp_schema must not contain dots`) — ele precisa ser um único identificador de schema, não um nome qualificado.
+
+```python
+from airsql import Table, modes
+from airsql.backends.postgres import PostgresBackend
+
+tmp = Table(
+    conn_id='postgres_conn',
+    table_name='public.stage_orders',
+    temporary=True,
+    temp_schema='tmp_etl',
+    temporary_mode='schema',
+)
+
+print(str(tmp))  # tmp_etl.stage_orders
+
+backend = PostgresBackend('postgres_conn')
+backend.execute_sql_to_table(
+    "SELECT 1 AS id, 'alpha' AS label",
+    tmp,
+    modes.Append(),
+)
+# Em outra task/conexão: SELECT * FROM tmp_etl.stage_orders
+
+backend.truncate_table(tmp)
+backend.drop_table(tmp)
+# A tabela tmp_etl.stage_orders sumiu; o schema tmp_etl continua lá.
+backend.execute_ddl('DROP SCHEMA IF EXISTS tmp_etl CASCADE')
+```
+
+Como a tabela é visível entre conexões, uma tabela temporária de escopo de schema pode ser compartilhada por várias tasks de uma DAG. Como os decorators e operadores do AirSQL removem ao fim da task produtora as tabelas temporárias que eles próprios criam, para um ciclo de vida entre várias tasks gerencie a tabela diretamente pelo backend e remova-a explicitamente em uma task final:
+
+```python
+from airflow.decorators import task
+from airsql import Table, modes
+from airsql.backends.postgres import PostgresBackend
+
+stage = Table(
+    conn_id='postgres_conn',
+    table_name='public.stage_orders',
+    temporary=True,
+    temporary_mode='schema',
+    temp_schema='tmp_etl',
+)
+final = Table(conn_id='postgres_conn', table_name='reports.orders_today')
+
+
+@task
+def build_stage():
+    PostgresBackend('postgres_conn').execute_sql_to_table(
+        'SELECT id, amount FROM raw.orders WHERE processed = false',
+        stage,
+        modes.Replace(truncate=True),
+    )
+
+
+@task
+def publish_stage():
+    PostgresBackend('postgres_conn').execute_sql_to_table(
+        f'SELECT id, amount FROM {stage} WHERE amount > 0',
+        final,
+        modes.Replace(truncate=True),
+    )
+
+
+@task
+def drop_stage():
+    PostgresBackend('postgres_conn').drop_table(stage)
+
+
+build_stage() >> publish_stage() >> drop_stage()
+```
+
+### Modo `session` (`temporary_mode='session'`)
+
+Nesse modo o AirSQL gera `CREATE TEMP TABLE <table>` (e `CREATE TEMP TABLE ... AS ...` para SQL). O PostgreSQL coloca a tabela no schema temporário da conexão (`pg_temp_*`), resolvido via `pg_my_temp_schema()`:
+
+- `str(table)` retorna apenas `<table>`, sem schema (o prefixo de `table_name` é descartado).
+- `effective_postgres_name()` retorna `(None, <table>)`.
+- A tabela tem afinidade com uma única conexão. Para encadear várias operações na mesma conexão e transação, use `with PostgresBackend(...).session():`. A propriedade `backend.in_session` indica se há uma sessão ativa; ao sair do bloco, a sessão faz commit (ou rollback em caso de exceção) e libera a conexão. Chamadas aninhadas de `backend.session()` reutilizam a conexão já fixada.
+- A limpeza é automática pelo PostgreSQL ao encerrar a sessão/conexão (a tabela TEMP é criada com `ON COMMIT PRESERVE ROWS` por padrão; com `session()` ativo ela sobrevive às operações dentro do bloco e desaparece quando a conexão é liberada).
+- Operações destrutivas em tabelas de sessão são seguras contra nomes permanentes homônimos: `drop_table`, `truncate_table`, `Replace`, `DeleteInsert` e `Merge` procuram a tabela apenas no schema temporário da sessão (`pg_temp_*`), nunca em `public` ou em outro schema. Se a tabela temporária não existir, `drop_table` não faz nada, `truncate_table` e `Merge` levantam `ValueError` (`Session temporary table ... does not exist`), e `Replace(truncate=False)` não toca em uma tabela permanente de mesmo nome.
+- Se você escrever em uma tabela de sessão fora de `backend.session()`, o AirSQL emite um warning (`Writing to PostgreSQL session-scoped TEMP table ... outside backend.session(); session TEMP tables require backend.session() to stay visible across operations.`). Sem uma sessão fixa, cada operação pode usar uma conexão diferente e a tabela temporária não estará visível na próxima operação.
+- Uma instância de `PostgresBackend` com `backend.session()` ativo guarda a conexão fixada em `self`; não compartilhe essa instância entre threads simultâneas durante a sessão. Use uma instância por thread/task (ou mantenha o acesso dentro do mesmo bloco de sessão).
+- `backend.truncate_table(tbl)` funciona em tabelas de sessão (trunca apenas a tabela temporária existente; por padrão `restart_identity=True`).
+
+```python
+from airsql import Table, modes
+from airsql.backends.postgres import PostgresBackend
+
+sess = Table(
+    conn_id='postgres_conn',
+    table_name='stage_events',
+    temporary=True,
+    temporary_mode='session',
+)
+
+print(str(sess))  # stage_events
+
+backend = PostgresBackend('postgres_conn')
+assert backend.in_session is False
+with backend.session():
+    assert backend.in_session is True
+    backend.execute_sql_to_table(
+        "SELECT 1 AS id, 'alpha' AS label",
+        sess,
+        modes.Append(),
+    )
+    backend.execute_sql_to_table(
+        "SELECT 2 AS id, 'beta' AS label",
+        sess,
+        modes.Replace(truncate=True),
+    )
+    backend.truncate_table(sess)
+    assert backend.read_scalar('SELECT count(*) FROM stage_events') == 0
+
+# Fora do bloco a conexão foi liberada e o PostgreSQL removeu a tabela TEMP.
+assert backend.in_session is False
+```
+
+Se você chamar uma escrita em tabela de sessão sem `backend.session()`, verá o warning e a tabela será criada em uma conexão temporária:
+
+```python
+backend = PostgresBackend('postgres_conn')
+backend.execute_sql_to_table(
+    "SELECT 1 AS id, 'alpha' AS label",
+    sess,
+    modes.Append(),
+)
+# WARNING ... outside backend.session(); ...
+# A tabela some junto com a conexão efêmera usada por esta chamada.
+```
+
+### Comparativo de trade-offs
+
+| Aspecto | `temporary_mode='schema'` | `temporary_mode='session'` |
+|---|---|---|
+| SQL gerado | `CREATE SCHEMA IF NOT EXISTS <temp_schema>` + `CREATE TABLE <temp_schema>.<table> ...` | `CREATE TEMP TABLE <table> ...` |
+| `str(table)` | `<temp_schema>.<table>` | `<table>` |
+| Criação de schema | Automática pelo AirSQL com `CREATE SCHEMA IF NOT EXISTS` | Não cria schema; o PostgreSQL usa o schema `pg_temp_*` da conexão |
+| Afinidade de sessão | Não exige; usa a conexão normal do hook/pool | Exige a mesma conexão; use `with backend.session():` e consulte `backend.in_session` |
+| Visibilidade entre conexões | Sim (tabela regular no schema, sujeita a privilégios) | Não (visível somente na conexão/sessão que a criou) |
+| Limpeza | Drop automático pelos operadores/decorators do AirSQL ao fim da task quando a tabela foi criada por ela (além de `backend.drop_table` manual); o schema permanece até `DROP SCHEMA ... CASCADE` | Automática pelo PostgreSQL ao encerrar a sessão/conexão; o AirSQL pula o DROP do operador |
+| Fluxos com múltiplas tasks | Funciona entre tasks/conexões com schema e nome estáveis; coordene a limpeza | Não atravessa tasks/conexões diferentes; use dentro de uma mesma task/sessão |
+| Nome permanente homônimo | Resolve para `<temp_schema>.<table>`, separado de `public.<table>` | Resolução restrita a `pg_temp_*`; nunca derruba/trunca a tabela permanente de mesmo nome |
+
+### Migração passo a passo
+
+**Passo 1 — `temporary=True` legado.**
+
+```python
+legacy = Table(
+    conn_id='postgres_conn',
+    table_name='public.stage_orders',
+    temporary=True,
+)
+# str(legacy) == 'public.stage_orders'; nenhum CREATE SCHEMA é feito.
+```
+
+Mantém exatamente o comportamento anterior (os operadores removem ao fim da task apenas tabelas que criaram, preservando tabelas preexistentes); útil enquanto você ainda não definiu um schema dedicado.
+
+**Passo 2 — migre para `temporary=True, temp_schema='tmp_etl'`.**
+
+```python
+schema_tmp = Table(
+    conn_id='postgres_conn',
+    table_name='public.stage_orders',
+    temporary=True,
+    temp_schema='tmp_etl',
+    temporary_mode='schema',
+)
+# str(schema_tmp) == 'tmp_etl.stage_orders'
+```
+
+O AirSQL passa a criar o schema automaticamente e a apontar a tabela para `tmp_etl.stage_orders`. Atualize referências manuais para esse nome (ou use `str(table)` em templates e no SQL). Os operadores continuam removendo ao fim da task as tabelas que criaram; para uso entre várias tasks via backend direto, garanta uma task de limpeza (`backend.drop_table(...)` e, se for o caso, `DROP SCHEMA ... CASCADE`) e evite colisões de nome entre tasks concorrentes.
+
+**Passo 3 — migre para `temporary=True, temporary_mode='session'`.**
+
+```python
+session_tmp = Table(
+    conn_id='postgres_conn',
+    table_name='stage_orders',
+    temporary=True,
+    temporary_mode='session',
+)
+# str(session_tmp) == 'stage_orders'
+```
+
+Nesse passo a tabela passa a viver em `pg_temp_*`, é limpa automaticamente no fim da sessão e não exige schema dedicado. Em troca, todas as operações sobre ela precisam acontecer na mesma conexão/sessão (normalmente dentro da mesma task, com `with backend.session():`). Se o seu fluxo hoje compartilha a tabela temporária entre tasks ou conexões diferentes, permaneça no modo `schema` do Passo 2.
+
+## Contratos de Schema
+
+Um contrato de schema compara o schema de origem (resultado de uma consulta SQL, DataFrame ou arquivos do GCS) com o schema da tabela de destino antes da escrita e decide, de acordo com políticas explícitas, se a operação é compatível, precisa evoluir o destino, deve gerar apenas avisos ou deve falhar com `SchemaContractError`. Funciona em PostgreSQL, BigQuery e no carregamento GCS → PostgreSQL.
+
+Por padrão, `schema_contract=None` preserva o comportamento existente (nenhuma validação de contrato é aplicada; a escrita se comporta como antes). Isso torna a adoção retrocompatível: você opta por um contrato por tabela ou por chamada.
+
+### Onde configurar
+
+- Na própria `Table`, via `Table(..., schema_contract=SchemaContract.strict())`.
+- Por chamada, passando `schema_contract=...` diretamente para `PostgresBackend.execute_sql_to_table` / `PostgresBackend.write_dataframe`, `BigQueryBackend.execute_sql_to_table` / `BigQueryBackend.write_dataframe` e `load_gcs_to_postgres`.
+- No BigQuery, também é possível informar o contrato em `BigQuerySubmitOptions(schema_contract=...)` para os fluxos de submissão durável (`submit_sql_to_table` e `submit_load_dataframe`).
+
+Quando os dois lugares informam um contrato, o argumento explícito da chamada/submissão tem precedência sobre `Table.schema_contract`. Os contratos são avaliados quando a tabela de destino já existe; criar uma tabela nova segue sem diff de destino.
+
+```python
+from airsql import Table
+from airsql.schema import SchemaContract
+
+target = Table(
+    conn_id='postgres_conn',
+    table_name='analytics.orders',
+    schema_contract=SchemaContract.compatible(),
+)
+```
+
+### Políticas do `SchemaContract`
+
+| Campo | Valores | Comportamento |
+|---|---|---|
+| `new_columns` | `fail`, `ignore`, `evolve` | Coluna na origem que não existe no destino: `fail` gera erro (`NEW_COLUMN`); `ignore` gera warning e ignora a coluna na escrita; `evolve` adiciona a coluna ao destino (`ALTER TABLE ... ADD COLUMN` no PostgreSQL / atualização de schema no BigQuery) e registra info. Se o DDL do destino for proibido (por exemplo, em `LoadReaderSafeReplace`), `evolve` vira erro. |
+| `missing_columns` | `fail`, `allow_defaulted`, `allow_nullable`, `ignore` | Coluna do destino ausente na origem: `fail` gera erro para qualquer coluna ausente; `allow_defaulted` aceita apenas colunas com default/geradas como omissão informativa (`OMITTED_DEFAULTED_COLUMN`) e falha nas demais; `allow_nullable` aceita coluna anulável com warning (`MISSING_NULLABLE_COLUMN`), mantém defaulted como info e falha em coluna obrigatória; `ignore` rebaixa erros para warning. |
+| `changed_columns` | `fail`, `safe_cast` | Tipo compatível por cast seguro: `safe_cast` aceita o cast lossless (info `TYPE_SAFE_CAST`) e projeta o valor para o tipo do destino; `fail` transforma até casts seguros em erro. Tipos incompatíveis sempre geram erro (`TYPE_INCOMPATIBLE`). |
+| `nullability` | `strict`, `allow_widening`, `ignore` | `strict`: alargar `NOT NULL` → `NULLABLE` e estreitar `NULLABLE` → `NOT NULL` geram erro; `allow_widening`: alargar é info (`NULLABILITY_WIDENED`) e estreitar é erro (`NULLABILITY_NARROWED`); `ignore`: alargar é info e estreitar é warning. |
+| `precision` | `strict`, `allow_widening`, `ignore` | `strict`: qualquer mudança de precisão/escala/comprimento gera erro; `allow_widening`: alargar é info (`PRECISION_WIDENED`) e reduzir é erro (`PRECISION_NARROWED`); `ignore`: alargar é info e reduzir é warning. |
+
+Campos adicionais:
+
+- `allow_column_reordering` (padrão `True`): se a ordem das colunas comuns diferir do destino, emite info `COLUMN_REORDERED`; com `False`, emite erro. A escrita projeta colunas por nome para tolerar reordenação.
+- `type_overrides: dict[str, str]`: aplica um tipo declarado por coluna ao schema de origem antes de comparar (e ao criar colunas). É útil para arquivos CSV sem tipos explícitos ou para alinhar tipos entre dialetos, por exemplo `{'amount': 'NUMERIC(18,4)', 'updated_at': 'TIMESTAMPTZ'}`.
+- `safe_casts: tuple[tuple[str, str], ...]`: pares `(origem, destino)` aceitos explicitamente como cast seguro além da lista embutida quando `changed_columns='safe_cast'`. Cada token compara com o nome/valor canônico, o tipo bruto ou o tipo parseado no dialeto correspondente — por exemplo `safe_casts=(('timestamptz', 'timestamp'),)`.
+- Presets:
+  - `SchemaContract.compatible()`: padrão compatível — `new_columns='ignore'`, `missing_columns='allow_defaulted'`, `changed_columns='safe_cast'`, `nullability='allow_widening'`, `precision='allow_widening'`, `allow_column_reordering=True`.
+  - `SchemaContract.strict()`: `new_columns='fail'`, `missing_columns='allow_defaulted'`, `changed_columns='fail'`, `nullability='strict'`, `precision='strict'`. Atenção: por padrão o preset estrito ainda aceita colunas omitidas com default como info; para rejeitá-las use `SchemaContract.strict(missing_columns='fail')`.
+  - `SchemaContract.evolve()`: `new_columns='evolve'` com os demais padrões compatíveis.
+  - Todos os presets aceitam sobrescritas via kwargs, por exemplo `SchemaContract.evolve(changed_columns='fail')`.
+
+Casts seguros embutidos (entre tipos canônicos, aplicáveis nos dois dialetos): `INT16` → `INT32`/`INT64`/`FLOAT32`/`FLOAT64`/`DECIMAL`/`BIGDECIMAL`; `INT32` → `INT64`/`FLOAT64`/`DECIMAL`/`BIGDECIMAL`; `INT64` → `DECIMAL`/`BIGDECIMAL`; `FLOAT32` → `FLOAT64`; `DECIMAL` → `BIGDECIMAL`; `DATE` → `TIMESTAMP`; `JSON` → `STRING`. Qualquer outro par exige `safe_casts` explícito ou `type_overrides`.
+
+### Colunas omitidas com default vs. drift destrutivo
+
+O contrato distingue dois casos diferentes quando uma coluna do destino não aparece na origem:
+
+- **`OMITTED_DEFAULTED_COLUMN`** — a coluna do destino tem default (`DEFAULT`), é `BIGSERIAL`/`serial` (com `nextval`), é `GENERATED ... AS IDENTITY` ou é uma coluna gerada. A origem pode omiti-la sem perda: o destino preenche o valor default/gerado, e o `SchemaDiff` registra a coluna em `omitted_defaulted_columns` com severidade info (ou erro se `missing_columns='fail'`). No PostgreSQL, essa detecção vem de `pg_attribute.atthasdef`, `attidentity` e `attgenerated`.
+- **`MISSING_NULLABLE_COLUMN`** — a coluna do destino é anulável, mas não tem default e está ausente na origem. Não há valor default; dependendo da política vira erro/warning.
+- **`MISSING_REQUIRED_COLUMN`** — a coluna do destino é `NOT NULL` sem default e está ausente na origem. Isso é drift destrutivo (perderia dados obrigatórios) e é erro por padrão em todas as políticas, exceto `ignore` (onde vira warning).
+
+### Precisão, escala e fuso horário
+
+Para `DECIMAL`/`BIGDECIMAL`, o contrato compara separadamente os dígitos inteiros (`precision - scale`) e a escala. Exemplos com `NUMERIC`:
+
+- `NUMERIC(10,2)` → `NUMERIC(18,4)`: widening (8 dígitos inteiros/2 decimais → 14/4). Em `precision='allow_widening'` gera info `PRECISION_WIDENED`; em `strict` gera erro.
+- `NUMERIC(10,2)` → `NUMERIC(10,4)`: narrowing (os dígitos inteiros caem de 8 para 6, com risco de overflow na parte inteira), gera `PRECISION_NARROWED` — erro em `strict`/`allow_widening`, warning em `ignore`.
+- `NUMERIC(18,4)` → `NUMERIC(10,2)`: narrowing (14/4 → 8/2), gera `PRECISION_NARROWED`.
+
+A mesma lógica de relação (`equal`/`widened`/`narrowed`) vale para `VARCHAR`/`CHAR` (`max_length`): por exemplo `VARCHAR(50)` → `VARCHAR(100)` é widening e `VARCHAR(100)` → `VARCHAR(50)` é narrowing. Inteiros convertidos para `DECIMAL` também são verificados: `INT32` → `NUMERIC(10,2)` não cabe (8 dígitos inteiros < 10 necessários) e vira erro de precisão.
+
+Sobre fuso horário, o contrato mantém tipos com e sem fuso como canônicos distintos:
+
+- PostgreSQL `TIMESTAMP`/`TIMESTAMP WITHOUT TIME ZONE` → `CanonicalType.TIMESTAMP` (sem fuso); `TIMESTAMPTZ`/`TIMESTAMP WITH TIME ZONE` → `CanonicalType.TIMESTAMPTZ` (com fuso).
+- BigQuery `DATETIME` → `CanonicalType.TIMESTAMP` (sem fuso); BigQuery `TIMESTAMP` → `CanonicalType.TIMESTAMPTZ` (instante UTC com fuso).
+
+Assim, PostgreSQL `TIMESTAMP` ↔ BigQuery `DATETIME` e PostgreSQL `TIMESTAMPTZ` ↔ BigQuery `TIMESTAMP` são compatíveis entre si; trocar entre sem fuso e com fuso é `TYPE_INCOMPATIBLE`, a menos que você defina `changed_columns='safe_cast'` e declare explicitamente `safe_casts=(('timestamptz', 'timestamp'),)` no PostgreSQL ou `safe_casts=(('TIMESTAMP', 'DATETIME'),)` no BigQuery (ou use `type_overrides`). Nesse caso a conversão é responsabilidade sua; o AirSQL não inventa uma regra de fuso. Pares explícitos em `safe_casts` só têm efeito com `changed_columns='safe_cast'` (com `changed_columns='fail'` continuam sendo erro), e casts embutidos sensíveis a precisão (`INT` → `DECIMAL` e `DECIMAL` → `BIGDECIMAL`) continuam verificando limites a menos que `precision='ignore'`.
+
+`DATE` → `TIMESTAMP` é um cast seguro embutido (info `TYPE_SAFE_CAST` em `changed_columns='safe_cast'`) e a escrita projeta `CAST` para o tipo do destino.
+
+### BigQuery: evolução por modo de escrita
+
+Com `new_columns='evolve'` no BigQuery, a forma de aplicar novas colunas depende do modo:
+
+- `Append`: usa `schema_update_options=[ALLOW_FIELD_ADDITION]` nos jobs de carga/consulta para permitir que o novo campo seja adicionado ao schema do destino durante o append.
+- `Replace(truncate=True)`: usa `WRITE_TRUNCATE`, que substitui o schema do destino pelo schema da nova origem/carga — não usa `ALLOW_FIELD_ADDITION`.
+- `Merge` e `DeleteInsert`: quando compatíveis e com evolução, adicionam as novas colunas via `update_table` no cliente BigQuery, com campos anuláveis (`for_evolution=True` → modo `NULLABLE`). Se o cliente não expuser `update_table`, a evolução falha com `RuntimeError`.
+
+Em todos os casos, cast seguro é aplicado projetando a coluna com `CAST` para o tipo do destino antes da escrita.
+
+### Restrição sem DDL em `LoadReaderSafeReplace`
+
+O carregamento GCS → PostgreSQL com `LoadReaderSafeReplace` (ou `replace_mode='reader_safe'` no operador) é um fluxo sem DDL no destino: `create_if_missing`, `create_if_empty` e `evolve_schema` são rejeitados de antemão. Com contrato de schema, a avaliação roda com `allow_target_ddl=False`: se `new_columns='evolve'` encontrar uma coluna nova na origem, o resultado é erro `NEW_COLUMN` ("requires adding to target, but target DDL is forbidden") — inclusive em `dry_run=True`, antes de qualquer escrita ou troca de snapshot. Ou seja, a requisição é rejeitada com segurança antes de tocar o destino.
+
+### Dry-run e relatório de diff
+
+Com `dry_run=True` e um contrato, você inspeciona o diff sem mutações:
+
+- PostgreSQL SQL: executa em transação somente leitura (`SET LOCAL TRANSACTION READ ONLY`; ou savepoint revertido quando a tabela é de sessão e `backend.in_session` está ativo), usando `EXPLAIN` e sondagem de schema; DataFrame: infere o schema da entrada aplicando `timestamp_column` automático e `type_overrides`, sem criar/alterar tabela.
+- BigQuery: usa job de consulta em modo dry-run (ou inferência do DataFrame) aplicando `timestamp_column` automático; não executa DDL nem escrita.
+- `load_gcs_to_postgres`: abre transação somente leitura, verifica a existência do destino e compara o schema dos arquivos com o destino.
+
+O retorno é um `OperationSummary` com `dry_run=True`, `validation_errors` e `validation_warnings` preenchidos a partir de `SchemaDiff.errors` e `SchemaDiff.warnings` (os warnings incluem mensagens de severidade `warning` e `info`, formatadas como `coluna: mensagem`). Nenhuma mutação, criação de coluna ou escrita acontece no dry-run.
+
+Em uma escrita real (`dry_run=False`), se o diff tiver erros (`not diff.is_compatible`), a operação lança `SchemaContractError` (subclasse de `ValueError`) com os atributos `.diff` (`SchemaDiff`) e `.target` e a lista de erros na mensagem. A validação acontece antes de qualquer mutação destrutiva — truncar, deletar, substituir tabela ou adicionar colunas — e a transação é revertida em erro; assim, o destino permanece intacto em `Append`, `Replace(truncate=True)`, `Replace(truncate=False)`, `DeleteInsert`, `Merge` e nas estratégias do loader `LoadReplace`, `LoadReaderSafeReplace`, `LoadUpsert` e `LoadDeleteInsert`.
+
+`SchemaDiff` expõe `changes`, `errors`, `warnings`, `is_compatible`, `format_report()`, `to_dict()`, `matched_columns`, `columns_to_add`, `ignored_source_columns`, `omitted_defaulted_columns`, `cast_columns` e `reordered`.
+
+> **Nota (PostgreSQL + DataFrame + `Replace(truncate=False)`):** nesse caminho a tabela existente é removida e recriada a partir dos dtypes do pandas (bool → `BOOLEAN`, inteiro → `BIGINT`, float → `DOUBLE PRECISION`, datetime com fuso → `TIMESTAMPTZ` sem fuso → `TIMESTAMP`, demais → `TEXT`) mais `type_overrides` do contrato. Isso difere do caminho SQL, no qual a tabela existente mantém seu DDL e a escrita projeta `CAST` das colunas para o tipo do destino.
+
+### Exemplos
+
+**PostgreSQL — contrato estrito e override por chamada:**
+
+```python
+from airsql import Table, modes
+from airsql.backends.postgres import PostgresBackend
+from airsql.schema import SchemaContract, SchemaContractError
+
+target = Table(
+    conn_id='postgres_conn',
+    table_name='analytics.orders',
+    schema_contract=SchemaContract.strict(),
+)
+backend = PostgresBackend('postgres_conn')
+
+try:
+    backend.execute_sql_to_table(
+        'SELECT id, amount, created_at FROM staging.orders',
+        target,
+        modes.Append(),
+    )
+except SchemaContractError as exc:
+    print(exc.target)
+    print(exc.diff.format_report())
+
+# Override do contrato apenas nesta chamada:
+backend.execute_sql_to_table(
+    'SELECT id, amount, created_at, source FROM staging.orders',
+    target,
+    modes.Append(),
+    schema_contract=SchemaContract.compatible(),
+)
+```
+
+**PostgreSQL — dry-run com `validation_errors`/`validation_warnings` e `evolve`:**
+
+```python
+summary = backend.execute_sql_to_table(
+    'SELECT id, amount, event_ts FROM staging.orders',
+    target,
+    modes.Append(),
+    dry_run=True,
+    schema_contract=SchemaContract.evolve(precision='strict'),
+)
+
+assert summary.dry_run is True
+print(summary.validation_errors)
+print(summary.validation_warnings)
+# Nada foi criado, alterado ou escrito neste bloco.
+```
+
+**PostgreSQL — DataFrame com `timestamp_column` automático:**
+
+```python
+summary = backend.write_dataframe(
+    df,
+    target,
+    modes.Append(),
+    dry_run=True,
+    timestamp_column='updated_at',
+    schema_contract=SchemaContract.evolve(),
+)
+print(summary.validation_errors, summary.validation_warnings)
+```
+
+**BigQuery — evolve no Append, contrato estrito e dry-run:**
+
+```python
+from airsql import Table, modes
+from airsql.backends.bigquery import BigQueryBackend, BigQuerySubmitOptions
+from airsql.schema import SchemaContract
+
+bq_target = Table(
+    conn_id='bigquery_conn',
+    table_name='analytics.orders',
+    project='my-gcp-project',
+    location='US',
+    schema_contract=SchemaContract.evolve(),
+)
+bq = BigQueryBackend('bigquery_conn', location='US')
+
+# Append com new_columns='evolve' usa ALLOW_FIELD_ADDITION nos jobs.
+bq.execute_sql_to_table(
+    'SELECT id, amount, event_ts FROM staging.orders',
+    bq_target,
+    modes.Append(),
+)
+
+# Fluxo durável com contrato explícito nas opções:
+handle, job = bq.submit_sql_to_table(
+    'SELECT id, amount, event_ts FROM staging.orders',
+    bq_target,
+    modes.Append(),
+    options=BigQuerySubmitOptions(schema_contract=SchemaContract.strict()),
+)
+
+# Dry-run de DataFrame com timestamp automático:
+summary = bq.write_dataframe(
+    df,
+    bq_target,
+    modes.Append(),
+    dry_run=True,
+    timestamp_column='loaded_at',
+    schema_contract=SchemaContract.strict(),
+)
+print(summary.validation_errors, summary.validation_warnings)
+```
+
+**GCS → PostgreSQL (`load_gcs_to_postgres`) — strict/evolve e inspeção dry-run:**
+
+```python
+from airsql import modes
+from airsql.schema import SchemaContract, SchemaContractError
+from airsql.transfers.gcs_postgres import load_gcs_to_postgres
+
+# Carga strict: exibe avisos de validação em caso de sucesso ou lança
+# SchemaContractError antes do COPY em caso de drift.
+strict_summary = load_gcs_to_postgres(
+    'postgres_conn',
+    'google_cloud_default',
+    'analytics.orders',
+    'my-bucket',
+    'orders/*.parquet',
+    modes.LoadAppend(),
+    modes.RequireExisting(),
+    schema_contract=SchemaContract.strict(),
+)
+print(strict_summary.validation_warnings)
+
+# Inspeção sem mutações: o summary informa erros/avisos do contrato.
+summary = load_gcs_to_postgres(
+    'postgres_conn',
+    'google_cloud_default',
+    'analytics.orders',
+    'my-bucket',
+    'orders/*.parquet',
+    modes.LoadAppend(),
+    modes.RequireExisting(),
+    dry_run=True,
+    schema_contract=SchemaContract.strict(),
+)
+print(summary.validation_errors, summary.validation_warnings)
+
+# Evolução de schema em carga normal:
+load_gcs_to_postgres(
+    'postgres_conn',
+    'google_cloud_default',
+    'analytics.orders',
+    'my-bucket',
+    'orders/*.parquet',
+    modes.LoadAppend(),
+    modes.RequireExisting(),
+    schema_contract=SchemaContract.evolve(),
+)
+
+# LoadReaderSafeReplace: DDL é proibido no destino, então evolve é rejeitado
+# antes de tocar a tabela (inclusive no dry_run).
+try:
+    load_gcs_to_postgres(
+        'postgres_conn',
+        'google_cloud_default',
+        'analytics.orders',
+        'my-bucket',
+        'orders/*.parquet',
+        modes.LoadReaderSafeReplace(),
+        modes.RequireExisting(),
+        schema_contract=SchemaContract.evolve(),
+    )
+except SchemaContractError as exc:
+    print(exc.diff.errors)
+```
 
 ## Arquivos e Templates
 

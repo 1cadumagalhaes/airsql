@@ -23,6 +23,14 @@ from typing import IO, TYPE_CHECKING, Any, assert_never, cast
 from airsql import modes
 from airsql._extras import optional_exception_types, require_module
 from airsql.enums import PostgresExportFormat
+from airsql.schema import (
+    SchemaContractError,
+    SchemaSpec,
+    column_spec_to_postgres_ddl,
+    evaluate_schema_contract,
+    schema_from_arrow,
+    schema_from_postgres_columns,
+)
 from airsql.transfers import _common as cmn
 
 if TYPE_CHECKING:
@@ -35,6 +43,8 @@ if TYPE_CHECKING:
     from airflow.providers.postgres.hooks.postgres import PostgresHook
     from psycopg import Copy, Cursor, sql
     from psycopg.sql import Identifier
+
+    from airsql.schema import SchemaContract, SchemaDiff
 
     type _Cur = Cursor[Any]
     type _Map = Mapping[str, str]
@@ -1492,6 +1502,384 @@ def _rows_summary(
     return _sm(op, fmt, t0, rows, nb, mb)
 
 
+@dataclass(frozen=True, slots=True)
+class _ContractEnv:
+    op: str
+    fmt: str
+    t0: float
+    mb: float | None
+    s: str
+    t: str
+    eff_src: Mapping[str, str] | None
+    overrides: Mapping[str, str]
+    contract: SchemaContract
+    source_schema: Mapping[str, str] | None
+
+
+def _table_exists(cur: _Cur, s: str, t: str) -> bool:
+    q: LiteralString = 'SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema=%s AND table_name=%s)'
+    cur.execute(q, (s, t))
+    return bool((row := cur.fetchone()) and row[0])
+
+
+def _fetch_pg_cols(cur: _Cur, s: str, t: str) -> dict[str, str]:
+    qc: LiteralString = 'SELECT column_name, udt_name FROM information_schema.columns WHERE table_schema=%s AND table_name=%s ORDER BY ordinal_position'
+    cur.execute(qc, (s, t))
+    return {str(r[0]): str(r[1]) for r in cur.fetchall()}
+
+
+def _fetch_pg_schema_spec(cur: _Cur, s: str, t: str) -> SchemaSpec:
+    q: LiteralString = (
+        'SELECT a.attname, format_type(a.atttypid, a.atttypmod), '
+        'NOT a.attnotnull, '
+        "(a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> ''), "
+        'pg_get_expr(d.adbin, d.adrelid) '
+        'FROM pg_attribute a '
+        'JOIN pg_class c ON c.oid = a.attrelid '
+        'JOIN pg_namespace n ON n.oid = c.relnamespace '
+        'LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum '
+        'WHERE n.nspname = %s AND c.relname = %s '
+        'AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum'
+    )
+    cur.execute(q, (s, t))
+    rows = cur.fetchall()
+    if not rows:
+        qf: LiteralString = 'SELECT column_name, udt_name FROM information_schema.columns WHERE table_schema=%s AND table_name=%s ORDER BY ordinal_position'
+        cur.execute(qf, (s, t))
+        rows = cur.fetchall()
+    if not rows:
+        return SchemaSpec(columns=(), dialect='postgres')
+    return schema_from_postgres_columns(rows)
+
+
+def _source_arrow_spec(
+    inc: pa.Schema,
+    fmt: str,
+    eff_src_schema: Mapping[str, str] | None,
+    overrides: Mapping[str, str],
+) -> SchemaSpec:
+    return schema_from_arrow(
+        inc,
+        source_schema=eff_src_schema,
+        type_overrides=overrides or None,
+        csv_untyped=(fmt == 'csv'),
+    )
+
+
+def _merged_type_overrides(tc: _TC, contract: SchemaContract) -> dict[str, str]:
+    base = dict(tc.type_overrides) if isinstance(tc, modes.CreateTable) else {}
+    return {**base, **contract.type_overrides}
+
+
+def _create_table_with_overrides(
+    tc: modes.CreateTable, overrides: Mapping[str, str]
+) -> modes.CreateTable:
+    return modes.CreateTable(
+        create_if_empty=tc.create_if_empty,
+        type_overrides=overrides,
+        source_schema=tc.source_schema,
+        primary_key=tc.primary_key,
+        evolve_schema=tc.evolve_schema,
+    )
+
+
+def _empty_effective_inc(
+    inc: pa.Schema, fmt: str, source_schema: Mapping[str, str] | None
+) -> pa.Schema:
+    if len(inc) == 0 and fmt == 'jsonl' and source_schema:
+        return _with_source_columns(inc, source_schema)
+    return inc
+
+
+def _contract_diff(
+    cur: _Cur,
+    env: _ContractEnv,
+    src_spec: SchemaSpec,
+    *,
+    allow_ddl: bool,
+) -> SchemaDiff:
+    tgt_spec = _fetch_pg_schema_spec(cur, env.s, env.t)
+    return evaluate_schema_contract(
+        src_spec, tgt_spec, env.contract, allow_target_ddl=allow_ddl
+    )
+
+
+def _contract_evolve_columns(
+    cur: _Cur,
+    tgt: Identifier,
+    diff: SchemaDiff,
+    overrides: Mapping[str, str],
+) -> None:
+    for col in diff.columns_to_add:
+        ddl = column_spec_to_postgres_ddl(col, type_overrides=overrides)
+        _exec(
+            cur,
+            'ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} {}',
+            tgt,
+            _pg_sql().Identifier(col.name),
+            _RW(ddl),
+        )
+
+
+def _dry_summary(
+    env: _ContractEnv,
+    errors: tuple[str, ...] = (),
+    warnings: tuple[str, ...] = (),
+) -> _Sum:
+    return modes.OperationSummary(
+        env.op,
+        0,
+        0,
+        0,
+        time.monotonic() - env.t0,
+        env.mb,
+        env.fmt,
+        errors,
+        warnings,
+        dry_run=True,
+    )
+
+
+def _contract_dry_run(
+    pg: PostgresHook,
+    env: _ContractEnv,
+    inc: pa.Schema,
+    has_rows: bool,
+    strategy: _Strat,
+) -> _Sum:
+    conn = pg.get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute('SET LOCAL transaction_read_only = on')
+            if not _table_exists(cur, env.s, env.t):
+                return _dry_summary(env)
+            eff_inc = (
+                inc
+                if has_rows
+                else _empty_effective_inc(inc, env.fmt, env.source_schema)
+            )
+            src_spec = _source_arrow_spec(eff_inc, env.fmt, env.eff_src, env.overrides)
+            diff = _contract_diff(
+                cur,
+                env,
+                src_spec,
+                allow_ddl=not isinstance(strategy, modes.LoadReaderSafeReplace),
+            )
+            return _dry_summary(env, diff.errors, diff.warnings)
+    finally:
+        rollback = getattr(conn, 'rollback', None)
+        if callable(rollback):
+            rollback()
+        close = getattr(conn, 'close', None)
+        if callable(close):
+            close()
+
+
+def _contract_prepare(
+    cur: _Cur,
+    ld: _Load,
+    env: _ContractEnv,
+    inc: pa.Schema,
+    *,
+    exists: bool,
+) -> tuple[dict[str, str], list[str], tuple[str, ...]]:
+    if not exists:
+        if not isinstance(ld.tc, modes.CreateTable):
+            raise ValueError(f'Table {ld.s}.{ld.t} missing.')
+        _create_tbl(ld, inc, _create_table_with_overrides(ld.tc, env.overrides))
+        cols = _fetch_pg_cols(cur, ld.s, ld.t)
+        return cols, [n for n in inc.names if n in cols], ()
+    src_spec = _source_arrow_spec(inc, env.fmt, env.eff_src, env.overrides)
+    diff = _contract_diff(
+        cur,
+        env,
+        src_spec,
+        allow_ddl=not isinstance(ld.st, modes.LoadReaderSafeReplace),
+    )
+    if not diff.is_compatible:
+        raise SchemaContractError(diff, f'{ld.s}.{ld.t}')
+    _contract_evolve_columns(cur, ld.tgt, diff, env.overrides)
+    full_pg_cols = _fetch_pg_cols(cur, ld.s, ld.t)
+    if isinstance(ld.st, modes.LoadUpsert) and '_airsql_seq' in full_pg_cols:
+        raise ValueError('Target table cannot contain reserved column _airsql_seq')
+    dcols = [*diff.matched_columns, *(c.name for c in diff.columns_to_add)]
+    allowed = set(dcols)
+    pg_cols = {k: v for k, v in full_pg_cols.items() if k in allowed}
+    return pg_cols, dcols, diff.warnings
+
+
+def _contract_handle_empty(
+    ld: _Load, env: _ContractEnv, inc: pa.Schema
+) -> tuple[str, ...]:
+    st = ld.st
+    if isinstance(st, modes.LoadReaderSafeReplace):
+        if not _table_exists(ld.cur, ld.s, ld.t):
+            raise ValueError(f'Table {ld.s}.{ld.t} missing.')
+        eff_inc = _empty_effective_inc(inc, env.fmt, env.source_schema)
+        src_spec = _source_arrow_spec(eff_inc, env.fmt, env.eff_src, env.overrides)
+        diff = _contract_diff(ld.cur, env, src_spec, allow_ddl=False)
+        if not diff.is_compatible:
+            raise SchemaContractError(diff, f'{ld.s}.{ld.t}')
+        _load_empty_snapshot(ld, inc, st, env.fmt, env.source_schema)
+        return diff.warnings
+    if isinstance(ld.tc, modes.CreateTable) and ld.tc.create_if_empty:
+        if not _table_exists(ld.cur, ld.s, ld.t):
+            _create_tbl(ld, inc, _create_table_with_overrides(ld.tc, env.overrides))
+        if ld.grant:
+            _exec(ld.cur, 'GRANT ALL PRIVILEGES ON {} TO PUBLIC', ld.tgt)
+    return ()
+
+
+def _contract_load_rows(
+    ld: _Load,
+    inc: pa.Schema,
+    non_empty: list[tuple[str, pa.Schema]],
+    gcs: GCSHook,
+    bucket_name: str,
+    fmt: str,
+    batch_size: int,
+    dcols: _Seq,
+    pg_cols: _Map,
+) -> tuple[int, int, int]:
+    st = ld.st
+    _validate_shards(inc, non_empty, pg_cols, st, ld.s, ld.t)
+    if isinstance(st, modes.LoadReaderSafeReplace):
+        _acquire_snapshot_writer_lock(ld.cur, ld.s, ld.t, st)
+        dest = _prepare_snap_dest(ld, dcols)
+    else:
+        dest = _prepare_dest(ld, pg_cols)
+    rows, nb = 0, 0
+    for obj, _ in non_empty:
+        _, r, b = _stream_obj(
+            ld.cur,
+            dest,
+            (gcs, bucket_name, obj, fmt, False),
+            pg_cols,
+            batch_size,
+            target_schema=inc,
+        )
+        rows, nb = rows + r, nb + b
+    if rows == 0 and isinstance(st, _DESTRUCTIVE_STRATEGIES):
+        raise ValueError(
+            'Preflight detected data rows, but 0 rows were copied; '
+            'aborting destructive load'
+        )
+    if isinstance(st, modes.LoadReaderSafeReplace):
+        inserted = _snapshot_replace_swap(ld, dest, dcols, rows)
+        if ld.grant:
+            _exec(ld.cur, 'GRANT ALL PRIVILEGES ON {} TO PUBLIC', ld.tgt)
+        return rows, inserted, nb
+    _finalize(ld, dest, pg_cols, dcols)
+    return rows, rows, nb
+
+
+def _contract_rows_summary(
+    st: _Strat,
+    env: _ContractEnv,
+    rows: int,
+    inserted: int,
+    nb: int,
+    warnings: tuple[str, ...],
+) -> _Sum:
+    skipped = (
+        max(0, rows - inserted) if isinstance(st, modes.LoadReaderSafeReplace) else 0
+    )
+    loaded = inserted if isinstance(st, modes.LoadReaderSafeReplace) else rows
+    return modes.OperationSummary(
+        env.op,
+        rows,
+        loaded,
+        skipped,
+        time.monotonic() - env.t0,
+        env.mb,
+        env.fmt,
+        (),
+        warnings,
+        bytes_processed=nb,
+    )
+
+
+def _load_contract(
+    pg_hook: PostgresHook | str,
+    gcs_hook: GCSHook | str,
+    target_table: str,
+    bucket_name: str,
+    object_name: str | _Seq,
+    strategy: _Strat,
+    table_creation: _TC,
+    batch_size: int,
+    grant_table_privileges: bool,
+    lock_timeout: int | str | None,
+    statement_timeout: int | str | None,
+    dry_run: bool,
+    log: cmn.LoggerLike | None,
+    source_schema: _Map | None,
+    contract: SchemaContract,
+) -> _Sum:
+    lg: cmn.LoggerLike = log or _logger
+    t0, op, fmt = (
+        time.monotonic(),
+        _OP[type(strategy)],
+        _detect_load_format(object_name),
+    )
+    pg, gcs = _hooks(pg_hook, gcs_hook)
+    objs = (
+        cmn.resolve_gcs_objects(gcs, bucket_name, object_name)
+        if isinstance(object_name, str)
+        else list(object_name)
+    )
+    s, t = cmn.parse_pg_table(target_table)
+    tgt = cmn.quote_pg_table(s, t)
+    inc, has_rows, non_empty = _inspect_shards(gcs, bucket_name, objs, fmt, batch_size)
+    tc_src = (
+        table_creation.source_schema
+        if isinstance(table_creation, modes.CreateTable)
+        else None
+    )
+    if tc_src:
+        inc = _with_source_columns(inc, tc_src)
+    env = _ContractEnv(
+        op=op,
+        fmt=fmt,
+        t0=t0,
+        mb=cmn.get_total_gcs_size_mb(gcs, bucket_name, objs),
+        s=s,
+        t=t,
+        eff_src=source_schema or tc_src,
+        overrides=_merged_type_overrides(table_creation, contract),
+        contract=contract,
+        source_schema=source_schema,
+    )
+    if dry_run:
+        return _contract_dry_run(pg, env, inc, has_rows, strategy)
+    with pg.get_conn() as conn, conn.cursor() as cur:
+        _timeouts(cur, lock_timeout, statement_timeout)
+        ld = _Load(
+            cur,
+            s,
+            t,
+            tgt,
+            strategy,
+            table_creation,
+            lock_timeout,
+            grant_table_privileges,
+        )
+        if not has_rows:
+            warnings = _contract_handle_empty(ld, env, inc)
+            lg.info('Source GCS objects are empty; 0 rows loaded.')
+            return modes.OperationSummary(
+                op, 0, 0, 0, time.monotonic() - t0, env.mb, fmt, (), warnings
+            )
+        exists = _table_exists(cur, s, t)
+        pg_cols, dcols, warnings = _contract_prepare(cur, ld, env, inc, exists=exists)
+        rows, inserted, nb = _contract_load_rows(
+            ld, inc, non_empty, gcs, bucket_name, fmt, batch_size, dcols, pg_cols
+        )
+    summary = _contract_rows_summary(strategy, env, rows, inserted, nb, warnings)
+    lg.info(summary.to_log_summary())
+    return summary
+
+
 def load_gcs_to_postgres(
     pg_hook: PostgresHook | str,
     gcs_hook: GCSHook | str,
@@ -1507,6 +1895,8 @@ def load_gcs_to_postgres(
     dry_run: bool = False,
     log: cmn.LoggerLike | None = None,
     source_schema: _Map | None = None,
+    *,
+    schema_contract: SchemaContract | None = None,
 ) -> _Sum:
     """Stream Parquet, CSV, or JSONL files from GCS into PostgreSQL via COPY."""
     if isinstance(strategy, modes.LoadReaderSafeReplace) and isinstance(
@@ -1514,6 +1904,24 @@ def load_gcs_to_postgres(
     ):
         raise ValueError(  # noqa: TRY004
             'LoadReaderSafeReplace does not allow target DDL (CreateTable)'
+        )
+    if schema_contract is not None:
+        return _load_contract(
+            pg_hook,
+            gcs_hook,
+            target_table,
+            bucket_name,
+            object_name,
+            strategy,
+            table_creation,
+            batch_size,
+            grant_table_privileges,
+            lock_timeout,
+            statement_timeout,
+            dry_run,
+            log,
+            source_schema,
+            schema_contract,
         )
     lg: cmn.LoggerLike = log or _logger
     t0, op, fmt = (
