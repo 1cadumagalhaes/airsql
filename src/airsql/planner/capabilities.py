@@ -1157,3 +1157,402 @@ def resolve_remote_facts(
         resolver=resolver,
         module_checker=module_checker,
     )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RouteCostProfile:
+    """Static cost, capability, and sizing profile for one transfer route."""
+
+    route: TransferRouteKind
+    source_engine: EngineKind
+    target_engine: EngineKind
+    requires_staging_bucket: bool = False
+    supports_parallel_read: bool = False
+    supports_parallel_write: bool = False
+    supports_predicate_pushdown: bool = False
+    supports_column_pruning: bool = False
+    supports_snapshot_time: bool = False
+    recommended_min_bytes: int = 0
+    recommended_max_bytes: int | None = None
+    recommended_max_rows: int | None = None
+    relative_setup_cost: float = 1.0
+    relative_per_gb_cost: float = 1.0
+    required_modules: tuple[str, ...] = ()
+    optional_accelerators: tuple[str, ...] = ()
+    required_permissions: tuple[str, ...] = ()
+    supported_copy_formats: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'route', TransferRouteKind(self.route))
+        object.__setattr__(self, 'source_engine', EngineKind(self.source_engine))
+        object.__setattr__(self, 'target_engine', EngineKind(self.target_engine))
+
+    def fits_size(
+        self,
+        *,
+        estimated_bytes: int | None = None,
+        estimated_rows: int | None = None,
+    ) -> bool:
+        """Return True when estimates fit the route's recommended bounds."""
+        if estimated_bytes is not None and (
+            estimated_bytes < self.recommended_min_bytes
+            or (
+                self.recommended_max_bytes is not None
+                and estimated_bytes > self.recommended_max_bytes
+            )
+        ):
+            return False
+        exceeds_rows = (
+            estimated_rows is not None
+            and self.recommended_max_rows is not None
+            and estimated_rows > self.recommended_max_rows
+        )
+        return not exceeds_rows
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe, deterministic dictionary representation."""
+        return {
+            'route': self.route.value,
+            'source_engine': self.source_engine.value,
+            'target_engine': self.target_engine.value,
+            'requires_staging_bucket': self.requires_staging_bucket,
+            'supports_parallel_read': self.supports_parallel_read,
+            'supports_parallel_write': self.supports_parallel_write,
+            'supports_predicate_pushdown': self.supports_predicate_pushdown,
+            'supports_column_pruning': self.supports_column_pruning,
+            'supports_snapshot_time': self.supports_snapshot_time,
+            'recommended_min_bytes': self.recommended_min_bytes,
+            'recommended_max_bytes': self.recommended_max_bytes,
+            'recommended_max_rows': self.recommended_max_rows,
+            'relative_setup_cost': self.relative_setup_cost,
+            'relative_per_gb_cost': self.relative_per_gb_cost,
+            'required_modules': list(self.required_modules),
+            'optional_accelerators': list(self.optional_accelerators),
+            'required_permissions': list(self.required_permissions),
+            'supported_copy_formats': list(self.supported_copy_formats),
+            'notes': list(self.notes),
+        }
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DirectArrowReadiness:
+    """Assessment of direct Arrow stream readiness for a transfer pair."""
+
+    eligible: bool
+    profile: RouteCostProfile | None
+    storage_read_available: CapabilityState
+    adbc_available: CapabilityState
+    within_recommended_size: bool
+    recommended_route: TransferRouteKind
+    reasons: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            'storage_read_available',
+            CapabilityState(self.storage_read_available),
+        )
+        object.__setattr__(self, 'adbc_available', CapabilityState(self.adbc_available))
+        object.__setattr__(
+            self, 'recommended_route', TransferRouteKind(self.recommended_route)
+        )
+        object.__setattr__(self, 'reasons', tuple(self.reasons))
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe, deterministic dictionary representation."""
+        return {
+            'eligible': self.eligible,
+            'recommended_route': self.recommended_route.value,
+            'profile': None if self.profile is None else self.profile.to_dict(),
+            'storage_read_available': self.storage_read_available.value,
+            'adbc_available': self.adbc_available.value,
+            'within_recommended_size': self.within_recommended_size,
+            'reasons': list(self.reasons),
+        }
+
+
+def _direct_arrow_profile(target_engine: EngineKind) -> RouteCostProfile:
+    return RouteCostProfile(
+        route=TransferRouteKind.DIRECT_ARROW_STREAM,
+        source_engine=EngineKind.BIGQUERY,
+        target_engine=target_engine,
+        requires_staging_bucket=False,
+        supports_parallel_read=True,
+        supports_parallel_write=True,
+        supports_predicate_pushdown=True,
+        supports_column_pruning=True,
+        supports_snapshot_time=True,
+        recommended_min_bytes=0,
+        recommended_max_bytes=2 * 1024**3,
+        required_modules=(
+            'google.cloud.bigquery_storage',
+            'pyarrow',
+            'psycopg',
+        ),
+        optional_accelerators=('adbc_driver_postgresql',),
+        required_permissions=('bigquery.readSessionUser',),
+        supported_copy_formats=('csv', 'binary', 'adbc'),
+    )
+
+
+def _staged_object_profile(target_engine: EngineKind) -> RouteCostProfile:
+    return RouteCostProfile(
+        route=TransferRouteKind.STAGED_OBJECT_STORAGE,
+        source_engine=EngineKind.BIGQUERY,
+        target_engine=target_engine,
+        requires_staging_bucket=True,
+        supports_parallel_read=True,
+        supports_parallel_write=False,
+        recommended_min_bytes=256 * 1024**2,
+        required_modules=(
+            'google.cloud.bigquery',
+            'google.cloud.storage',
+            'pyarrow',
+            'psycopg',
+        ),
+    )
+
+
+TRANSFER_ROUTE_PROFILES: tuple[RouteCostProfile, ...] = (
+    _direct_arrow_profile(EngineKind.POSTGRES),
+    _staged_object_profile(EngineKind.POSTGRES),
+    _direct_arrow_profile(EngineKind.ALLOYDB),
+    _staged_object_profile(EngineKind.ALLOYDB),
+)
+
+
+def _coerce_engine_kind(engine: EngineKind | str) -> EngineKind:
+    if isinstance(engine, EngineKind):
+        return engine
+    return EngineKind(str(engine).strip().lower())
+
+
+def _coerce_route_kind(
+    route: TransferRouteKind | str | None,
+) -> TransferRouteKind | None:
+    if route is None or isinstance(route, TransferRouteKind):
+        return route
+    return TransferRouteKind(str(route).strip().lower())
+
+
+def get_transfer_route_profiles(
+    source_engine: EngineKind | str,
+    target_engine: EngineKind | str,
+    *,
+    route: TransferRouteKind | str | None = None,
+) -> tuple[RouteCostProfile, ...]:
+    """Return route cost profiles matching an engine pair and optional route."""
+    source = _coerce_engine_kind(source_engine)
+    target = _coerce_engine_kind(target_engine)
+    route_kind = _coerce_route_kind(route)
+    return tuple(
+        profile
+        for profile in TRANSFER_ROUTE_PROFILES
+        if profile.source_engine is source
+        and profile.target_engine is target
+        and (route_kind is None or profile.route is route_kind)
+    )
+
+
+def _first_direct_profile(
+    source: EngineKind,
+    target: EngineKind,
+) -> RouteCostProfile | None:
+    profiles = get_transfer_route_profiles(
+        source, target, route=TransferRouteKind.DIRECT_ARROW_STREAM
+    )
+    return profiles[0] if profiles else None
+
+
+def _missing_required_modules(
+    profile: RouteCostProfile | None,
+    checker: Callable[[str], bool],
+) -> tuple[str, ...]:
+    if profile is None:
+        return ()
+    return tuple(module for module in profile.required_modules if not checker(module))
+
+
+def _storage_read_state(
+    feature_state: CapabilityState,
+    checker: Callable[[str], bool],
+) -> CapabilityState:
+    missing_storage = tuple(
+        module
+        for module in ('google.cloud.bigquery_storage', 'pyarrow')
+        if not checker(module)
+    )
+    if feature_state.is_unsupported or missing_storage:
+        return CapabilityState.UNSUPPORTED
+    if feature_state.is_supported:
+        return CapabilityState.SUPPORTED
+    return CapabilityState.UNKNOWN
+
+
+def _direct_arrow_eligible(
+    profile: RouteCostProfile | None,
+    source_state: CapabilityState,
+    target_state: CapabilityState,
+    missing_modules: tuple[str, ...],
+    *,
+    within_recommended_size: bool,
+    target_read_only: bool,
+) -> bool:
+    return all((
+        profile is not None,
+        source_state.is_supported,
+        target_state.is_supported,
+        not missing_modules,
+        not target_read_only,
+        within_recommended_size,
+    ))
+
+
+def _size_outside_reason(
+    profile: RouteCostProfile,
+    *,
+    estimated_bytes: int | None,
+    estimated_rows: int | None,
+) -> str:
+    parts: list[str] = []
+    bytes_out_of_bounds = estimated_bytes is not None and (
+        estimated_bytes < profile.recommended_min_bytes
+        or (
+            profile.recommended_max_bytes is not None
+            and estimated_bytes > profile.recommended_max_bytes
+        )
+    )
+    if bytes_out_of_bounds:
+        parts.append(
+            f'estimated_bytes={estimated_bytes} outside '
+            f'[{profile.recommended_min_bytes}, {profile.recommended_max_bytes}]'
+        )
+    rows_out_of_bounds = (
+        estimated_rows is not None
+        and profile.recommended_max_rows is not None
+        and estimated_rows > profile.recommended_max_rows
+    )
+    if rows_out_of_bounds:
+        parts.append(
+            f'estimated_rows={estimated_rows} exceeds {profile.recommended_max_rows}'
+        )
+    return 'Estimated transfer size is outside direct Arrow bounds: ' + '; '.join(parts)
+
+
+def describe_direct_arrow_readiness(
+    source: EffectiveCapabilities,
+    target: EffectiveCapabilities,
+    *,
+    estimated_bytes: int | None = None,
+    estimated_rows: int | None = None,
+    module_checker: Callable[[str], bool] | None = None,
+) -> DirectArrowReadiness:
+    """Describe whether direct Arrow streaming is ready for a pair."""
+    checker = module_checker if module_checker is not None else _module_available
+    source_read = source.resolve_feature('direct_arrow_read')
+    target_write = target.resolve_feature('direct_arrow_write')
+    profile = _first_direct_profile(source.engine_kind, target.engine_kind)
+    missing_modules = _missing_required_modules(profile, checker)
+    storage_read = _storage_read_state(source_read.state, checker)
+    adbc_available = (
+        CapabilityState.SUPPORTED
+        if checker('adbc_driver_postgresql')
+        else CapabilityState.UNSUPPORTED
+    )
+    within_size = (
+        profile.fits_size(
+            estimated_bytes=estimated_bytes, estimated_rows=estimated_rows
+        )
+        if profile is not None
+        else False
+    )
+    reasons = [
+        *_pair_reasons(
+            source.engine_kind,
+            target.engine_kind,
+            profile,
+            within_recommended_size=within_size,
+            estimated_bytes=estimated_bytes,
+            estimated_rows=estimated_rows,
+        ),
+        *_capability_reasons(
+            source_read,
+            target_write,
+            missing_modules,
+            target_read_only=target.is_read_only,
+        ),
+    ]
+    eligible = _direct_arrow_eligible(
+        profile,
+        source_read.state,
+        target_write.state,
+        missing_modules,
+        within_recommended_size=within_size,
+        target_read_only=target.is_read_only,
+    )
+    route = (
+        TransferRouteKind.DIRECT_ARROW_STREAM
+        if eligible
+        else TransferRouteKind.STAGED_OBJECT_STORAGE
+    )
+    return DirectArrowReadiness(
+        eligible=eligible,
+        profile=profile,
+        storage_read_available=storage_read,
+        adbc_available=adbc_available,
+        within_recommended_size=within_size,
+        recommended_route=route,
+        reasons=tuple(reasons),
+    )
+
+
+def _pair_reasons(
+    source_engine: EngineKind,
+    target_engine: EngineKind,
+    profile: RouteCostProfile | None,
+    *,
+    within_recommended_size: bool,
+    estimated_bytes: int | None,
+    estimated_rows: int | None,
+) -> list[str]:
+    reasons: list[str] = []
+    if profile is None:
+        reasons.append(
+            'No direct Arrow stream profile for '
+            f'{source_engine.value} -> {target_engine.value}'
+        )
+    if profile is not None and not within_recommended_size:
+        reasons.append(
+            _size_outside_reason(
+                profile,
+                estimated_bytes=estimated_bytes,
+                estimated_rows=estimated_rows,
+            )
+        )
+    return reasons
+
+
+def _capability_reasons(
+    source_read: CapabilityResolution,
+    target_write: CapabilityResolution,
+    missing_modules: tuple[str, ...],
+    *,
+    target_read_only: bool,
+) -> list[str]:
+    reasons: list[str] = []
+    if not source_read.state.is_supported:
+        reasons.append(
+            f'Source direct_arrow_read is {source_read.state.value}: '
+            f'{source_read.reason}'
+        )
+    if not target_write.state.is_supported:
+        reasons.append(
+            f'Target direct_arrow_write is {target_write.state.value}: '
+            f'{target_write.reason}'
+        )
+    if missing_modules:
+        reasons.append('Missing required module(s): ' + ', '.join(missing_modules))
+    if target_read_only:
+        reasons.append('Target connection is read-only')
+    return reasons
