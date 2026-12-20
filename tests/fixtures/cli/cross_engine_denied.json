@@ -1,0 +1,45 @@
+{
+  "sql": "SELECT o.id, u.country FROM pg_orders AS o INNER JOIN bq_users AS u ON o.user_id = u.id WHERE o.amount > 0",
+  "sources": {
+    "pg_orders": {
+      "conn_id": "pg",
+      "table_name": "public.orders",
+      "db_type": "postgres"
+    },
+    "bq_users": {
+      "conn_id": "bq",
+      "table_name": "ds.users",
+      "project": "proj",
+      "location": "us-central1",
+      "db_type": "bigquery"
+    }
+  },
+  "execution_engine": "bigquery",
+  "authored_dialect": "postgres",
+  "execution_dialect": "bigquery",
+  "destination": {
+    "conn_id": "bq",
+    "table_name": "ds.out",
+    "project": "proj",
+    "location": "us-central1",
+    "db_type": "bigquery"
+  },
+  "write_mode": "append",
+  "planner_policy": {
+    "movement": "deny",
+    "allow_cross_region": false,
+    "allow_federation": true,
+    "allow_staging": true
+  },
+  "schemas": {
+    "pg_orders": {
+      "id": "INTEGER",
+      "user_id": "INTEGER",
+      "amount": "NUMERIC"
+    },
+    "bq_users": {
+      "id": "INT64",
+      "country": "STRING"
+    }
+  }
+}

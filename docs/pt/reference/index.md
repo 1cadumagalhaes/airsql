@@ -16,3 +16,7 @@ Esta seção contém a documentação de API gerada automaticamente para todos o
 - [Operadores](operators.md) - Classes principais de operação SQL
 - [Sensores](sensors.md) - Classes de sensores SQL
 - [Transferências](transfers.md) - Operadores de transferência de dados
+
+## CLI
+
+- [CLI Offline](../usage/cli.md) - Comandos `airsql validate`, `explain` e `lineage` sem execução de DAG ou acesso ao banco

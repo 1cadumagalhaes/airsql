@@ -2347,6 +2347,9 @@ def _verify_sqlglot_lazy_import() -> None:
         "authored_dialect='postgres', execution_dialect='postgres'); "
         'assert native.preserved_verbatim is True; '
         "assert 'sqlglot' not in sys.modules; "
+        'import airsql.cli; '
+        "assert airsql.main(['--version']) == 0; "
+        "assert 'sqlglot' not in sys.modules; "
         "sys.stdout.write('SQLGLOT_LAZY_OK')"
     )
     result = subprocess.run(  # noqa: S603
@@ -2564,6 +2567,25 @@ def _verify_planner_smoke() -> None:
             'planner: explain() without sql= executed the callable despite '
             'allow_callable=False'
         )
+    cli_buf = __import__('io').StringIO()
+    _assert_condition(
+        __import__('airsql.cli', fromlist=['main']).main(
+            [
+                'explain',
+                '--sql',
+                'SELECT id FROM public.orders',
+                '--dialect',
+                'postgres',
+                '--format',
+                'json',
+            ],
+            stdout=cli_buf,
+        )
+        == 0
+        and json.loads(cli_buf.getvalue())['runtime_facts']['table_existence']
+        == 'unknown',
+        f'planner: CLI explain smoke failed: {cli_buf.getvalue()!r}',
+    )
 
 
 def _verify_default_sqlglot_boundary() -> None:
@@ -2580,6 +2602,26 @@ def _verify_default_sqlglot_boundary() -> None:
             'default: analyze_sql',
         )
         _verify_planner_missing_extra('default')
+        from airsql.cli.exit_codes import ExitCode  # noqa: PLC0415
+
+        cli_buf = __import__('io').StringIO()
+        cli_rc = __import__('airsql.cli', fromlist=['main']).main(
+            [
+                'validate',
+                '--sql',
+                'SELECT 1',
+                '--dialect',
+                'postgres',
+                '--format',
+                'json',
+            ],
+            stdout=cli_buf,
+        )
+        cli_out = cli_buf.getvalue()
+        _assert_condition(
+            cli_rc == ExitCode.MISSING_EXTRA and 'airsql[analysis]' in cli_out,
+            f'default: CLI validate missing extra failed: rc={cli_rc} out={cli_out!r}',
+        )
     else:
         _verify_sql_analysis_smoke()
         _verify_planner_smoke()

@@ -1,0 +1,14 @@
+{
+  "snapshot_version": 1,
+  "dialect": "postgres",
+  "tables": {
+    "analytics.orders": {
+      "id": "INTEGER",
+      "status": "TEXT"
+    },
+    "raw.orders": {
+      "id": "INTEGER",
+      "status": "TEXT"
+    }
+  }
+}
