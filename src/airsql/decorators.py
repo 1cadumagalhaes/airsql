@@ -98,6 +98,23 @@ _OP_EXEC_KEYS = (
 )
 
 
+_TABLE_WRITE_POP_KEYS = (
+    'staging_routes',
+    'staging_path',
+    'planner_policy',
+    'source_capabilities',
+    'target_capabilities',
+    'schema_contract',
+)
+
+
+_TABLE_WRITE_COPY_KEYS = (
+    'batch_size',
+    'estimated_rows',
+    'estimated_bytes',
+)
+
+
 _LOAD_EXEC_KEYS = (
     'location',
     'lock_timeout',
@@ -225,6 +242,15 @@ class _SQLCallableMixin(DecoratedOperator):
             extra_vars=bound_args,
             skip_sql=True,
         )
+        staging_path = getattr(self, 'staging_path', None)
+        if staging_path is not None:
+            rctx = _render_context(
+                context, {}, self.template_vars, bound_args, self.source_table
+            )
+            render_fn = _ops._make_renderer(self, rctx, jinja_env)
+            cast('Any', self).staging_path = _ops._render_storage_path(
+                staging_path, render_fn
+            )
         self._fields_rendered = True
 
     def execute(self, context: 'Context') -> Any:  # noqa: ANN401
@@ -613,6 +639,13 @@ def _init_kwargs(
         init_kwargs['output_table'] = output_table
     init_kwargs['source_conn'] = source_conn
     init_kwargs.update(_pop_exec_opts(clean, source_table))
+    if issubclass(cls, _ops.SQLToTableOperator):
+        for key in _TABLE_WRITE_POP_KEYS:
+            if key in clean:
+                init_kwargs[key] = clean.pop(key)
+        for key in _TABLE_WRITE_COPY_KEYS:
+            if key in clean:
+                init_kwargs[key] = clean[key]
     if issubclass(cls, (_ops.SQLToTableOperator, _ops._SQLExportOperator)):
         init_kwargs['dry_run_flag'] = eff_dry
     init_kwargs.update(op_kw)
@@ -770,21 +803,38 @@ class SQLDecorators:
         dry_run: bool = False,
         source_table: 'Table | Sequence[Table] | None' = None,
         *,
+        writer_lock: modes.WriterLockMode = 'serialize',
+        allow_empty_snapshot: bool = True,
         deferrable: bool = False,
         durable: bool = True,
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
         **template_vars: object,
     ) -> 'TaskDecorator':
-        if method not in {'replace', 'truncate'}:
+        if method not in {'replace', 'truncate', 'reader_safe'}:
             raise ValueError(
-                f"Invalid replace method '{method}': expected 'replace' or 'truncate'"
+                f"Invalid replace method '{method}': "
+                "expected 'replace', 'truncate', or 'reader_safe'"
+            )
+        if method != 'reader_safe' and (
+            writer_lock != 'serialize' or allow_empty_snapshot is not True
+        ):
+            raise ValueError(
+                'writer_lock and allow_empty_snapshot are only valid '
+                "when method='reader_safe'"
             )
         cls = (
             _SQLTruncateDecoratedOperator
             if method == 'truncate'
             else _SQLReplaceDecoratedOperator
         )
+        base_fixed: dict[str, Any] = {}
+        if method == 'reader_safe':
+            base_fixed = {
+                'replace_mode': 'reader_safe',
+                'replace_writer_lock': writer_lock,
+                'allow_empty_snapshot': allow_empty_snapshot,
+            }
         return self._sql_task(
             cls,
             template_vars,
@@ -793,6 +843,7 @@ class SQLDecorators:
             sql_file=sql_file,
             dry_run=dry_run,
             fixed=_with_exec_opts(
+                base_fixed,
                 deferrable=deferrable,
                 durable=durable,
                 poll_interval=poll_interval,

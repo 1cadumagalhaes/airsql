@@ -45,7 +45,23 @@ from airsql.definition import (
     resolve_file_sql,
 )
 from airsql.file import File, render_sql_template
-from airsql.storage import parse_storage_path, to_asset_uri
+from airsql.planner.capabilities import (
+    CapabilityState,
+    ConnectorCapabilities,
+    EngineKind,
+    StagingRoute,
+    describe_connection,
+    describe_table_capabilities,
+    redact_secrets,
+)
+from airsql.planner.routing import (
+    ExecutionStrategyKind,
+    TransferRoutingDecision,
+    TransferRoutingRequest,
+    default_operator_routing_policy,
+    plan_transfer_execution,
+)
+from airsql.storage import parse_storage_path, resolve_storage_path, to_asset_uri
 from airsql.table import Table
 
 if TYPE_CHECKING:
@@ -55,6 +71,8 @@ if TYPE_CHECKING:
     from airflow.sdk import Context
 
     from airsql.backends.bigquery import BigQueryJobHandle, BigQuerySubmitOptions
+    from airsql.planner.policies import PlannerPolicy
+    from airsql.schema import SchemaContract
     from airsql.storage import StoragePathLike
 
 try:
@@ -1352,10 +1370,176 @@ class BaseSQLOperator(BaseOperator):
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
 
+_KNOWN_DIALECT_ENGINES: dict[str, EngineKind] = {
+    'postgres': EngineKind.POSTGRES,
+    'postgresql': EngineKind.POSTGRES,
+    'bigquery': EngineKind.BIGQUERY,
+    'gcpbigquery': EngineKind.BIGQUERY,
+    'google_cloud_platform': EngineKind.BIGQUERY,
+    'alloydb': EngineKind.ALLOYDB,
+}
+
+
+def _engine_kind_from_dialect(dialect: str | None) -> EngineKind:
+    if not dialect:
+        return EngineKind.UNKNOWN
+    return _KNOWN_DIALECT_ENGINES.get(dialect.strip().lower(), EngineKind.UNKNOWN)
+
+
+def _validate_batch_size(batch_size: int) -> None:
+    if (
+        isinstance(batch_size, bool)
+        or not isinstance(batch_size, int)
+        or batch_size < 1
+    ):
+        raise ValueError(
+            f'batch_size must be a positive integer >= 1, got {batch_size!r}'
+        )
+
+
+def _pg_dest_name(table: Table) -> str:
+    schema_name, table_name = table.effective_postgres_name()
+    return f'{schema_name}.{table_name}' if schema_name else table_name
+
+
+def _write_mode_to_if_exists(mode: modes.WriteMode) -> str:
+    if isinstance(mode, modes.Append):
+        return 'append'
+    if isinstance(mode, modes.Replace):
+        return 'truncate' if mode.truncate else 'replace'
+    if isinstance(mode, modes.FailIfExists):
+        return 'fail'
+    raise ValueError(f'Unsupported write mode for staged Parquet load: {mode!r}')
+
+
+def _write_mode_to_bq_disposition(mode: modes.WriteMode) -> str:
+    if isinstance(mode, modes.Append):
+        return 'WRITE_APPEND'
+    if isinstance(mode, modes.Replace):
+        return 'WRITE_TRUNCATE'
+    if isinstance(mode, modes.FailIfExists):
+        return 'WRITE_EMPTY'
+    raise ValueError(f'Unsupported write mode for BigQuery transfer: {mode!r}')
+
+
+def _bq_to_pg_mode_kwargs(mode: modes.WriteMode) -> dict[str, Any]:
+    if isinstance(mode, modes.Append):
+        return {'replace': False, 'create_if_missing': True, 'create_if_empty': True}
+    if isinstance(mode, modes.Replace) and mode.reader_safe:
+        return {
+            'replace': True,
+            'replace_mode': 'reader_safe',
+            'replace_writer_lock': mode.writer_lock,
+            'allow_empty_snapshot': mode.allow_empty_snapshot,
+            'create_if_missing': False,
+            'create_if_empty': False,
+        }
+    if isinstance(mode, modes.Replace) and mode.truncate:
+        return {
+            'replace': True,
+            'replace_mode': 'truncate',
+            'create_if_missing': True,
+            'create_if_empty': True,
+        }
+    if isinstance(mode, modes.Merge):
+        return {
+            'replace': False,
+            'conflict_columns': mode.conflict_columns,
+            'update_where': mode.update_where,
+            'create_if_missing': False,
+            'create_if_empty': False,
+        }
+    if isinstance(mode, modes.DeleteInsert):
+        return {
+            'replace': False,
+            'delete_where': mode.where,
+            'create_if_missing': True,
+            'create_if_empty': True,
+        }
+    raise ValueError(f'Unsupported write mode for BigQuery-to-Postgres: {mode!r}')
+
+
+def _normalize_staging_scheme(scheme: str) -> str:
+    normalized = scheme.strip().lower()
+    return 'gs' if normalized == 'gcs' else normalized
+
+
+def _prefix_for_staging(
+    staging: StagingRoute | None,
+    derived_key: tuple[str, str] | None,
+    prefix: str | None,
+) -> str | None:
+    if staging is None or derived_key is None:
+        return None
+    key = (_normalize_staging_scheme(staging.scheme), staging.bucket)
+    return prefix if key == derived_key else None
+
+
+def _build_attempt_staging_uri(
+    staging: StagingRoute,
+    prefix: str | None,
+    *,
+    tag: str,
+) -> str:
+    parts = [
+        p
+        for p in (prefix.strip('/') if prefix else '', f'_airsql_xstg_{tag}.parquet')
+        if p
+    ]
+    suffix = '/'.join(parts)
+    if staging.scheme.lower() == 'file':
+        base = staging.bucket.rstrip('/')
+        return f'file://{base}/{suffix}' if base else f'file:///{suffix}'
+    base = staging.bucket.strip('/')
+    return f'{staging.scheme}://{base}/{suffix}'
+
+
+def _merge_endpoint_capabilities(
+    conn_id: str,
+    passed: ConnectorCapabilities | None,
+    dialect: str | None,
+) -> ConnectorCapabilities | None:
+    if passed is not None and passed.conn_id != conn_id:
+        raise ValueError(
+            f'Capabilities conn_id {passed.conn_id!r} does not match {conn_id!r}'
+        )
+    engine = _engine_kind_from_dialect(dialect)
+    if passed is not None:
+        merged = passed
+        if (
+            merged.engine is not EngineKind.UNKNOWN
+            and engine is not EngineKind.UNKNOWN
+            and merged.engine is not engine
+            and not (
+                merged.engine is EngineKind.ALLOYDB and engine is EngineKind.POSTGRES
+            )
+        ):
+            raise ValueError(
+                f'Capabilities engine {merged.engine.value!r} disagrees with '
+                f'connection {conn_id!r} dialect {dialect!r}'
+            )
+        if merged.engine is EngineKind.UNKNOWN and engine is not EngineKind.UNKNOWN:
+            merged = replace(merged, engine=engine)
+        if dialect is not None and merged.provider_available is CapabilityState.UNKNOWN:
+            merged = replace(merged, provider_available=CapabilityState.SUPPORTED)
+        return merged
+    if dialect is not None:
+        return ConnectorCapabilities(
+            conn_id=conn_id,
+            engine=engine,
+            provider_available=CapabilityState.SUPPORTED,
+        )
+    return None
+
+
 class SQLToTableOperator(BaseSQLOperator):
     """Unified operator executing SQL server-side or across databases into a table."""
 
     _operation_kind: ClassVar[OperationKind] = 'write'
+    template_fields: Collection[str] = (
+        *BaseSQLOperator.template_fields,
+        'staging_path',
+    )
 
     def __init__(
         self,
@@ -1369,8 +1553,21 @@ class SQLToTableOperator(BaseSQLOperator):
         template_vars: dict[str, Any] | None = None,
         dynamic_params: dict[str, Any] | None = None,
         ddl_output_table: 'Table | None' = None,
+        *,
+        batch_size: int = 50_000,
+        staging_routes: Sequence[StagingRoute] = (),
+        staging_path: 'StoragePathLike | None' = None,
+        planner_policy: 'PlannerPolicy | None' = None,
+        source_capabilities: ConnectorCapabilities | None = None,
+        target_capabilities: ConnectorCapabilities | None = None,
+        schema_contract: 'SchemaContract | None' = None,
+        estimated_rows: int | None = None,
+        estimated_bytes: int | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
+        _validate_batch_size(batch_size)
+        if staging_path is not None and not _has_jinja_template(staging_path):
+            parse_storage_path(staging_path)
         mode_value: modes.WriteMode = mode if mode is not None else modes.Append()
         is_ddl = isinstance(mode_value, modes.ExecuteDDL)
         operation: OperationKind
@@ -1403,12 +1600,134 @@ class SQLToTableOperator(BaseSQLOperator):
         self.mode: modes.WriteMode = mode_value
         self.is_dry_run = dry_run_flag or self.is_dry_run
         self.ddl_output_table = ddl_output_table
+        self.batch_size = batch_size
+        self.staging_routes: tuple[StagingRoute, ...] = tuple(staging_routes)
+        self.staging_path: StoragePathLike | None = staging_path
+        self.planner_policy: PlannerPolicy | None = planner_policy
+        self.source_capabilities = source_capabilities
+        self.target_capabilities = target_capabilities
+        self.schema_contract: SchemaContract | None = schema_contract
+        self.estimated_rows = estimated_rows
+        self.estimated_bytes = estimated_bytes
+        self.last_summary: modes.OperationSummary | None = None
+        self.last_routing_decision: TransferRoutingDecision | None = None
         self.definition = self._build_definition(
             operation=operation,
             output=def_output,
             write_mode=self.mode,
             timestamp_column=timestamp_column,
         )
+
+    def render_template_fields(
+        self, context: Mapping[str, Any], jinja_env: object = None
+    ) -> None:
+        """Render SQL template fields and the staging path."""
+        super().render_template_fields(context, jinja_env)
+        if self.staging_path is None:
+            return
+        rctx = dict(context)
+        if 'params' in rctx:
+            rctx['params'] = _sanitize_template_values(rctx['params'])
+        rctx.update(self.template_vars)
+        render_fn = _make_renderer(self, rctx, jinja_env)
+        self.staging_path = cast(
+            'StoragePathLike', _render_storage_path(self.staging_path, render_fn)
+        )
+
+    def _staging_routes_and_prefix(
+        self,
+    ) -> tuple[tuple[StagingRoute, ...], tuple[str, str] | None, str | None]:
+        if self.staging_path is not None and _has_jinja_template(self.staging_path):
+            raise ValueError(
+                'staging_path contains unrendered Jinja template; '
+                'render template fields before planning/execution'
+            )
+        routes = list(self.staging_routes)
+        if self.staging_path is None:
+            return tuple(routes), None, None
+        parsed, conn_id = parse_storage_path(self.staging_path)
+        scheme = _normalize_staging_scheme(parsed.protocol or 'file')
+        if parsed.bucket:
+            bucket = parsed.bucket
+            prefix = parsed.key.strip('/') or None
+        else:
+            clean_p = (parsed.path or '').rstrip('/') or '/'
+            bucket = clean_p
+            prefix = None
+        derived = StagingRoute(
+            bucket=bucket,
+            scheme=scheme,
+            formats=('parquet',),
+            conn_id=conn_id,
+        )
+        existing_keys = {
+            (_normalize_staging_scheme(r.scheme), r.bucket) for r in routes
+        }
+        if (scheme, bucket) not in existing_keys:
+            routes.append(derived)
+        return tuple(routes), (scheme, bucket), prefix
+
+    def plan_execution(
+        self,
+        *,
+        src_dialect: str | None = None,
+        dst_dialect: str | None = None,
+        dry_run: bool | None = None,
+        module_checker: Callable[[str], bool] | None = None,
+    ) -> TransferRoutingDecision:
+        """Compute the capability-aware routing decision without side effects."""
+        if not self.source_conn:
+            raise ValueError(f'source_conn is required for {self.__class__.__name__}.')
+        if self.output_table is None:
+            raise ValueError(f'output_table is required for {self.__class__.__name__}.')
+        dst = self.output_table
+        src_conn = _merge_endpoint_capabilities(
+            self.source_conn, self.source_capabilities, src_dialect
+        )
+        if src_conn is None:
+            src_conn = ConnectorCapabilities(conn_id=self.source_conn)
+        src_caps = describe_connection(
+            src_conn,
+            check_provider=(src_dialect is None),
+            resolve_remote=False,
+            module_checker=module_checker,
+        )
+        dst_conn = _merge_endpoint_capabilities(
+            dst.conn_id, self.target_capabilities, dst_dialect
+        )
+        dst_caps = describe_table_capabilities(
+            dst,
+            connector=dst_conn,
+            check_provider=(dst_dialect is None),
+            resolve_remote=False,
+            module_checker=module_checker,
+        )
+        routes, _, _ = self._staging_routes_and_prefix()
+        eff_contract = (
+            self.schema_contract
+            if self.schema_contract is not None
+            else dst.schema_contract
+        )
+        req = TransferRoutingRequest(
+            source=src_caps,
+            destination=dst_caps,
+            write_mode=self.mode,
+            schema_contract=eff_contract,
+            staging_routes=routes,
+            has_query_params=bool(self.query_params),
+            has_timestamp_column=self.timestamp_column is not None,
+            is_session_temp_target=(dst.temporary and dst.temporary_mode == 'session'),
+            deferrable=self.deferrable,
+            dry_run=self.is_dry_run if dry_run is None else dry_run,
+            estimated_rows=self.estimated_rows,
+            estimated_bytes=self.estimated_bytes,
+        )
+        policy = (
+            self.planner_policy
+            if self.planner_policy is not None
+            else default_operator_routing_policy()
+        )
+        return plan_transfer_execution(req, policy, module_checker=module_checker)
 
     def _execute_deferrable_ddl(
         self,
@@ -1552,6 +1871,346 @@ class SQLToTableOperator(BaseSQLOperator):
         self.log.info(summary.to_log_summary())
         return 'ddl'
 
+    def _dispatch_bq_to_pg(
+        self,
+        dst_bk: Backend,
+        dst: Table,
+        exec_dst: Table,
+        m: modes.WriteMode,
+        context: 'Context',
+        *,
+        transfer_mode: Literal['direct_arrow', 'gcs_staging'],
+        staging: StagingRoute | None,
+        prefix: str | None,
+        is_temp: bool,
+        existed_before: bool,
+        on_created: Callable[[], None] | None,
+        eff_contract: 'SchemaContract | None',
+        t0: float,
+    ) -> modes.OperationSummary:
+        from airsql.transfers.bigquery_postgres import (  # noqa: PLC0415
+            BigQueryToPostgresOperator,
+        )
+
+        mode_kw = _bq_to_pg_mode_kwargs(m)
+        extra_kw: dict[str, Any] = {}
+        if transfer_mode == 'gcs_staging':
+            assert staging is not None  # noqa: S101
+            extra_kw['gcs_bucket'] = staging.bucket
+            extra_kw['gcs_temp_path'] = (
+                f'{prefix}/{uuid4().hex[:12]}' if prefix else None
+            )
+            extra_kw['cleanup_temp_files'] = True
+        op = BigQueryToPostgresOperator(
+            task_id=f'{self.task_id}__transfer',
+            transfer_mode=transfer_mode,
+            sql=self.sql,
+            postgres_conn_id=dst.conn_id,
+            gcp_conn_id=cast('str', self.source_conn),
+            destination_table=_pg_dest_name(exec_dst),
+            check_source_exists=False,
+            emit_asset=False,
+            schema_contract=eff_contract,
+            batch_size=self.batch_size,
+            lock_timeout=self.lock_timeout,
+            statement_timeout=self.statement_timeout,
+            location=self._effective_location(),
+            maximum_bytes_billed=self.maximum_bytes_billed,
+            job_timeout_ms=self.job_timeout_ms,
+            **mode_kw,
+            **extra_kw,
+        )
+        try:
+            op.execute(context)
+        finally:
+            if is_temp and not existed_before and on_created is not None:
+                try:
+                    if dst_bk.table_exists(exec_dst):
+                        on_created()
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warning(
+                        'Failed to check temp table existence for %s: %s',
+                        exec_dst,
+                        redact_secrets(str(exc)),
+                    )
+        return op.last_summary or modes.OperationSummary(
+            f'bq_to_pg_{transfer_mode}',
+            0,
+            0,
+            0,
+            time.monotonic() - t0,
+            None,
+            transfer_mode,
+        )
+
+    def _dispatch_pg_to_bq(
+        self,
+        dst_bk: Backend,
+        dst: Table,
+        exec_dst: Table,
+        m: modes.WriteMode,
+        context: 'Context',
+        *,
+        staging: StagingRoute,
+        prefix: str | None,
+        is_temp: bool,
+        existed_before: bool,
+        on_created: Callable[[], None] | None,
+        t0: float,
+    ) -> modes.OperationSummary:
+        from airsql.transfers.postgres_bigquery import (  # noqa: PLC0415
+            PostgresToBigQueryOperator,
+        )
+
+        if isinstance(m, modes.FailIfExists) and dst_bk.table_exists(exec_dst):
+            raise ValueError(f'Table {dst} already exists')
+        op = PostgresToBigQueryOperator(
+            task_id=f'{self.task_id}__transfer',
+            postgres_conn_id=cast('str', self.source_conn),
+            gcp_conn_id=dst.conn_id,
+            sql=self.sql,
+            destination_project_dataset_table=exec_dst.bigquery_table_id(),
+            gcs_bucket=staging.bucket,
+            gcs_temp_path=f'{prefix}/{uuid4().hex[:12]}' if prefix else None,
+            write_disposition=_write_mode_to_bq_disposition(m),
+            use_temp_file=False,
+            cleanup_temp_files=True,
+            check_source_exists=False,
+            create_if_empty=True,
+            emit_asset=False,
+            batch_size=self.batch_size,
+            partition_by=exec_dst.partition_by,
+            partition_type=(
+                exec_dst.partition_type.value if exec_dst.partition_type else 'DAY'
+            ),
+            cluster_fields=exec_dst.cluster_by,
+            dataset_location=self._effective_location(),
+        )
+        try:
+            op.execute(context)
+        finally:
+            if is_temp and not existed_before and on_created is not None:
+                try:
+                    if dst_bk.table_exists(exec_dst):
+                        on_created()
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warning(
+                        'Failed to check temp table existence for %s: %s',
+                        exec_dst,
+                        redact_secrets(str(exc)),
+                    )
+        return getattr(op, 'last_summary', None) or modes.OperationSummary(
+            'pg_to_bq_gcs_staging',
+            0,
+            0,
+            0,
+            time.monotonic() - t0,
+            None,
+            'gcs_staging',
+        )
+
+    def _dispatch_object_storage_staged(
+        self,
+        src: Backend,
+        dst_bk: Backend,
+        exec_dst: Table,
+        m: modes.WriteMode,
+        *,
+        staging: StagingRoute,
+        prefix: str | None,
+        ts: str | None,
+        is_temp: bool,
+        existed_before: bool,
+        on_created: Callable[[], None] | None,
+        t0: float,
+    ) -> modes.OperationSummary:
+        stage_uri = _build_attempt_staging_uri(staging, prefix, tag=uuid4().hex[:12])
+        export_res = _file_io.export_sql_to_parquet(
+            src,
+            self.sql,
+            stage_uri,
+            options=_file_io.ExportOptions(
+                storage_conn_id=staging.conn_id,
+                batch_size=self.batch_size,
+                dry_run=False,
+            ),
+            params=self.query_params,
+            log=self.log,
+        )
+        try:
+            load_res = _file_io.load_parquet_to_table(
+                dst_bk,
+                exec_dst,
+                export_res.ref,
+                options=_file_io.LoadOptions(
+                    if_exists=_write_mode_to_if_exists(m),
+                    storage_conn_id=staging.conn_id,
+                    batch_size=self.batch_size,
+                    create_if_missing=True,
+                    create_if_empty=True,
+                    timestamp_column=ts,
+                    dry_run=False,
+                ),
+                log=self.log,
+            )
+            return modes.OperationSummary(
+                operation_type=f'staged_write_{type(m).__name__.lower()}',
+                rows_extracted=export_res.summary.rows_extracted,
+                rows_loaded=load_res.summary.rows_loaded,
+                rows_skipped=load_res.summary.rows_skipped,
+                duration_seconds=time.monotonic() - t0,
+                file_size_mb=export_res.summary.file_size_mb,
+                format_used='parquet',
+                bytes_processed=export_res.summary.bytes_processed,
+            )
+        finally:
+            if is_temp and not existed_before and on_created is not None:
+                try:
+                    if dst_bk.table_exists(exec_dst):
+                        on_created()
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warning(
+                        'Failed to check temp table existence for %s: %s',
+                        exec_dst,
+                        redact_secrets(str(exc)),
+                    )
+            for uri in export_res.written_uris:
+                try:
+                    resolve_storage_path(uri, conn_id=staging.conn_id).unlink(
+                        missing_ok=True
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warning(
+                        'Failed to clean up staging object %s: %s',
+                        uri,
+                        redact_secrets(str(exc)),
+                    )
+
+    def _run_cross_conn_write(
+        self,
+        src: Backend,
+        dst_bk: Backend,
+        dst: Table,
+        exec_dst: Table,
+        m: modes.WriteMode,
+        context: 'Context',
+        *,
+        dry: bool,
+        ts: str | None,
+        eff_contract: 'SchemaContract | None',
+        is_temp: bool,
+        existed_before: bool,
+        on_created: Callable[[], None] | None,
+    ) -> modes.OperationSummary:
+        decision = self.plan_execution(
+            src_dialect=getattr(src, 'dialect', None),
+            dst_dialect=getattr(dst_bk, 'dialect', None),
+            dry_run=dry,
+        )
+        self.last_routing_decision = decision
+        self.log.info('%s', decision.format_log_message())
+        selected = decision.require_selected()
+        if dry:
+            return modes.OperationSummary(
+                type(m).__name__.lower(),
+                0,
+                0,
+                0,
+                0.0,
+                None,
+                selected.route.value,
+                dry_run=True,
+            )
+        t0 = time.monotonic()
+        _, derived_key, prefix = self._staging_routes_and_prefix()
+        if selected.strategy is ExecutionStrategyKind.BQ_TO_PG_DIRECT_ARROW:
+            return self._dispatch_bq_to_pg(
+                dst_bk,
+                dst,
+                exec_dst,
+                m,
+                context,
+                transfer_mode='direct_arrow',
+                staging=None,
+                prefix=None,
+                is_temp=is_temp,
+                existed_before=existed_before,
+                on_created=on_created,
+                eff_contract=eff_contract,
+                t0=t0,
+            )
+        if selected.strategy is ExecutionStrategyKind.BQ_TO_PG_GCS_STAGING:
+            staging = selected.staging_route
+            assert staging is not None  # noqa: S101
+            return self._dispatch_bq_to_pg(
+                dst_bk,
+                dst,
+                exec_dst,
+                m,
+                context,
+                transfer_mode='gcs_staging',
+                staging=staging,
+                prefix=_prefix_for_staging(staging, derived_key, prefix),
+                is_temp=is_temp,
+                existed_before=existed_before,
+                on_created=on_created,
+                eff_contract=eff_contract,
+                t0=t0,
+            )
+        if selected.strategy is ExecutionStrategyKind.PG_TO_BQ_GCS_STAGING:
+            staging = selected.staging_route
+            assert staging is not None  # noqa: S101
+            return self._dispatch_pg_to_bq(
+                dst_bk,
+                dst,
+                exec_dst,
+                m,
+                context,
+                staging=staging,
+                prefix=_prefix_for_staging(staging, derived_key, prefix),
+                is_temp=is_temp,
+                existed_before=existed_before,
+                on_created=on_created,
+                t0=t0,
+            )
+        if selected.strategy is ExecutionStrategyKind.OBJECT_STORAGE_STAGED:
+            staging = selected.staging_route
+            assert staging is not None  # noqa: S101
+            return self._dispatch_object_storage_staged(
+                src,
+                dst_bk,
+                exec_dst,
+                m,
+                staging=staging,
+                prefix=_prefix_for_staging(staging, derived_key, prefix),
+                ts=ts,
+                is_temp=is_temp,
+                existed_before=existed_before,
+                on_created=on_created,
+                t0=t0,
+            )
+        from airsql._cross_conn import (  # noqa: PLC0415
+            CrossConnWriteOptions,
+            execute_cross_connection_write,
+        )
+
+        return execute_cross_connection_write(
+            src,
+            dst_bk,
+            self.sql,
+            exec_dst,
+            m,
+            options=CrossConnWriteOptions(
+                batch_size=self.batch_size,
+                timestamp_column=ts,
+                schema_contract=eff_contract,
+                dry_run=False,
+            ),
+            params=self.query_params,
+            on_table_created=on_created,
+            log=self.log,
+        )
+
     def _run_sync_write(
         self,
         src: Backend,
@@ -1563,6 +2222,11 @@ class SQLToTableOperator(BaseSQLOperator):
         dry: bool,
     ) -> str:
         ts = self.timestamp_column
+        eff_contract = (
+            self.schema_contract
+            if self.schema_contract is not None
+            else dst.schema_contract
+        )
         exec_dst, is_temp, existed_before = _resolve_exec_temp(dst_bk, dst, dry_run=dry)
         created_by_us = False
 
@@ -1573,6 +2237,25 @@ class SQLToTableOperator(BaseSQLOperator):
         on_created = _mark_created if is_temp else None
         try:
             if isinstance(m, modes.ExecuteDDL) or self.source_conn == dst.conn_id:
+                src_dialect = getattr(src, 'dialect', None)
+                dst_dialect = getattr(dst_bk, 'dialect', None)
+                if not isinstance(m, modes.ExecuteDDL) and src_dialect and dst_dialect:
+                    try:
+                        decision = self.plan_execution(
+                            src_dialect=src_dialect,
+                            dst_dialect=dst_dialect,
+                            dry_run=dry,
+                        )
+                        self.last_routing_decision = decision
+                        self.log.info('%s', decision.format_log_message())
+                    except Exception as exc:  # noqa: BLE001
+                        self.log.debug(
+                            'Same-connection routing decision unavailable: %s',
+                            redact_secrets(str(exc)),
+                        )
+                exec_kw: dict[str, Any] = {}
+                if self.schema_contract is not None:
+                    exec_kw['schema_contract'] = eff_contract
                 if not dry and _is_bigquery_backend(src):
                     s = cast('Any', src).execute_sql_to_table(
                         self.sql,
@@ -1584,6 +2267,7 @@ class SQLToTableOperator(BaseSQLOperator):
                         on_table_created=on_created,
                         context=context,
                         durable=self.durable,
+                        **exec_kw,
                     )
                 else:
                     s = src.execute_sql_to_table(
@@ -1594,32 +2278,27 @@ class SQLToTableOperator(BaseSQLOperator):
                         timestamp_column=ts,
                         params=self.query_params,
                         on_table_created=on_created,
+                        **exec_kw,
                     )
-            elif dry:
-                self.log.info('[DRY RUN] Skipping cross-DB write to %s', dst)
-                return str(dst)
+                self.last_summary = s
             else:
-                df = src.read_dataframe(self.sql, params=self.query_params)
-                if _is_bigquery_backend(dst_bk):
-                    s = cast('Any', dst_bk).write_dataframe(
-                        df,
-                        exec_dst,
-                        m,
-                        dry_run=False,
-                        timestamp_column=ts,
-                        on_table_created=on_created,
-                        context=context,
-                        durable=self.durable,
-                    )
-                else:
-                    s = dst_bk.write_dataframe(
-                        df,
-                        exec_dst,
-                        m,
-                        dry_run=False,
-                        timestamp_column=ts,
-                        on_table_created=on_created,
-                    )
+                s = self._run_cross_conn_write(
+                    src,
+                    dst_bk,
+                    dst,
+                    exec_dst,
+                    m,
+                    context,
+                    dry=dry,
+                    ts=ts,
+                    eff_contract=eff_contract,
+                    is_temp=is_temp,
+                    existed_before=existed_before,
+                    on_created=on_created,
+                )
+                self.last_summary = s
+                if dry:
+                    return str(dst)
             self.log.info(s.to_log_summary())
             return str(dst)
         finally:
@@ -2972,8 +3651,47 @@ class SQLAppendOperator(_FixedSQLModeOperator):
     _default_mode = modes.Append()
 
 
-class SQLReplaceOperator(_FixedSQLModeOperator):
-    _default_mode = modes.Replace(truncate=False)
+class SQLReplaceOperator(SQLToTableOperator):
+    """Compatibility SQL replace operator with optional replace_mode."""
+
+    def __init__(
+        self,
+        sql: 'str | File | Any | None' = None,  # noqa: ANN401
+        output_table: 'Table | None' = None,
+        source_conn: str | None = None,
+        dry_run_flag: bool = False,
+        *,
+        replace_mode: modes.ReplaceMode | None = None,
+        replace_writer_lock: modes.WriterLockMode = 'serialize',
+        allow_empty_snapshot: bool = True,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> None:
+        if replace_mode == 'reader_safe':
+            mode = modes.Replace(
+                reader_safe=True,
+                writer_lock=replace_writer_lock,
+                allow_empty_snapshot=allow_empty_snapshot,
+            )
+        elif replace_mode == 'truncate':
+            mode = modes.Replace(truncate=True)
+        elif replace_mode is None:
+            mode = modes.Replace(truncate=False)
+        else:
+            raise ValueError(
+                f'Invalid replace_mode {replace_mode!r}; '
+                "expected None, 'truncate', or 'reader_safe'"
+            )
+        super().__init__(
+            sql=sql,
+            output_table=output_table,
+            source_conn=source_conn,
+            mode=mode,
+            dry_run_flag=dry_run_flag,
+            **kwargs,
+        )
+        self.replace_mode = replace_mode
+        self.replace_writer_lock = replace_writer_lock
+        self.allow_empty_snapshot = allow_empty_snapshot
 
 
 class SQLTruncateOperator(_FixedSQLModeOperator):
@@ -2984,7 +3702,7 @@ class SQLMergeOperator(SQLToTableOperator):
     """Compatibility SQL merge operator."""
 
     template_fields: Collection[str] = (
-        *BaseSQLOperator.template_fields,
+        *SQLToTableOperator.template_fields,
         'update_where',
     )
     conflict_columns: list[str]
@@ -3019,7 +3737,7 @@ class SQLDeleteInsertOperator(SQLToTableOperator):
     """SQL operator deleting matching rows before inserting query results."""
 
     template_fields: Collection[str] = (
-        *BaseSQLOperator.template_fields,
+        *SQLToTableOperator.template_fields,
         'delete_where',
     )
 
