@@ -182,6 +182,77 @@ def custom_report(date_filter, status_filter):
 3. Grava o DataFrame na tabela de saída usando o modo append
 4. Retorna a referência da tabela como string
 
+## Joins Cross-Database e Federação
+
+Para consultas que combinam tabelas de bancos distintos (por exemplo PostgreSQL ou AlloyDB com BigQuery), use `sources={...}` em `SQLReplaceOperator`/`SQLQueryOperator` ou nos decorators `@sql.replace`/`@sql.query`:
+
+- **Staging mínimo (`#62`):** move apenas as fontes remotas usadas para tabelas de staging por tentativa (`_airsql_xjoin_*`) com poda de projeção, pushdown de predicados literais e limites em `PlannerPolicy`.
+- **Federação BigQuery `EXTERNAL_QUERY` (`#63`):** exige `FederationMapping` explícito com `projects/<project>/locations/<location>/connections/<id>` e `FederationSourceType` simétrico (`CLOUD_SQL_POSTGRES` ou `ALLOYDB_POSTGRES`), sem fallback silencioso para staging.
+
+Consulte o guia prático em [Joins Cross-Database com `sources={...}`](index.md#joins-cross-database-com-sources), o exemplo executável `examples/cross_db_join_revenue_dag.py` e a [Referência da API do Planejador](../../reference/planner.md).
+
+```python
+from airsql import Table
+from airsql.decorators import sql
+from airsql.planner import (
+    ConnectorCapabilities,
+    EngineKind,
+    MovementMode,
+    PlannerPolicy,
+    StagingRoute,
+)
+
+bq_caps = ConnectorCapabilities(
+    conn_id='bq_analytics', engine=EngineKind.BIGQUERY, region='us-central1'
+)
+
+
+@sql.replace(
+    Table(
+        conn_id='bq_analytics',
+        table_name='analytics.customer_revenue',
+        project='example-analytics',
+        location='us-central1',
+        db_type='bigquery',
+    ),
+    sources={
+        'customers': Table(
+            conn_id='pg_crm', table_name='public.customers', db_type='postgres'
+        ),
+        'orders': Table(
+            conn_id='bq_analytics',
+            table_name='analytics.orders',
+            project='example-analytics',
+            location='us-central1',
+            db_type='bigquery',
+        ),
+    },
+    execution_engine=bq_caps,
+    authored_dialect='postgres',
+    execution_dialect='bigquery',
+    planner_policy=PlannerPolicy(
+        movement=MovementMode.ALLOW, allow_federation=False, allow_staging=True
+    ),
+    staging_routes=(
+        StagingRoute(
+            bucket='example-airsql-staging',
+            scheme='gs',
+            region='us-central1',
+            formats=('parquet',),
+            conn_id='bq_analytics',
+        ),
+    ),
+)
+def customer_revenue():
+    return """
+    SELECT c.customer_id, SUM(o.amount_usd) AS total_revenue_usd
+    FROM customers AS c
+    INNER JOIN orders AS o ON c.customer_id = o.customer_id
+    WHERE c.country = 'BR' AND o.status = 'paid'
+    GROUP BY c.customer_id
+    """
+```
+
 ## Operações Relacionadas
 
 - [`@sql.append`](append.md) - Adicionar a uma tabela existente (sem truncar)
