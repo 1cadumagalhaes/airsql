@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from airsql.analysis.types import (
     _MAX_PARTS,
@@ -17,8 +18,18 @@ from airsql.analysis.types import (
     TableIdentifier,
     UnsupportedDialectError,
 )
+from airsql.async_metadata import (
+    BoundedAsyncConfig,
+    MetadataBatchResult,
+    TableSchemaValue,
+    _ensure_no_running_loop,
+    lookup_table_schemas_async,
+)
 from airsql.schema import SchemaSpec
 from airsql.table import Table
+
+if TYPE_CHECKING:
+    from airsql.async_metadata import BackendResolver, TableSchemaFetcher
 
 
 def _strip_quotes(raw: str) -> tuple[str, bool]:
@@ -447,8 +458,116 @@ class NormalizedSchemaCatalog:
             _insert_mapping_entry(mapping, table, dialect)
         return mapping
 
+    def to_schema_input(self) -> tuple[tuple[TableIdentifier, dict[str, str]], ...]:
+        """Return ``(identifier, columns_dict)`` pairs for analysis entry points."""
+        return tuple((table.identifier, dict(table.columns)) for table in self.tables)
+
+    @classmethod
+    async def from_tables_async(
+        cls,
+        tables: Sequence[Table],
+        *,
+        dialect: AnalysisDialect,
+        fetcher: TableSchemaFetcher | None = None,
+        backend_resolver: BackendResolver | None = None,
+        default_catalog: str | None = None,
+        default_schema: str | None = None,
+        config: BoundedAsyncConfig | None = None,
+    ) -> SchemaCatalogLookupResult:
+        """Fetch table schemas concurrently and build a normalized catalog."""
+        if dialect not in SUPPORTED_DIALECTS:
+            raise UnsupportedDialectError(
+                f'Unsupported SQL dialect: {dialect!r}', dialect=dialect
+            )
+        table_list = tuple(tables)
+        batch = await lookup_table_schemas_async(
+            table_list,
+            fetcher=fetcher,
+            backend_resolver=backend_resolver,
+            config=config,
+        )
+        pairs: list[tuple[Table, TableSchemaValue]] = []
+        for item in batch.items:
+            if not item.ok or item.value is None:
+                continue
+            is_non_empty = (
+                bool(item.value.columns)
+                if isinstance(item.value, SchemaSpec)
+                else bool(item.value)
+            )
+            if is_non_empty:
+                pairs.append((table_list[item.index], item.value))
+        catalog = cls.from_input(
+            pairs,
+            dialect=dialect,
+            default_catalog=default_catalog,
+            default_schema=default_schema,
+        )
+        return SchemaCatalogLookupResult(catalog=catalog, batch=batch)
+
+    @classmethod
+    def from_tables(
+        cls,
+        tables: Sequence[Table],
+        *,
+        dialect: AnalysisDialect,
+        fetcher: TableSchemaFetcher | None = None,
+        backend_resolver: BackendResolver | None = None,
+        default_catalog: str | None = None,
+        default_schema: str | None = None,
+        config: BoundedAsyncConfig | None = None,
+    ) -> SchemaCatalogLookupResult:
+        """Synchronously fetch table schemas concurrently and build a catalog."""
+        if dialect not in SUPPORTED_DIALECTS:
+            raise UnsupportedDialectError(
+                f'Unsupported SQL dialect: {dialect!r}', dialect=dialect
+            )
+        _ensure_no_running_loop(
+            'NormalizedSchemaCatalog.from_tables',
+            'NormalizedSchemaCatalog.from_tables_async',
+        )
+        return asyncio.run(
+            cls.from_tables_async(
+                tables,
+                dialect=dialect,
+                fetcher=fetcher,
+                backend_resolver=backend_resolver,
+                default_catalog=default_catalog,
+                default_schema=default_schema,
+                config=config,
+            )
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SchemaCatalogLookupResult:
+    """Result of resolving a normalized schema catalog from table references."""
+
+    catalog: NormalizedSchemaCatalog
+    batch: MetadataBatchResult[TableSchemaValue]
+
+    @property
+    def all_succeeded(self) -> bool:
+        """Return True when every table schema lookup succeeded."""
+        return self.batch.all_succeeded
+
+    @property
+    def failed_tables(self) -> tuple[str, ...]:
+        """Return keys for table lookups that did not succeed."""
+        return tuple(item.key for item in self.batch.items if not item.ok)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable representation."""
+        return {
+            'catalog': [table.to_dict() for table in self.catalog.tables],
+            'batch': self.batch.to_dict(),
+            'all_succeeded': self.all_succeeded,
+            'failed_tables': list(self.failed_tables),
+        }
+
 
 __all__ = [
     'NormalizedSchemaCatalog',
     'NormalizedTableSchema',
+    'SchemaCatalogLookupResult',
 ]

@@ -1217,3 +1217,7 @@ Predicados SQL brutos (`where`, `delete_where`, `update_where`) são fragmentos 
 ### Uso de Memória Entre Bancos de Dados
 
 Decorators `@sql.*` entre bancos de dados diferentes (como `@sql.extract_and_load` e `@sql.extract_and_merge`) materializam resultados intermediários como DataFrames do pandas na memória do worker. Para grandes volumes de dados, dê preferência aos operadores de transferência com staging no GCS (`BigQueryToPostgresOperator` e `PostgresToBigQueryOperator`).
+
+### I/O Assíncrono Limitado para Metadados
+
+Para consultas independentes e curtas de metadados (introspecção de schema, checagem de existência de tabelas e resolução de catálogo), `airsql.async_metadata` sobrepõe o I/O com limites por conexão (`max_concurrency_per_conn`, padrão `4`) e limite global opcional (`max_total_concurrency`) adquiridos na ordem estrita `conn_sem` → `global_sem`, evitando *head-of-line starvation*. Hooks síncronos são enviados para um `ThreadPoolExecutor` limitado para não bloquear o event loop, e mensagens de erro passam por `redact_secret_text()`. Essa camada nunca substitui triggers deferrable do Airflow (`BigQueryInsertJobTrigger`, `PostgresSqlSensorTrigger` ou watcher triggers) para jobs remotos de longa duração. Veja [I/O Assíncrono Limitado para Metadados](architecture/async-metadata.md).
