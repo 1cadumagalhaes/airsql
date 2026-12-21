@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 
-from airflow.sdk import BaseSensorOperator, TaskGroup
+from airflow.sdk import Asset, BaseSensorOperator, TaskGroup
 from airflow.sdk.exceptions import (
     AirflowException,
     AirflowSensorTimeout,
@@ -20,6 +20,7 @@ from airflow.sdk.exceptions import (
 from airflow.triggers.base import BaseTrigger, TriggerEvent
 
 from airsql import _recovery
+from airsql._assets import WriteMetrics, init_auto_outlets, publish_write_metrics
 from airsql._lineage import build_openlineage_facets
 from airsql._recovery import _parse_version_tuple
 from airsql.operators import split_operator_kwargs
@@ -49,6 +50,7 @@ from airsql.transfers.multi import (
     _resolve_destination,
     _resolve_item_id,
     _sanitize_bounded_text,
+    _strip_outlet_events,
     _validate_shared_defaults,
     _validate_transfers_arg,
     watcher_item_xcom_key,
@@ -658,6 +660,7 @@ class MultiTransferWatcherSensor(BaseSensorOperator):
             )
         if not deferrable and start_from_trigger is True:
             raise ValueError('start_from_trigger=True requires deferrable=True')
+        user_supplied_outlets = 'outlets' in kwargs
         super().__init__(
             poke_interval=poke_interval,
             timeout=timeout,
@@ -679,8 +682,12 @@ class MultiTransferWatcherSensor(BaseSensorOperator):
         self.last_result: dict[str, Any] | None = None
         self._active_child_op: BaseOperator | None = None
         self._openlineage_schema_map: dict[str, dict[str, str]] = {}
+        self._target_outlets: tuple[Asset, ...] = ()
         self._configure_start_from_trigger(deferrable, start_from_trigger)
-        self._init_asset_parity(emit_asset)
+        self._init_asset_parity(
+            emit_asset,
+            user_supplied_outlets=user_supplied_outlets,
+        )
 
     def _configure_start_from_trigger(
         self,
@@ -716,8 +723,14 @@ class MultiTransferWatcherSensor(BaseSensorOperator):
             timeout=_timeout_timedelta(self.timeout),
         )
 
-    def _init_asset_parity(self, emit_asset: bool) -> None:
+    def _init_asset_parity(
+        self,
+        emit_asset: bool,
+        *,
+        user_supplied_outlets: bool = False,
+    ) -> None:
         if not emit_asset or self.item_config.get('emit_asset', True) is False:
+            init_auto_outlets(self, (), user_supplied=True)
             return
         child = _instantiate_item_operator(
             self.item_index,
@@ -727,8 +740,11 @@ class MultiTransferWatcherSensor(BaseSensorOperator):
         )
         if not self.inlets:
             self.inlets = _dedup_assets(child.inlets or [])
+        child_outlets = _dedup_assets(child.outlets or [])
+        self._target_outlets = tuple(child_outlets)
         if not self.outlets:
-            self.outlets = _dedup_assets(child.outlets or [])
+            self.outlets = child_outlets
+        init_auto_outlets(self, child_outlets, user_supplied=user_supplied_outlets)
         self._openlineage_schema_map.update(_extract_child_schemas(child))
 
     def get_openlineage_facets_on_start(self) -> object:
@@ -870,6 +886,82 @@ class MultiTransferWatcherSensor(BaseSensorOperator):
         info = _rendered_destination_info(self.direction, op)
         return info[1] if info is not None else ''
 
+    def _publish_watcher_outcome(
+        self,
+        context: Context,
+        result: Mapping[str, Any] | None,
+    ) -> None:
+        if not self.emit_asset or self.item_config.get('emit_asset', True) is False:
+            return
+        summary = (
+            result.get('summary')
+            if isinstance(result, Mapping)
+            and isinstance(result.get('summary'), Mapping)
+            else None
+        )
+        is_dry = bool(
+            self.is_dry_run
+            or self.item_config.get('dry_run', False)
+            or (isinstance(result, Mapping) and result.get('dry_run'))
+            or (summary is not None and summary.get('dry_run'))
+        )
+        target_assets = self._target_outlets or tuple(
+            a for a in (self.outlets or ()) if isinstance(a, Asset)
+        )
+        if is_dry:
+            publish_write_metrics(
+                self,
+                context,
+                summary=summary,
+                target_assets=target_assets,
+                dry_run=True,
+            )
+            return
+        if not isinstance(result, Mapping):
+            return
+        prefer_extracted = self.direction == 'postgres_to_gcs'
+        if summary is not None:
+            op_fallback = (
+                None
+                if summary.get('operation_type')
+                else (str(result.get('operation_type') or self.direction) or None)
+            )
+            dur_fallback = (
+                None
+                if summary.get('duration_seconds') is not None
+                else result.get('duration_seconds')
+            )
+            publish_write_metrics(
+                self,
+                context,
+                summary=summary,
+                target_assets=target_assets,
+                dry_run=False,
+                metrics=WriteMetrics(
+                    operation=op_fallback,
+                    duration=(
+                        dur_fallback
+                        if isinstance(dur_fallback, (int, float))
+                        and not isinstance(dur_fallback, bool)
+                        else None
+                    ),
+                    prefer_extracted_rows=prefer_extracted,
+                ),
+            )
+            return
+        op_name = str(result.get('operation_type') or self.direction) or None
+        publish_write_metrics(
+            self,
+            context,
+            summary=result,
+            target_assets=target_assets,
+            dry_run=False,
+            metrics=WriteMetrics(
+                operation=op_name,
+                prefer_extracted_rows=prefer_extracted,
+            ),
+        )
+
     def _execute_fallback_item(self, context: Context) -> dict[str, Any]:
         run_cfg, effective_dry_run = self._prepare_fallback_config(context)
         op = self._instantiate_fallback_operator(context, run_cfg)
@@ -878,7 +970,7 @@ class MultiTransferWatcherSensor(BaseSensorOperator):
         t0 = time.monotonic()
         self._active_child_op = op
         try:
-            exec_result = op.execute(context)
+            exec_result = op.execute(_strip_outlet_events(context))
         except TaskDeferred as exc:
             raise AirflowException(
                 f'Deferrable child transfer {self.item_id!r} cannot defer '
@@ -906,6 +998,7 @@ class MultiTransferWatcherSensor(BaseSensorOperator):
         result['error'] = None
         result['fallback_executed'] = True
         self.last_result = result
+        self._publish_watcher_outcome(context, result)
         return result
 
     def execute(self, context: Context) -> Any:  # noqa: ANN401
@@ -937,6 +1030,7 @@ class MultiTransferWatcherSensor(BaseSensorOperator):
             )
             return None
         super().execute(context)
+        self._publish_watcher_outcome(context, self.last_result)
         return self.last_result
 
     def _sync_fetch_batch_payload(
@@ -1106,6 +1200,7 @@ class MultiTransferWatcherSensor(BaseSensorOperator):
                     'success without a payload'
                 )
             self.last_result = dict(payload_raw)
+            self._publish_watcher_outcome(context, self.last_result)
             return self.last_result
         self._raise_non_success_event(event, status, payload)
         raise AssertionError('unreachable')

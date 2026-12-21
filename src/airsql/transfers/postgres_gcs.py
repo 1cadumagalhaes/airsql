@@ -8,6 +8,13 @@ from typing import TYPE_CHECKING, Any
 from airflow.sdk import Asset, BaseOperator, ObjectStoragePath
 
 from airsql import modes
+from airsql._assets import (
+    WriteMetrics,
+    init_auto_outlets,
+    publish_write_metrics,
+    resolve_target_assets,
+    suppress_auto_outlets,
+)
 from airsql._lineage import build_openlineage_facets, is_transient_staging_uri
 from airsql.enums import PostgresExportFormat
 from airsql.storage import (
@@ -130,6 +137,7 @@ class PostgresToGCSOperator(BaseOperator):
         storage_conn_id: str | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
+        user_supplied_outlets = 'outlets' in kwargs
         super().__init__(**kwargs)
         if destination_path is not None and any(
             v is not None for v in (bucket_name, bucket, object_name, filename)
@@ -178,6 +186,11 @@ class PostgresToGCSOperator(BaseOperator):
                 self.outlets = _default_outlets(self)
         self.inlets = _strip_transient_assets(self.inlets)
         self.outlets = _strip_transient_assets(self.outlets)
+        init_auto_outlets(
+            self,
+            [o for o in (self.outlets or ()) if isinstance(o, Asset)],
+            user_supplied=user_supplied_outlets or not emit_asset,
+        )
 
     def _openlineage_schemas(self) -> dict[str, dict[str, str]]:
         if not self.schema_overrides:
@@ -269,9 +282,22 @@ class PostgresToGCSOperator(BaseOperator):
                 return None
         return eff_gcp_conn
 
+    def _publish_export_metrics(
+        self, context: Mapping[str, Any] | None, dest_uri: str
+    ) -> None:
+        target_assets = resolve_target_assets(self, [Asset(uri=dest_uri)])
+        publish_write_metrics(
+            self,
+            context,
+            summary=self.last_summary,
+            target_assets=target_assets,
+            metrics=WriteMetrics(prefer_extracted_rows=True),
+        )
+
     def _execute_destination_path(
         self,
         destination_path: ObjectStoragePath | str,
+        context: Context | None = None,
     ) -> str:
         dest_parsed, dest_conn = parse_storage_path(destination_path)
         sch_parsed, sch_conn = (
@@ -280,6 +306,7 @@ class PostgresToGCSOperator(BaseOperator):
             else (None, None)
         )
         if self._dry_run:
+            suppress_auto_outlets(self)
             self.last_uploaded_objects = {}
             u = to_asset_uri(dest_parsed)
             self.log.info('[DRY RUN] Export PG -> %s', u)
@@ -315,6 +342,7 @@ class PostgresToGCSOperator(BaseOperator):
             self.actual_export_format = res.export_format
             self.last_summary = res.summary
             self.last_uploaded_objects = dict(res.uploaded_objects)
+            self._publish_export_metrics(context, res.gcs_uri)
             return res.gcs_uri
 
         dest_resolved, _ = resolve_filesystem(
@@ -357,15 +385,17 @@ class PostgresToGCSOperator(BaseOperator):
         self.actual_export_format = res.export_format
         self.last_summary = res.summary
         self.last_uploaded_objects = adapter.map_receipts_to_uris(res.uploaded_objects)
-        return adapter.uri_for_key(res.object_name)
+        dest_uri = adapter.uri_for_key(res.object_name)
+        self._publish_export_metrics(context, dest_uri)
+        return dest_uri
 
     def execute(self, context: Context) -> str:
         """Execute PostgreSQL-to-GCS export or return immediately in dry-run mode."""
-        _ = context
         if self.destination_path is not None:
-            return self._execute_destination_path(self.destination_path)
+            return self._execute_destination_path(self.destination_path, context)
         bkt, obj, st = self.bucket_name, self.object_name, self.source_table
         if self._dry_run:
+            suppress_auto_outlets(self)
             self.last_uploaded_objects = {}
             u = f'gs://{bkt}/{obj}'
             self.log.info('[DRY RUN] Export PG -> %s', u)
@@ -396,4 +426,5 @@ class PostgresToGCSOperator(BaseOperator):
         self.object_name = self.filename = res.object_name
         self.actual_export_format, self.last_summary = res.export_format, res.summary
         self.last_uploaded_objects = dict(res.uploaded_objects)
+        self._publish_export_metrics(context, res.gcs_uri)
         return res.gcs_uri

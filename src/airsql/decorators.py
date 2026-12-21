@@ -24,7 +24,7 @@ from airsql.definition import (
 )
 
 if TYPE_CHECKING:
-    from airflow.sdk import Context
+    from airflow.sdk import Asset, Context
     from airflow.sdk.bases.decorator import TaskDecorator
 
     from airsql.definition import SQLProvider, SQLTransformationDefinition
@@ -191,14 +191,18 @@ def _prep_op(
     dry: bool,
     source_table: 'Table | Sequence[Table] | None' = None,
     sources: 'Mapping[str, Table] | None' = None,
-) -> tuple[dict[str, Any], dict[str, Any], bool]:
+) -> tuple[dict[str, Any], dict[str, Any], bool, tuple['Asset', ...]]:
     op_kw, clean = _ops.split_operator_kwargs(tv)
+    user_supplied_outlets = 'outlets' in op_kw
+    auto_outlets: tuple[Asset, ...] = (
+        () if (user_supplied_outlets or out is None) else (out.as_asset(),)
+    )
     if out is not None:
         op_kw.setdefault('outlets', [out.as_asset()])
     inlets = _ops.collect_inlet_assets(source_table, clean, sources)
     if inlets:
         op_kw.setdefault('inlets', inlets)
-    return op_kw, clean, bool(clean.pop('dry_run', dry))
+    return op_kw, clean, bool(clean.pop('dry_run', dry)), auto_outlets
 
 
 class _SQLCallableMixin(DecoratedOperator):
@@ -643,7 +647,7 @@ class _SQLLoadDecoratedOperator(DecoratedOperator, _ops._SQLLoadOperator):
                 rctx = _render_context(ctx, {}, self.template_vars, bound, None)
                 render_fn = _ops._make_renderer(self, rctx, self._jinja_env)
                 resolved_source = _ops._render_storage_path(resolved_source, render_fn)
-        return self._execute_resolved_load(resolved_source)
+        return self._execute_resolved_load(resolved_source, context)
 
 
 def _apply_operator_kwarg_splits(
@@ -683,7 +687,7 @@ def _init_kwargs(
     planning: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     plan = dict(planning or {})
-    op_kw, clean, eff_dry = _prep_op(
+    op_kw, clean, eff_dry, auto_outlets = _prep_op(
         template_vars,
         outlet or output_table,
         dry_run,
@@ -699,6 +703,8 @@ def _init_kwargs(
     _apply_operator_kwarg_splits(cls, clean, init_kwargs, effective_dry_run=eff_dry)
     init_kwargs.update(op_kw)
     init_kwargs.update(plan)
+    if issubclass(cls, (_ops.SQLToTableOperator, _ops._SQLLoadOperator)):
+        init_kwargs['_airsql_auto_outlets'] = auto_outlets
     init_kwargs['template_vars'] = dict(clean)
     init_kwargs['dynamic_params'] = dict(clean)
     return init_kwargs, multiple_outputs
@@ -764,13 +770,14 @@ class SQLDecorators:
         def dec(fn: _Fn) -> _Fn:
             @wraps(fn)
             def wrap(*args: object, **kw: object) -> object:
-                op_kw, dyn, eff_dry = _prep_op(ekw, out, dry)
+                op_kw, dyn, eff_dry, auto_outlets = _prep_op(ekw, out, dry)
                 op_kw.setdefault('task_id', _fname(fn))
                 base: dict[str, Any] = {
                     'dataframe': df,
                     'output_table': out,
                     'dry_run_flag': eff_dry,
                     'dynamic_params': dyn,
+                    '_airsql_auto_outlets': auto_outlets,
                 }
                 if df is None:
                     base['dataframe_callable'] = fn
@@ -1527,7 +1534,9 @@ class SQLDecorators:
         Returns:
             An Airflow TaskFlow decorator returning ``str(output_table)``.
         """
-        op_kw, clean, eff_dry = _prep_op(dict(extra_kwargs), output_table, dry_run)
+        op_kw, clean, eff_dry, auto_outlets = _prep_op(
+            dict(extra_kwargs), output_table, dry_run
+        )
         multiple_outputs = bool(op_kw.pop('multiple_outputs', False))
         init_kwargs: dict[str, Any] = {
             'output_table': output_table,
@@ -1540,6 +1549,7 @@ class SQLDecorators:
             'evolve_schema': evolve_schema,
             'timestamp_column': timestamp_column,
             'dry_run_flag': eff_dry,
+            '_airsql_auto_outlets': auto_outlets,
         }
         for key in _LOAD_EXEC_KEYS:
             if key in clean:

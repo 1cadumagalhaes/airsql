@@ -15,6 +15,13 @@ from airflow.sdk import Asset, BaseOperator, ObjectStoragePath, XComArg
 from airflow.sdk.exceptions import AirflowException, AirflowTaskTimeout
 
 from airsql import enums
+from airsql._assets import (
+    WriteMetrics,
+    init_auto_outlets,
+    publish_write_metrics,
+    resolve_target_assets,
+    suppress_auto_outlets,
+)
 from airsql._extras import require_attr, require_module
 from airsql._lineage import (
     build_openlineage_facets,
@@ -140,13 +147,30 @@ def _raise_if_job_error(job: Any, operation: str, job_id: str) -> None:  # noqa:
         )
 
 
-def _compute_load_rows(operation: str, job: Any, rows_input: int) -> int:  # noqa: ANN401
-    if operation != 'bigquery_load':
-        return 0
-    out_rows = getattr(job, 'output_rows', None)
-    if isinstance(out_rows, int) and not isinstance(out_rows, bool):
-        return out_rows
-    return rows_input
+def _aggregate_file_metrics(
+    items: Sequence[tuple[int, bool, int | None] | None],
+) -> tuple[int, bool, int | None]:
+    total_rows = 0
+    all_rows_measured = bool(items)
+    total_bytes = 0
+    all_bytes_measured = bool(items)
+    for item in items:
+        if item is None:
+            return (0, False, None)
+        rows, rows_measured, file_bytes = item
+        if rows_measured:
+            total_rows += rows
+        else:
+            all_rows_measured = False
+        if file_bytes is not None:
+            total_bytes += file_bytes
+        else:
+            all_bytes_measured = False
+    return (
+        total_rows if all_rows_measured else 0,
+        all_rows_measured,
+        total_bytes if all_bytes_measured else None,
+    )
 
 
 def _extract_str(source: Mapping[str, Any] | None, key: str) -> str | None:
@@ -447,6 +471,7 @@ class _JobExecutionSpec:
     format_used: str
     started_at: float
     phase_key: str = 'main'
+    publish_metrics: bool = True
 
     def metadata(self) -> dict[str, str | int]:
         return {
@@ -556,7 +581,9 @@ class _BigQueryAssetOperator(BaseOperator):
     cancel_on_kill: bool
     durable: bool
     job_timeout_ms: int | None
+    last_summary: OperationSummary | None
     _active_bq_job: tuple[str, str | None, str | None] | None
+    _last_file_metrics: tuple[int, bool, int | None] | None
     _default_operation: str = 'bigquery_job'
 
     def _default_format_used(self) -> str:
@@ -577,6 +604,7 @@ class _BigQueryAssetOperator(BaseOperator):
         self.durable = durable
         self.job_timeout_ms = job_timeout_ms
         self._active_bq_job = None
+        self._last_file_metrics = None
 
     def _openlineage_schemas(self) -> dict[str, dict[str, str]]:
         return {}
@@ -686,21 +714,95 @@ class _BigQueryAssetOperator(BaseOperator):
             )
         )
 
-    def _log_summary(
+    @staticmethod
+    def _extract_job_bytes(job: Any) -> int | None:  # noqa: ANN401
+        for attr in ('total_bytes_processed', 'input_file_bytes', 'output_bytes'):
+            val = getattr(job, attr, None)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                return val
+        return None
+
+    @staticmethod
+    def _extract_job_rows(
+        operation: str,
+        job: Any,  # noqa: ANN401
+        rows_input: int,
+    ) -> tuple[int, bool]:
+        out_rows = getattr(job, 'output_rows', None)
+        if (
+            isinstance(out_rows, int)
+            and not isinstance(out_rows, bool)
+            and out_rows >= 0
+        ):
+            return (out_rows, True)
+        if operation == 'bigquery_load' and rows_input > 0:
+            return (rows_input, True)
+        return (0, False)
+
+    def _target_assets(self) -> list[Asset]:
+        return list(
+            resolve_target_assets(
+                self,
+                [
+                    Asset(
+                        uri=build_asset_uri(
+                            'bigquery', self.gcp_conn_id, self.destination_table_id
+                        )
+                    )
+                ],
+            )
+        )
+
+    def _record_and_publish_summary(
         self,
+        context: Mapping[str, Any] | None,
         *,
         operation: str,
         rows_loaded: int,
+        rows_measured: bool,
         started_at: float,
         format_used: str,
-    ) -> None:
+        bytes_processed: int | None = None,
+    ) -> OperationSummary:
         summary = OperationSummary(
             operation_type=operation,
             rows_loaded=rows_loaded,
             duration_seconds=time.monotonic() - started_at,
             format_used=format_used,
+            bytes_processed=bytes_processed,
         )
+        self.last_summary = summary
         self.log.info(summary.to_log_summary())
+        publish_write_metrics(
+            self,
+            context,
+            summary=summary,
+            target_assets=self._target_assets(),
+            metrics=WriteMetrics(rows_measured=rows_measured),
+        )
+        return summary
+
+    def _complete_job_metrics(
+        self,
+        context: Mapping[str, Any] | None,
+        spec: _JobExecutionSpec,
+        job: Any,  # noqa: ANN401
+    ) -> None:
+        rows_loaded, rows_measured = self._extract_job_rows(
+            spec.operation, job, spec.rows_input
+        )
+        bytes_processed = self._extract_job_bytes(job)
+        self._last_file_metrics = (rows_loaded, rows_measured, bytes_processed)
+        if spec.publish_metrics:
+            self._record_and_publish_summary(
+                context,
+                operation=spec.operation,
+                rows_loaded=rows_loaded,
+                rows_measured=rows_measured,
+                started_at=spec.started_at,
+                format_used=spec.format_used,
+                bytes_processed=bytes_processed,
+            )
 
     def _execute_legacy_sync(
         self,
@@ -709,6 +811,7 @@ class _BigQueryAssetOperator(BaseOperator):
         default_project: str | None,
         location: str | None,
         submit_fn: Callable[[str | None], Any],
+        context: Mapping[str, Any] | None = None,
     ) -> str:
         timeout_s = resolve_timeout_seconds(
             execution_timeout=getattr(self, 'execution_timeout', None),
@@ -729,12 +832,7 @@ class _BigQueryAssetOperator(BaseOperator):
             _raise_if_job_error(job, spec.operation, job_id)
         finally:
             self._active_bq_job = None
-        self._log_summary(
-            operation=spec.operation,
-            rows_loaded=_compute_load_rows(spec.operation, job, spec.rows_input),
-            started_at=spec.started_at,
-            format_used=spec.format_used,
-        )
+        self._complete_job_metrics(context, spec, job)
         return spec.destination_table_id
 
     def _finalize_job(
@@ -750,6 +848,7 @@ class _BigQueryAssetOperator(BaseOperator):
         generation: int,
         deadline_dt: datetime | None,
         deadline_iso: str | None,
+        context: Mapping[str, Any] | None = None,
     ) -> str:
         metadata = spec.metadata()
         remaining = remaining_timeout(deadline_dt)
@@ -812,12 +911,7 @@ class _BigQueryAssetOperator(BaseOperator):
             deadline_iso=deadline_iso,
             metadata=metadata,
         )
-        self._log_summary(
-            operation=spec.operation,
-            rows_loaded=_compute_load_rows(spec.operation, job, spec.rows_input),
-            started_at=spec.started_at,
-            format_used=spec.format_used,
-        )
+        self._complete_job_metrics(context, spec, job)
         return spec.destination_table_id
 
     def _fail_reconciled_job(
@@ -857,6 +951,7 @@ class _BigQueryAssetOperator(BaseOperator):
         spec: _JobExecutionSpec,
         default_project: str | None,
         deadline_dt: datetime | None,
+        context: Mapping[str, Any] | None = None,
     ) -> str:
         cp = reconciled.checkpoint
         if reconciled.state == 'failed':
@@ -873,6 +968,7 @@ class _BigQueryAssetOperator(BaseOperator):
                 generation=cp.generation,
                 deadline_dt=deadline_dt,
                 deadline_iso=cp.deadline_iso,
+                context=context,
             )
         remaining = remaining_timeout(deadline_dt)
         if remaining is not None and remaining.total_seconds() <= 0:
@@ -945,6 +1041,7 @@ class _BigQueryAssetOperator(BaseOperator):
                 default_project=default_project,
                 location=location,
                 submit_fn=submit_fn,
+                context=context,
             )
         identity = (
             extract_task_identity(context, fallback_task_id=self.task_id)
@@ -997,6 +1094,7 @@ class _BigQueryAssetOperator(BaseOperator):
                 spec=spec,
                 default_project=default_project,
                 deadline_dt=deadline_dt,
+                context=context,
             )
         if reconciled.state == 'failed':
             self._fail_reconciled_job(store=store, reconciled=reconciled, spec=spec)
@@ -1011,6 +1109,7 @@ class _BigQueryAssetOperator(BaseOperator):
             generation=cp.generation,
             deadline_dt=deadline_dt,
             deadline_iso=cp.deadline_iso,
+            context=context,
         )
 
     def _resolve_deferred_state(
@@ -1150,6 +1249,7 @@ class _BigQueryAssetOperator(BaseOperator):
             generation=state.generation,
             deadline_dt=deadline_dt,
             deadline_iso=state.deadline_iso,
+            context=context,
         )
 
 
@@ -1228,6 +1328,7 @@ class BigQueryCopyTableOperator(_BigQueryAssetOperator):
         wd, cd = _validate_dispositions(write_disposition, create_disposition)
         source_table_ids = [_extract_table_id(src) for src in raw_sources]
         destination_table_id = _extract_table_id(destination_table)
+        user_supplied_outlets = 'outlets' in kwargs
         if emit_asset:
             _set_default_assets(
                 kwargs,
@@ -1237,6 +1338,12 @@ class BigQueryCopyTableOperator(_BigQueryAssetOperator):
         super().__init__(**kwargs)
         self.inlets = _strip_transient_assets(self.inlets)
         self.outlets = _strip_transient_assets(self.outlets)
+        init_auto_outlets(
+            self,
+            [o for o in (self.outlets or ()) if isinstance(o, Asset)],
+            user_supplied=user_supplied_outlets or not emit_asset,
+        )
+        self.last_summary: OperationSummary | None = None
         self.source_table_ids = source_table_ids
         self.destination_table_id = destination_table_id
         self.gcp_conn_id = conn_id
@@ -1261,6 +1368,8 @@ class BigQueryCopyTableOperator(_BigQueryAssetOperator):
                 format_used='bigquery',
                 dry_run=True,
             )
+            self.last_summary = summary
+            suppress_auto_outlets(self)
             self.log.info(summary.to_log_summary())
             return self.destination_table_id
 
@@ -1402,6 +1511,7 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
         if '' in clusters:
             raise ValueError('cluster_fields cannot contain empty values')
         destination_table_id = _extract_table_id(destination_table)
+        user_supplied_outlets = 'outlets' in kwargs
         if emit_asset:
             inferred_inlets = (
                 [
@@ -1422,6 +1532,12 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
         super().__init__(**kwargs)
         self.inlets = _strip_transient_assets(self.inlets)
         self.outlets = _strip_transient_assets(self.outlets)
+        init_auto_outlets(
+            self,
+            [o for o in (self.outlets or ()) if isinstance(o, Asset)],
+            user_supplied=user_supplied_outlets or not emit_asset,
+        )
+        self.last_summary: OperationSummary | None = None
         self.destination_table_id = destination_table_id
         self.records = records
         self.source_uris = uris
@@ -1552,6 +1668,7 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
                 submit_fn=_submit_single,
             )
 
+        collected_metrics: list[tuple[int, bool, int | None] | None] = []
         for idx, path in enumerate(expanded):
             wd = self.write_disposition if idx == 0 else 'WRITE_APPEND'
             cd = self.create_disposition if idx == 0 else 'CREATE_IF_NEEDED'
@@ -1579,6 +1696,7 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
                 format_used=self.source_format.lower(),
                 started_at=t0,
                 phase_key=f'file_{idx}',
+                publish_metrics=False,
             )
 
             def _submit_file(
@@ -1595,6 +1713,7 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
                         **_optional_job_id_kw(job_id),
                     )
 
+            self._last_file_metrics = None
             self._execute_with_recovery(
                 context=context,
                 client=client,
@@ -1603,6 +1722,19 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
                 spec=spec,
                 submit_fn=_submit_file,
             )
+            collected_metrics.append(self._last_file_metrics)
+        total_rows, rows_measured, total_bytes = _aggregate_file_metrics(
+            collected_metrics
+        )
+        self._record_and_publish_summary(
+            context,
+            operation='bigquery_load',
+            rows_loaded=total_rows,
+            rows_measured=rows_measured,
+            started_at=t0,
+            format_used=self.source_format.lower(),
+            bytes_processed=total_bytes,
+        )
         return dst
 
     def execute(self, context: Context) -> str:
@@ -1615,6 +1747,8 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
                 format_used=self.source_format.lower(),
                 dry_run=True,
             )
+            self.last_summary = summary
+            suppress_auto_outlets(self)
             self.log.info(summary.to_log_summary())
             return self.destination_table_id
         if records is not None and len(records) == 0:
@@ -1623,6 +1757,8 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
                 rows_loaded=0,
                 format_used=self.source_format.lower(),
             )
+            self.last_summary = summary
+            suppress_auto_outlets(self)
             self.log.info(summary.to_log_summary())
             return self.destination_table_id
 

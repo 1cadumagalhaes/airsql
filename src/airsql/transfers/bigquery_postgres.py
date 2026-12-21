@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import uuid
 from collections.abc import Mapping
@@ -9,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
-from airflow.sdk import BaseOperator
+from airflow.sdk import Asset, BaseOperator
 from airflow.sdk.exceptions import (
     AirflowException,
     AirflowTaskTimeout,
@@ -17,6 +18,13 @@ from airflow.sdk.exceptions import (
 )
 
 from airsql import enums, modes
+from airsql._assets import (
+    WriteMetrics,
+    init_auto_outlets,
+    publish_write_metrics,
+    resolve_target_assets,
+    suppress_auto_outlets,
+)
 from airsql._extras import optional_exception_types, require_attr, require_module
 from airsql._lineage import build_openlineage_facets, is_transient_staging_uri
 from airsql._recovery import (
@@ -124,6 +132,71 @@ class _ManagedState:
     op_fingerprint: str = ''
     checkpoint_job_id: str = 'pending'
     stage: str = 'bq_export_pending'
+    summary_operation: str | None = None
+    summary_rows: int | None = None
+    summary_duration: float | None = None
+    summary_bytes: int | None = None
+    summary_file_size_mb: float | None = None
+    summary_format: str | None = None
+
+
+def _non_bool_non_negative_int(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _non_bool_non_negative_float(value: object) -> float | None:
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0
+    ):
+        return float(value)
+    return None
+
+
+def _stash_summary_fields(
+    state: _ManagedState, summary: modes.OperationSummary | None
+) -> None:
+    if summary is None:
+        return
+    state.summary_operation = summary.operation_type
+    state.summary_rows = _non_bool_non_negative_int(summary.rows_loaded)
+    state.summary_duration = _non_bool_non_negative_float(summary.duration_seconds)
+    state.summary_bytes = _non_bool_non_negative_int(summary.bytes_processed)
+    state.summary_file_size_mb = _non_bool_non_negative_float(summary.file_size_mb)
+    state.summary_format = summary.format_used
+
+
+def _restore_summary_from_meta(
+    meta: Mapping[str, Any],
+) -> modes.OperationSummary | None:
+    op_name = _extract_str(meta, 'summary_operation')
+    rows = _non_bool_non_negative_int(meta.get('summary_rows'))
+    duration = _non_bool_non_negative_float(meta.get('summary_duration'))
+    bytes_val = _non_bool_non_negative_int(meta.get('summary_bytes'))
+    file_mb = _non_bool_non_negative_float(meta.get('summary_file_size_mb'))
+    if (
+        op_name is None
+        and rows is None
+        and duration is None
+        and bytes_val is None
+        and file_mb is None
+    ):
+        return None
+    fmt = _extract_str(meta, 'summary_format') or 'parquet'
+    resolved_rows = rows if rows is not None else 0
+    return modes.OperationSummary(
+        operation_type=op_name or _TRANSFER_OPERATION,
+        rows_extracted=resolved_rows,
+        rows_loaded=resolved_rows,
+        duration_seconds=duration if duration is not None else 0.0,
+        file_size_mb=file_mb,
+        format_used=fmt,
+        bytes_processed=bytes_val,
+    )
 
 
 def _extract_str(source: Mapping[str, Any] | None, key: str) -> str | None:
@@ -482,6 +555,7 @@ class BigQueryToPostgresOperator(BaseOperator):
         schema_contract: SchemaContract | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
+        user_supplied_outlets = 'outlets' in kwargs
         super().__init__(**kwargs)
         fmt = export_format.lower()
         self._init_deferral(
@@ -524,21 +598,20 @@ class BigQueryToPostgresOperator(BaseOperator):
             create_if_missing=create_if_missing,
             evolve_schema=evolve_schema,
         )
-        self.source_project_dataset_table = source_project_dataset_table
-        self.source_table: str = source_project_dataset_table or ''
-        self.sql = sql
-        self.where = where
+        self._init_source_options(
+            source_project_dataset_table=source_project_dataset_table,
+            sql=sql,
+            where=where,
+            gcs_temp_path=gcs_temp_path,
+            fmt=fmt,
+            auto_detect_json_columns=auto_detect_json_columns,
+            check_source_exists=check_source_exists,
+            source_table_check_sql=source_table_check_sql,
+        )
         self.postgres_conn_id = postgres_conn_id
         self.destination_table = destination_table
         self.gcp_conn_id = gcp_conn_id
         self.gcs_bucket = gcs_bucket
-        self.gcs_temp_path = gcs_temp_path
-        self._explicit_gcs_temp_path = gcs_temp_path is not None
-        self._temp_path_isolated: bool = False
-        self.export_format = fmt
-        self.auto_detect_json_columns = auto_detect_json_columns
-        self.check_source_exists = check_source_exists
-        self.source_table_check_sql = source_table_check_sql
         self.conflict_columns: list[str] | None = (
             list(conflict_columns) if conflict_columns else None
         )
@@ -567,7 +640,31 @@ class BigQueryToPostgresOperator(BaseOperator):
         self.location = location
         self._render_hints: dict[str, Any] = {}
         self._last_bq_schema: dict[str, str] = {}
-        self._init_assets(emit_asset)
+        self._init_assets(emit_asset, user_supplied_outlets=user_supplied_outlets)
+
+    def _init_source_options(
+        self,
+        *,
+        source_project_dataset_table: str | None,
+        sql: str | None,
+        where: str | None,
+        gcs_temp_path: str | None,
+        fmt: str,
+        auto_detect_json_columns: bool,
+        check_source_exists: bool,
+        source_table_check_sql: str | None,
+    ) -> None:
+        self.source_project_dataset_table = source_project_dataset_table
+        self.source_table: str = source_project_dataset_table or ''
+        self.sql = sql
+        self.where = where
+        self.gcs_temp_path = gcs_temp_path
+        self._explicit_gcs_temp_path = gcs_temp_path is not None
+        self._temp_path_isolated: bool = False
+        self.export_format = fmt
+        self.auto_detect_json_columns = auto_detect_json_columns
+        self.check_source_exists = check_source_exists
+        self.source_table_check_sql = source_table_check_sql
 
     def _init_deferral(
         self,
@@ -641,27 +738,90 @@ class BigQueryToPostgresOperator(BaseOperator):
             raise ValueError("gcs_bucket is required when transfer_mode='gcs_staging'")
         return self.gcs_bucket
 
-    def _init_assets(self, emit_asset: bool) -> None:
-        if not emit_asset:
-            return
-        if not self.inlets:
-            self.inlets = (
-                [cmn.table_asset('bigquery', self.gcp_conn_id, self.source_table)]
-                if self.source_table
-                else []
-            )
-        self.inlets = [
-            asset for asset in self.inlets if not is_transient_staging_uri(asset.uri)
-        ]
-        if not self.outlets:
-            self.outlets = [
-                cmn.table_asset(
-                    'postgres', self.postgres_conn_id, self.destination_table
+    def _init_assets(
+        self, emit_asset: bool, *, user_supplied_outlets: bool = False
+    ) -> None:
+        if emit_asset:
+            if not self.inlets:
+                self.inlets = (
+                    [cmn.table_asset('bigquery', self.gcp_conn_id, self.source_table)]
+                    if self.source_table
+                    else []
                 )
+            self.inlets = [
+                asset
+                for asset in self.inlets
+                if not is_transient_staging_uri(asset.uri)
             ]
-        self.outlets = [
-            asset for asset in self.outlets if not is_transient_staging_uri(asset.uri)
-        ]
+            if not self.outlets:
+                self.outlets = [
+                    cmn.table_asset(
+                        'postgres', self.postgres_conn_id, self.destination_table
+                    )
+                ]
+            self.outlets = [
+                asset
+                for asset in self.outlets
+                if not is_transient_staging_uri(asset.uri)
+            ]
+        init_auto_outlets(
+            self,
+            [o for o in (self.outlets or ()) if isinstance(o, Asset)],
+            user_supplied=user_supplied_outlets or not emit_asset,
+        )
+
+    def _target_assets(self) -> list[Asset]:
+        return list(
+            resolve_target_assets(
+                self,
+                [
+                    cmn.table_asset(
+                        'postgres', self.postgres_conn_id, self.destination_table
+                    )
+                ],
+            )
+        )
+
+    def _publish_write_outcome(
+        self,
+        context: Mapping[str, Any] | None,
+        summary: modes.OperationSummary | None,
+        *,
+        dry: bool = False,
+    ) -> None:
+        target_assets = self._target_assets()
+        if dry:
+            suppress_auto_outlets(self, target_assets)
+            return
+        if summary is not None:
+            publish_write_metrics(
+                self,
+                context,
+                summary=summary,
+                target_assets=target_assets,
+            )
+
+    def _publish_cached_outcome(
+        self,
+        context: Mapping[str, Any] | None,
+        prior: JobCheckpoint | None,
+    ) -> None:
+        meta = prior.metadata if prior is not None else {}
+        restored = _restore_summary_from_meta(meta)
+        if restored is not None:
+            self.last_summary = restored
+            self._publish_write_outcome(context, restored)
+            return
+        publish_write_metrics(
+            self,
+            context,
+            target_assets=self._target_assets(),
+            metrics=WriteMetrics(
+                operation=_TRANSFER_OPERATION,
+                rows_measured=False,
+                duration_measured=False,
+            ),
+        )
 
     def render_template_fields(
         self,
@@ -907,7 +1067,7 @@ class BigQueryToPostgresOperator(BaseOperator):
         )
 
     def _state_metadata(self, state: _ManagedState) -> dict[str, Any]:
-        return {
+        meta: dict[str, Any] = {
             'stage': state.stage,
             'staging_out': state.staging_out,
             'staging_prefix': state.staging_prefix,
@@ -922,6 +1082,18 @@ class BigQueryToPostgresOperator(BaseOperator):
             'bq_project_id': state.bq_project_id,
             'bq_generation': state.bq_generation,
             'bq_fingerprint': state.bq_fingerprint,
+        }
+        optional_summary: dict[str, Any] = {
+            'summary_operation': state.summary_operation,
+            'summary_rows': state.summary_rows,
+            'summary_duration': state.summary_duration,
+            'summary_bytes': state.summary_bytes,
+            'summary_file_size_mb': state.summary_file_size_mb,
+            'summary_format': state.summary_format,
+        }
+        return {
+            **meta,
+            **{k: v for k, v in optional_summary.items() if v is not None},
         }
 
     def _save_transfer(
@@ -1140,6 +1312,7 @@ class BigQueryToPostgresOperator(BaseOperator):
 
     def _resume_pg_load_committed(
         self,
+        context: Context,
         store: TaskStateCheckpointStore,
         gcs_hook: Any,  # noqa: ANN401
         prior: JobCheckpoint,
@@ -1150,6 +1323,7 @@ class BigQueryToPostgresOperator(BaseOperator):
                 gcs_hook, self._require_gcs_bucket(), receipts, log=self.log
             )
         self._complete_transfer_from_prior(store, prior)
+        self._publish_cached_outcome(context, prior)
         return self.destination_table
 
     def _resume_export_done(
@@ -1327,10 +1501,11 @@ class BigQueryToPostgresOperator(BaseOperator):
         meta = dict(prior.metadata) if prior is not None else {}
         stage = _extract_str(meta, 'stage')
         if stage == 'completed':
+            self._publish_cached_outcome(context, prior)
             return dst
         gcs_hook = cmn.get_gcs_hook_cls()(gcp_conn_id=cid)
         if stage == 'pg_load_committed' and prior is not None:
-            return self._resume_pg_load_committed(store, gcs_hook, prior)
+            return self._resume_pg_load_committed(context, store, gcs_hook, prior)
         if prior is not None and stage == 'bq_export_pending':
             state = self._state_from_metadata(
                 prior, meta, stage='bq_export_pending', eff_loc=eff_loc
@@ -1751,22 +1926,27 @@ class BigQueryToPostgresOperator(BaseOperator):
             else list(state.staged_objects)
         )
         try:
-            GCSToPostgresOperator(
+            load_op = GCSToPostgresOperator(
                 target_table_name=dst,
                 bucket_name=bkt,
                 object_name=load_obj,
+                emit_asset=False,
                 **self._load_kwargs(state.bq_schema),
-            ).execute(context)
+            )
+            load_op.execute(context)
         except Exception:
             if self.cleanup_temp_files and state.receipts:
                 cmn.cleanup_gcs_owned(gcs_hook, bkt, state.receipts, log=self.log)
             self._mark_transfer_failed(store, state)
             raise
+        self.last_summary = getattr(load_op, 'last_summary', None)
+        _stash_summary_fields(state, self.last_summary)
         state.stage = 'pg_load_committed'
         self._save_transfer(store, state, phase='polling', stage='pg_load_committed')
         if self.cleanup_temp_files:
             cmn.cleanup_gcs_owned(gcs_hook, bkt, state.receipts, log=self.log)
         self._save_transfer(store, state, phase='completed', stage='completed')
+        self._publish_write_outcome(context, self.last_summary)
         return dst
 
     def _resolve_deferred_state(
@@ -1961,6 +2141,35 @@ class BigQueryToPostgresOperator(BaseOperator):
         )
         self._mark_transfer_failed(store, state)
 
+    def _wait_complete_export_job(
+        self,
+        state: _ManagedState,
+        client: Any,  # noqa: ANN401
+        eff_loc: str | None,
+    ) -> None:
+        job = client.get_job(
+            state.bq_job_id or '',
+            project=state.bq_project_id,
+            location=eff_loc,
+        )
+        self._active_bq_job = (state.bq_job_id or '', state.bq_project_id, eff_loc)
+        job_state = cmn.classify_bq_job_state(job)
+        if job_state == 'active':
+            self._check_deadline_and_cancel(state, client)
+            cmn.wait_for_bq_job(
+                job,
+                operation=_BQ_EXPORT_OPERATION,
+                job_id=state.bq_job_id or '',
+                deadline_dt=state.deadline_dt,
+                cancel_on_kill=self.cancel_on_kill,
+                client=client,
+                project_id=state.bq_project_id,
+                location=eff_loc,
+                log=self.log,
+            )
+            return
+        cmn.raise_if_bq_job_error(job, _BQ_EXPORT_OPERATION, state.bq_job_id or '')
+
     def execute_complete(
         self,
         context: Context,
@@ -1992,6 +2201,7 @@ class BigQueryToPostgresOperator(BaseOperator):
         stage = _extract_str(meta, 'stage')
         dst = state.destination_table
         if stage == 'completed':
+            self._publish_cached_outcome(context, prior_tr)
             return dst
         gcs_hook = cmn.get_gcs_hook_cls()(gcp_conn_id=self.gcp_conn_id)
         if stage == 'pg_load_committed':
@@ -2000,6 +2210,7 @@ class BigQueryToPostgresOperator(BaseOperator):
                     gcs_hook, state.bucket, state.receipts, log=self.log
                 )
             self._complete_transfer_from_prior(store, prior_tr)
+            self._publish_cached_outcome(context, prior_tr)
             return dst
         try:
             if stage == 'bq_export_done' and cmn.verify_gcs_receipts(
@@ -2017,34 +2228,7 @@ class BigQueryToPostgresOperator(BaseOperator):
             )
             state.eff_loc = eff_loc
             client = bq_hook.get_client(location=eff_loc)
-            job = client.get_job(
-                state.bq_job_id or '',
-                project=state.bq_project_id,
-                location=eff_loc,
-            )
-            self._active_bq_job = (state.bq_job_id or '', state.bq_project_id, eff_loc)
-            job_state = cmn.classify_bq_job_state(job)
-            if job_state == 'failed':
-                cmn.raise_if_bq_job_error(
-                    job, _BQ_EXPORT_OPERATION, state.bq_job_id or ''
-                )
-            elif job_state == 'active':
-                self._check_deadline_and_cancel(state, client)
-                cmn.wait_for_bq_job(
-                    job,
-                    operation=_BQ_EXPORT_OPERATION,
-                    job_id=state.bq_job_id or '',
-                    deadline_dt=state.deadline_dt,
-                    cancel_on_kill=self.cancel_on_kill,
-                    client=client,
-                    project_id=state.bq_project_id,
-                    location=eff_loc,
-                    log=self.log,
-                )
-            else:
-                cmn.raise_if_bq_job_error(
-                    job, _BQ_EXPORT_OPERATION, state.bq_job_id or ''
-                )
+            self._wait_complete_export_job(state, client, eff_loc)
             self._save_bq_checkpoint(
                 store,
                 phase='completed',
@@ -2075,6 +2259,7 @@ class BigQueryToPostgresOperator(BaseOperator):
         dst = self.destination_table
         if self._dry_run:
             self.log.info('[DRY RUN] BQ -> %s', dst)
+            self._publish_write_outcome(context, None, dry=True)
             return dst
         if self.transfer_mode == 'direct_arrow':
             return self._execute_direct_arrow(context)
@@ -2155,6 +2340,7 @@ class BigQueryToPostgresOperator(BaseOperator):
         finally:
             self._active_arrow_reader = None
             reader.close()
+        self._publish_write_outcome(context, self.last_summary)
         return self.destination_table
 
     def _execute_legacy_sync(self, context: Context) -> str:
@@ -2200,12 +2386,15 @@ class BigQueryToPostgresOperator(BaseOperator):
             owned = cmn.owned_gcs_objects(pre_existing, post_objects)
             load_obj = self._select_load_object(bkt, out, pre_existing, owned)
             lk = self._load_kwargs(bq_schema)
-            GCSToPostgresOperator(
+            load_op = GCSToPostgresOperator(
                 target_table_name=dst,
                 bucket_name=bkt,
                 object_name=load_obj,
+                emit_asset=False,
                 **lk,
-            ).execute(context)
+            )
+            load_op.execute(context)
+            self.last_summary = getattr(load_op, 'last_summary', None)
         finally:
             if self.cleanup_temp_files:
                 if not owned:
@@ -2217,4 +2406,5 @@ class BigQueryToPostgresOperator(BaseOperator):
                     {name: gen for name, gen in owned.items() if gen is not None},
                     log=self.log,
                 )
+        self._publish_write_outcome(context, self.last_summary)
         return dst

@@ -8,6 +8,12 @@ from typing import TYPE_CHECKING, Any
 from airflow.sdk import Asset, BaseOperator, ObjectStoragePath
 
 from airsql import modes
+from airsql._assets import (
+    init_auto_outlets,
+    publish_write_metrics,
+    resolve_target_assets,
+    suppress_auto_outlets,
+)
 from airsql._lineage import build_openlineage_facets, is_transient_staging_uri
 from airsql.storage import (
     build_read_adapter,
@@ -215,6 +221,29 @@ def _init_inlets(op: GCSToPostgresOperator) -> list[Asset]:
     ]
 
 
+def _init_assets(
+    op: GCSToPostgresOperator,
+    *,
+    emit_asset: bool,
+    user_supplied_outlets: bool,
+) -> None:
+    if emit_asset:
+        if not op.inlets:
+            op.inlets = _init_inlets(op)
+        if not op.outlets:
+            out_asset = cmn.table_asset(
+                'postgres', op.postgres_conn_id, op.target_table_name
+            )
+            op.outlets = [] if is_transient_staging_uri(out_asset.uri) else [out_asset]
+    op.inlets = _strip_transient_assets(op.inlets)
+    op.outlets = _strip_transient_assets(op.outlets)
+    init_auto_outlets(
+        op,
+        [o for o in (op.outlets or ()) if isinstance(o, Asset)],
+        user_supplied=user_supplied_outlets or not emit_asset,
+    )
+
+
 class GCSToPostgresOperator(BaseOperator):
     """Load Parquet, CSV, or JSONL files from GCS into PostgreSQL via COPY."""
 
@@ -255,6 +284,7 @@ class GCSToPostgresOperator(BaseOperator):
         schema_contract: SchemaContract | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
+        user_supplied_outlets = 'outlets' in kwargs
         super().__init__(*args, **kwargs)
         if not postgres_conn_id:
             raise ValueError('postgres_conn_id is required')
@@ -306,18 +336,11 @@ class GCSToPostgresOperator(BaseOperator):
         self.emit_asset = emit_asset
         self.last_summary: modes.OperationSummary | None = None
         self.strategy, self.table_creation = _strategy(self), _creation(self)
-        if emit_asset:
-            if not self.inlets:
-                self.inlets = _init_inlets(self)
-            if not self.outlets:
-                out_asset = cmn.table_asset(
-                    'postgres', postgres_conn_id, target_table_name
-                )
-                self.outlets = (
-                    [] if is_transient_staging_uri(out_asset.uri) else [out_asset]
-                )
-        self.inlets = _strip_transient_assets(self.inlets)
-        self.outlets = _strip_transient_assets(self.outlets)
+        _init_assets(
+            self,
+            emit_asset=emit_asset,
+            user_supplied_outlets=user_supplied_outlets,
+        )
 
     def _openlineage_schemas(self) -> dict[str, dict[str, str]]:
         target_schema = {
@@ -442,10 +465,13 @@ class GCSToPostgresOperator(BaseOperator):
 
     def execute(self, context: Context) -> str:
         """Execute the GCS-to-PostgreSQL load or exit early in dry-run mode."""
-        _ = context
         s = self
         tbl, bkt, obj = s.target_table_name, s.bucket_name, s.object_name
+        target_assets = resolve_target_assets(
+            s, [cmn.table_asset('postgres', s.postgres_conn_id, tbl)]
+        )
         if s._dry_run:
+            suppress_auto_outlets(s, target_assets)
             if s.source_path is not None:
                 uris = [
                     to_asset_uri(parse_storage_path(item)[0])
@@ -465,22 +491,29 @@ class GCSToPostgresOperator(BaseOperator):
             extra_kw['schema_contract'] = s.schema_contract
         if s.source_path is not None:
             s.last_summary = s._execute_source_path(s.source_path, st, extra_kw)
-            return tbl
-        pg, gcs, bsz = s.postgres_conn_id, s.gcp_conn_id, s.batch_size
-        gp, lto, sto = s.grant_table_privileges, s.lock_timeout, s.statement_timeout
-        s.last_summary = load_gcs_to_postgres(
-            pg,
-            gcs,
-            tbl,
-            bkt,
-            obj,
-            st,
-            s.table_creation,
-            bsz,
-            gp,
-            lto,
-            sto,
-            log=s.log,
-            **extra_kw,
+        else:
+            pg, gcs, bsz = s.postgres_conn_id, s.gcp_conn_id, s.batch_size
+            gp, lto, sto = (
+                s.grant_table_privileges,
+                s.lock_timeout,
+                s.statement_timeout,
+            )
+            s.last_summary = load_gcs_to_postgres(
+                pg,
+                gcs,
+                tbl,
+                bkt,
+                obj,
+                st,
+                s.table_creation,
+                bsz,
+                gp,
+                lto,
+                sto,
+                log=s.log,
+                **extra_kw,
+            )
+        publish_write_metrics(
+            s, context, summary=s.last_summary, target_assets=target_assets
         )
         return tbl
