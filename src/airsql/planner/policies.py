@@ -63,6 +63,9 @@ class RejectionCode(StrEnum):
     STAGING_BYTE_LIMIT_EXCEEDED = 'staging_byte_limit_exceeded'
     COST_LIMIT_EXCEEDED = 'cost_limit_exceeded'
     READ_ONLY_TARGET = 'read_only_target'
+    UNSUPPORTED_RELATION_OPERATION = 'unsupported_relation_operation'
+    UNSAFE_REPLACE_STRATEGY = 'unsafe_replace_strategy'
+    UNSUPPORTED_PLATFORM_CAPABILITY = 'unsupported_platform_capability'
 
 
 DEFAULT_ROUTE_ORDER: tuple[TransferRouteKind, ...] = (
@@ -154,6 +157,7 @@ class PlannerPolicy:
     allow_federation: bool = True
     allow_direct_streaming: bool = True
     allow_staging: bool = True
+    allow_alloydb_sync: bool = False
     require_same_region_staging: bool = True
     allow_movement_on_dry_run: bool = False
     require_verified_provider: bool = False
@@ -182,6 +186,11 @@ class ExecutionRequest:
     deferrable: bool = False
     require_temp_tables: bool = False
     require_session_temp_tables: bool = False
+    require_dml: bool = False
+    require_export_job: bool = False
+    require_copy_job: bool = False
+    require_clustering: bool = False
+    require_rls_cls: bool = False
     estimated_rows: int | None = None
     estimated_bytes: int | None = None
     staging_routes: tuple[StagingRoute, ...] = ()
@@ -551,6 +560,26 @@ def _require_feature(
     ]
 
 
+def _require_relation_operation(
+    endpoint: EffectiveCapabilities,
+    operation: Literal['dml', 'export_job', 'copy_job', 'clustering', 'rls_cls'],
+) -> list[RejectionReason]:
+    resolution = endpoint.resolve_relation_operation(operation)
+    if resolution.state is CapabilityState.SUPPORTED:
+        return []
+    return [
+        RejectionReason(
+            code=RejectionCode.UNSUPPORTED_RELATION_OPERATION,
+            message=(
+                f'Relation operation {operation!r} is {resolution.state.value}: '
+                f'{resolution.reason}'
+            ),
+            subject=endpoint.conn_id,
+            capability_source=resolution.source,
+        )
+    ]
+
+
 def _route_capability_reasons(
     endpoint: EffectiveCapabilities,
     route: TransferRouteKind,
@@ -590,6 +619,33 @@ def _has_non_colocated_participant(ctx: _PlanContext) -> bool:
     )
 
 
+def _relation_operation_requirement_reasons(
+    ctx: _PlanContext,
+) -> list[RejectionReason]:
+    request = ctx.request
+    reasons: list[RejectionReason] = []
+    write_target = ctx.destination or ctx.target
+    if request.require_dml:
+        reasons.extend(_require_relation_operation(write_target, 'dml'))
+    if request.require_clustering:
+        reasons.extend(_require_relation_operation(write_target, 'clustering'))
+    unique_sources = _unique_endpoints(request.sources)
+    if request.require_export_job:
+        for source in unique_sources:
+            reasons.extend(_require_relation_operation(source, 'export_job'))
+    if request.require_copy_job:
+        for source in unique_sources:
+            reasons.extend(_require_relation_operation(source, 'copy_job'))
+    if request.require_rls_cls:
+        rls_endpoints = _unique_endpoints((
+            *request.sources,
+            *(() if ctx.destination is None else (ctx.destination,)),
+        ))
+        for endpoint in rls_endpoints:
+            reasons.extend(_require_relation_operation(endpoint, 'rls_cls'))
+    return reasons
+
+
 def _feature_requirement_reasons(
     route: TransferRouteKind, ctx: _PlanContext
 ) -> list[RejectionReason]:
@@ -618,6 +674,7 @@ def _feature_requirement_reasons(
         reasons.extend(_require_feature(ctx.target, 'temp_tables'))
     if request.require_session_temp_tables:
         reasons.extend(_require_feature(ctx.target, 'session_temp_tables'))
+    reasons.extend(_relation_operation_requirement_reasons(ctx))
     return reasons
 
 
@@ -1207,6 +1264,74 @@ def _staging_limit_reasons(ctx: _PlanContext) -> list[RejectionReason]:
     return reasons
 
 
+def _alloydb_sync_reasons(
+    ctx: _PlanContext,
+    moved_sources: tuple[EffectiveCapabilities, ...],
+) -> list[RejectionReason]:
+    target = ctx.destination or ctx.target
+    reasons: list[RejectionReason] = []
+    if not ctx.policy.allow_alloydb_sync:
+        reasons.append(
+            RejectionReason(
+                code=RejectionCode.ROUTE_DISABLED_BY_POLICY,
+                message=(
+                    'AlloyDB BigQuery sync (alloydb_sync) is disabled by '
+                    'policy; opt in with PlannerPolicy(allow_alloydb_sync=True)'
+                ),
+                capability_source='policy',
+            )
+        )
+    if ctx.write_mode is WriteModeKind.READER_SAFE_REPLACE:
+        reasons.append(
+            RejectionReason(
+                code=RejectionCode.UNSAFE_REPLACE_STRATEGY,
+                message=(
+                    'alloydb_sync replace drops and recreates the target table '
+                    'upfront, exposing an empty or partial table to concurrent '
+                    'readers during import; it cannot satisfy reader-safe '
+                    'replacement (#77)'
+                ),
+                subject=target.conn_id,
+                capability_source='engine',
+            )
+        )
+    source_endpoints = moved_sources or ctx.request.sources
+    if (
+        any(
+            source.engine_kind is not EngineKind.BIGQUERY for source in source_endpoints
+        )
+        or target.engine_kind is not EngineKind.ALLOYDB
+    ):
+        reasons.append(
+            RejectionReason(
+                code=RejectionCode.ENGINE_MISMATCH,
+                message=(
+                    'alloydb_sync requires a BigQuery source and an AlloyDB destination'
+                ),
+                subject=target.conn_id,
+                capability_source='engine',
+            )
+        )
+    if ctx.write_mode is not None and ctx.write_mode not in {
+        WriteModeKind.APPEND,
+        WriteModeKind.REPLACE,
+        WriteModeKind.REPLACE_TRUNCATE,
+        WriteModeKind.READER_SAFE_REPLACE,
+    }:
+        reasons.append(
+            RejectionReason(
+                code=RejectionCode.UNSUPPORTED_WRITE_MODE,
+                message=(
+                    f'Write mode {ctx.write_mode.value!r} is not supported '
+                    'by alloydb_sync'
+                ),
+                subject=target.conn_id,
+                capability_source='engine',
+            )
+        )
+    return reasons
+
+
 def _physical_reasons(
     route: TransferRouteKind, ctx: _PlanContext
 ) -> tuple[list[RejectionReason], StagingRoute | None, tuple[str, ...]]:
@@ -1283,6 +1408,8 @@ def _physical_reasons(
         reasons.extend(staging_reasons)
     elif route is TransferRouteKind.BOUNDED_LOCAL_FALLBACK:
         reasons.extend(_bounded_local_reasons(ctx))
+    elif route is TransferRouteKind.ALLOYDB_SYNC:
+        reasons.extend(_alloydb_sync_reasons(ctx, moved_sources))
     moved_ids = tuple(source.conn_id for source in moved_sources)
     return reasons, staging_route, moved_ids
 

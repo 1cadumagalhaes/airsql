@@ -36,7 +36,13 @@ if TYPE_CHECKING:
     from airsql.modes import LoadStrategy, WriteMode
     from airsql.table import Table
 
-_READ_ONLY_RELATIONS = frozenset({'external_table', 'foreign_table'})
+_READ_ONLY_RELATIONS = frozenset({
+    'external_table',
+    'temp_external_table',
+    'biglake_external_table',
+    'biglake_iceberg_external',
+    'foreign_table',
+})
 
 _GENERIC_KV_RE = re.compile(
     r'(?P<keyq>["\']?)'
@@ -132,19 +138,24 @@ class TransferRouteKind(StrEnum):
     DIRECT_ARROW_STREAM = 'direct_arrow_stream'
     STAGED_OBJECT_STORAGE = 'staged_object_storage'
     BOUNDED_LOCAL_FALLBACK = 'bounded_local_fallback'
+    ALLOYDB_SYNC = 'alloydb_sync'
 
 
 class RelationKind(StrEnum):
     """Kind of table relation exposed by a connection.
 
-    ``BIGLAKE_TABLE`` is treated as writable unless ``read_only=True`` is set,
-    distinguishing read-only BigLake Iceberg tables from writable managed
-    Iceberg tables.
+    ``BIGLAKE_TABLE`` and ``BIGLAKE_MANAGED_ICEBERG`` are treated as writable
+    unless ``read_only=True`` is set, distinguishing read-only BigLake external
+    and Iceberg tables from writable managed tables.
     """
 
     MANAGED_TABLE = 'managed_table'
     TEMP_TABLE = 'temp_table'
     EXTERNAL_TABLE = 'external_table'
+    TEMP_EXTERNAL_TABLE = 'temp_external_table'
+    BIGLAKE_EXTERNAL_TABLE = 'biglake_external_table'
+    BIGLAKE_ICEBERG_EXTERNAL = 'biglake_iceberg_external'
+    BIGLAKE_MANAGED_ICEBERG = 'biglake_managed_iceberg'
     BIGLAKE_TABLE = 'biglake_table'
     FOREIGN_TABLE = 'foreign_table'
     UNKNOWN = 'unknown'
@@ -164,6 +175,9 @@ class FederationSourceType(StrEnum):
 
     CLOUD_SQL_POSTGRES = 'cloud_sql_postgres'
     ALLOYDB_POSTGRES = 'alloydb_postgres'
+    BIGQUERY_TABLE = 'bigquery_table'
+    BIGLAKE_ICEBERG = 'biglake_iceberg'
+    POSTGRES = 'postgres'
 
 
 _CONN_TYPE_ENGINES: dict[str, EngineKind] = {
@@ -414,6 +428,214 @@ class FederationMapping:
         }
 
 
+_RELATION_OPERATION_FIELDS: dict[str, str] = {
+    'dml': 'supports_dml',
+    'export_job': 'supports_export_job',
+    'copy_job': 'supports_copy_job',
+    'clustering': 'supports_clustering',
+    'rls_cls': 'supports_rls_cls',
+}
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RelationCapabilityProfile:
+    """Static capability profile for a relation kind."""
+
+    relation_kind: RelationKind
+    read_only: bool
+    supports_dml: CapabilityState
+    supports_export_job: CapabilityState
+    supports_copy_job: CapabilityState
+    supports_clustering: CapabilityState
+    supports_rls_cls: CapabilityState
+    delegates_storage_access: bool
+    requires_connection_id: bool
+    notes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'relation_kind', RelationKind(self.relation_kind))
+        for field_name in _RELATION_OPERATION_FIELDS.values():
+            object.__setattr__(
+                self, field_name, CapabilityState(getattr(self, field_name))
+            )
+        object.__setattr__(self, 'notes', tuple(self.notes))
+
+    def operation_state(
+        self,
+        operation: Literal['dml', 'export_job', 'copy_job', 'clustering', 'rls_cls'],
+    ) -> CapabilityState:
+        """Return the capability state for a named relation operation."""
+        if operation not in _RELATION_OPERATION_FIELDS:
+            raise ValueError(f'Unknown relation operation {operation!r}')
+        return cast(
+            'CapabilityState', getattr(self, _RELATION_OPERATION_FIELDS[operation])
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe, deterministic dictionary representation."""
+        return {
+            'relation_kind': self.relation_kind.value,
+            'read_only': self.read_only,
+            'supports_dml': self.supports_dml.value,
+            'supports_export_job': self.supports_export_job.value,
+            'supports_copy_job': self.supports_copy_job.value,
+            'supports_clustering': self.supports_clustering.value,
+            'supports_rls_cls': self.supports_rls_cls.value,
+            'delegates_storage_access': self.delegates_storage_access,
+            'requires_connection_id': self.requires_connection_id,
+            'notes': list(self.notes),
+        }
+
+
+DEFAULT_RELATION_CAPABILITIES: Mapping[RelationKind, RelationCapabilityProfile] = (
+    MappingProxyType({
+        RelationKind.MANAGED_TABLE: RelationCapabilityProfile(
+            relation_kind=RelationKind.MANAGED_TABLE,
+            read_only=False,
+            supports_dml=CapabilityState.SUPPORTED,
+            supports_export_job=CapabilityState.SUPPORTED,
+            supports_copy_job=CapabilityState.SUPPORTED,
+            supports_clustering=CapabilityState.SUPPORTED,
+            supports_rls_cls=CapabilityState.SUPPORTED,
+            delegates_storage_access=False,
+            requires_connection_id=False,
+        ),
+        RelationKind.TEMP_TABLE: RelationCapabilityProfile(
+            relation_kind=RelationKind.TEMP_TABLE,
+            read_only=False,
+            supports_dml=CapabilityState.SUPPORTED,
+            supports_export_job=CapabilityState.SUPPORTED,
+            supports_copy_job=CapabilityState.SUPPORTED,
+            supports_clustering=CapabilityState.SUPPORTED,
+            supports_rls_cls=CapabilityState.UNSUPPORTED,
+            delegates_storage_access=False,
+            requires_connection_id=False,
+        ),
+        RelationKind.EXTERNAL_TABLE: RelationCapabilityProfile(
+            relation_kind=RelationKind.EXTERNAL_TABLE,
+            read_only=True,
+            supports_dml=CapabilityState.UNSUPPORTED,
+            supports_export_job=CapabilityState.UNSUPPORTED,
+            supports_copy_job=CapabilityState.UNSUPPORTED,
+            supports_clustering=CapabilityState.UNSUPPORTED,
+            supports_rls_cls=CapabilityState.UNSUPPORTED,
+            delegates_storage_access=False,
+            requires_connection_id=False,
+            notes=('Requires direct GCS permissions for the caller principal.',),
+        ),
+        RelationKind.TEMP_EXTERNAL_TABLE: RelationCapabilityProfile(
+            relation_kind=RelationKind.TEMP_EXTERNAL_TABLE,
+            read_only=True,
+            supports_dml=CapabilityState.UNSUPPORTED,
+            supports_export_job=CapabilityState.UNSUPPORTED,
+            supports_copy_job=CapabilityState.UNSUPPORTED,
+            supports_clustering=CapabilityState.UNSUPPORTED,
+            supports_rls_cls=CapabilityState.UNSUPPORTED,
+            delegates_storage_access=False,
+            requires_connection_id=False,
+            notes=(
+                'Temporary external table definition requires direct GCS '
+                'permissions for the caller principal.',
+            ),
+        ),
+        RelationKind.BIGLAKE_EXTERNAL_TABLE: RelationCapabilityProfile(
+            relation_kind=RelationKind.BIGLAKE_EXTERNAL_TABLE,
+            read_only=True,
+            supports_dml=CapabilityState.UNSUPPORTED,
+            supports_export_job=CapabilityState.UNSUPPORTED,
+            supports_copy_job=CapabilityState.UNSUPPORTED,
+            supports_clustering=CapabilityState.UNSUPPORTED,
+            supports_rls_cls=CapabilityState.SUPPORTED,
+            delegates_storage_access=True,
+            requires_connection_id=True,
+        ),
+        RelationKind.BIGLAKE_ICEBERG_EXTERNAL: RelationCapabilityProfile(
+            relation_kind=RelationKind.BIGLAKE_ICEBERG_EXTERNAL,
+            read_only=True,
+            supports_dml=CapabilityState.UNSUPPORTED,
+            supports_export_job=CapabilityState.UNSUPPORTED,
+            supports_copy_job=CapabilityState.UNSUPPORTED,
+            supports_clustering=CapabilityState.UNSUPPORTED,
+            supports_rls_cls=CapabilityState.SUPPORTED,
+            delegates_storage_access=True,
+            requires_connection_id=True,
+        ),
+        RelationKind.BIGLAKE_MANAGED_ICEBERG: RelationCapabilityProfile(
+            relation_kind=RelationKind.BIGLAKE_MANAGED_ICEBERG,
+            read_only=False,
+            supports_dml=CapabilityState.SUPPORTED,
+            supports_export_job=CapabilityState.SUPPORTED,
+            supports_copy_job=CapabilityState.SUPPORTED,
+            supports_clustering=CapabilityState.SUPPORTED,
+            supports_rls_cls=CapabilityState.SUPPORTED,
+            delegates_storage_access=True,
+            requires_connection_id=True,
+        ),
+        RelationKind.BIGLAKE_TABLE: RelationCapabilityProfile(
+            relation_kind=RelationKind.BIGLAKE_TABLE,
+            read_only=False,
+            supports_dml=CapabilityState.SUPPORTED,
+            supports_export_job=CapabilityState.SUPPORTED,
+            supports_copy_job=CapabilityState.SUPPORTED,
+            supports_clustering=CapabilityState.SUPPORTED,
+            supports_rls_cls=CapabilityState.SUPPORTED,
+            delegates_storage_access=True,
+            requires_connection_id=True,
+        ),
+        RelationKind.FOREIGN_TABLE: RelationCapabilityProfile(
+            relation_kind=RelationKind.FOREIGN_TABLE,
+            read_only=True,
+            supports_dml=CapabilityState.UNSUPPORTED,
+            supports_export_job=CapabilityState.UNSUPPORTED,
+            supports_copy_job=CapabilityState.UNSUPPORTED,
+            supports_clustering=CapabilityState.UNSUPPORTED,
+            supports_rls_cls=CapabilityState.UNSUPPORTED,
+            delegates_storage_access=False,
+            requires_connection_id=False,
+        ),
+        RelationKind.UNKNOWN: RelationCapabilityProfile(
+            relation_kind=RelationKind.UNKNOWN,
+            read_only=False,
+            supports_dml=CapabilityState.UNKNOWN,
+            supports_export_job=CapabilityState.UNKNOWN,
+            supports_copy_job=CapabilityState.UNKNOWN,
+            supports_clustering=CapabilityState.UNKNOWN,
+            supports_rls_cls=CapabilityState.UNKNOWN,
+            delegates_storage_access=False,
+            requires_connection_id=False,
+        ),
+    })
+)
+
+
+def get_relation_capabilities(
+    relation_kind: RelationKind | str, *, read_only: bool = False
+) -> RelationCapabilityProfile:
+    """Return the built-in capability profile for a relation kind."""
+    kind = (
+        relation_kind
+        if isinstance(relation_kind, RelationKind)
+        else RelationKind(str(relation_kind).strip().lower())
+    )
+    profile = DEFAULT_RELATION_CAPABILITIES[kind]
+    if not read_only or profile.read_only:
+        return profile
+    if kind in {RelationKind.BIGLAKE_TABLE, RelationKind.BIGLAKE_MANAGED_ICEBERG}:
+        return replace(
+            profile,
+            read_only=True,
+            supports_dml=CapabilityState.UNSUPPORTED,
+            supports_export_job=CapabilityState.UNSUPPORTED,
+            supports_copy_job=CapabilityState.UNSUPPORTED,
+            supports_clustering=CapabilityState.UNSUPPORTED,
+        )
+    return replace(
+        profile,
+        read_only=True,
+        supports_dml=CapabilityState.UNSUPPORTED,
+    )
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CapabilityResolution:
     """Resolved capability state plus its provenance."""
@@ -528,6 +750,7 @@ class ConnectorCapabilities:
     engine: EngineKind = EngineKind.UNKNOWN
     connector_type: str | None = None
     relation_kind: RelationKind = RelationKind.MANAGED_TABLE
+    connection_id: str | None = None
     instance_key: str | None = None
     region: str | None = None
     provider_available: CapabilityState = CapabilityState.UNKNOWN
@@ -547,6 +770,10 @@ class ConnectorCapabilities:
     def __post_init__(self) -> None:
         conn_id = _require_non_empty(self.conn_id, 'conn_id')
         _reject_secret(conn_id, 'conn_id')
+        connection_id: str | None = None
+        if self.connection_id is not None:
+            connection_id = _require_non_empty(self.connection_id, 'connection_id')
+            _reject_secret(connection_id, 'connection_id')
         if self.instance_key is not None:
             _reject_secret(self.instance_key, 'instance_key')
         if self.connector_type is not None:
@@ -560,6 +787,7 @@ class ConnectorCapabilities:
                 f'Unknown capability feature(s): {", ".join(invalid_features)}'
             )
         object.__setattr__(self, 'conn_id', conn_id)
+        object.__setattr__(self, 'connection_id', connection_id)
         object.__setattr__(self, 'engine', EngineKind(self.engine))
         object.__setattr__(self, 'relation_kind', RelationKind(self.relation_kind))
         object.__setattr__(
@@ -597,6 +825,7 @@ class ConnectorCapabilities:
             'engine': self.engine.value,
             'connector_type': self.connector_type,
             'relation_kind': self.relation_kind.value,
+            'connection_id': self.connection_id,
             'instance_key': self.instance_key,
             'region': self.region,
             'provider_available': self.provider_available.value,
@@ -674,9 +903,46 @@ class EffectiveCapabilities:
         )
 
     @property
+    def relation_capabilities(self) -> RelationCapabilityProfile:
+        """Return the effective relation capability profile for this endpoint."""
+        return get_relation_capabilities(
+            self.connector.relation_kind, read_only=self.is_read_only
+        )
+
+    @property
     def remote_facts_resolved(self) -> bool:
         """Return True when remote connection facts were resolved."""
         return self.connector.remote_facts_resolved
+
+    def resolve_relation_operation(
+        self,
+        operation: Literal['dml', 'export_job', 'copy_job', 'clustering', 'rls_cls'],
+    ) -> CapabilityResolution:
+        """Resolve support for a relation-level operation with provenance."""
+        base = get_relation_capabilities(self.connector.relation_kind)
+        effective = self.relation_capabilities
+        state = effective.operation_state(operation)
+        if (
+            self.connector.read_only
+            and state is CapabilityState.UNSUPPORTED
+            and base.operation_state(operation) is not CapabilityState.UNSUPPORTED
+        ):
+            return CapabilityResolution(
+                state=state,
+                source='connector',
+                reason=(
+                    f'Connection is read-only; relation operation '
+                    f'{operation!r} is unsupported'
+                ),
+            )
+        return CapabilityResolution(
+            state=state,
+            source='relation_kind',
+            reason=(
+                f'Relation kind {self.connector.relation_kind.value!r} '
+                f'operation {operation!r} is {state.value!r}'
+            ),
+        )
 
     def resolve_write_mode(
         self, mode: WriteMode | LoadStrategy | WriteModeKind | str
@@ -845,6 +1111,7 @@ _POSTGRES_CAPABILITIES = EngineCapabilities(
         TransferRouteKind.DIRECT_ARROW_STREAM: CapabilityState.SUPPORTED,
         TransferRouteKind.STAGED_OBJECT_STORAGE: CapabilityState.SUPPORTED,
         TransferRouteKind.BOUNDED_LOCAL_FALLBACK: CapabilityState.SUPPORTED,
+        TransferRouteKind.ALLOYDB_SYNC: CapabilityState.UNSUPPORTED,
     },
     supports_temp_tables=CapabilityState.SUPPORTED,
     supports_session_temp_tables=CapabilityState.SUPPORTED,
@@ -899,8 +1166,14 @@ _ALLOYDB_CAPABILITIES = EngineCapabilities(
     supports_staging_export=CapabilityState.SUPPORTED,
     supports_staging_import=CapabilityState.SUPPORTED,
     notes=(
-        'No file_fdw or native GCS external tables; use batch import/export '
-        'or bigquery_fdw/postgres_fdw.',
+        'No file_fdw or native GCS external tables; GCS access is batch '
+        'import/export only — use bigquery_fdw or postgres_fdw for foreign '
+        'tables.',
+        'google_columnar_engine is an in-memory HTAP columnar cache for local '
+        'tables, not an external table or federation mechanism.',
+        'alloydb_sync replace drops and recreates the target table upfront, '
+        'exposing an empty or partial table to concurrent readers; unsafe for '
+        'reader_safe_replace (#77).',
     ),
 )
 
@@ -1333,12 +1606,26 @@ def _staged_object_profile(target_engine: EngineKind) -> RouteCostProfile:
     )
 
 
+def _alloydb_sync_profile() -> RouteCostProfile:
+    return RouteCostProfile(
+        route=TransferRouteKind.ALLOYDB_SYNC,
+        source_engine=EngineKind.BIGQUERY,
+        target_engine=EngineKind.ALLOYDB,
+        requires_staging_bucket=False,
+        notes=(
+            'Opt-in only; replace drops and recreates target table upfront '
+            'and is rejected when reader_safe_replace (#77) is required.',
+        ),
+    )
+
+
 TRANSFER_ROUTE_PROFILES: tuple[RouteCostProfile, ...] = (
     _direct_arrow_profile(EngineKind.POSTGRES),
     _staged_object_profile(EngineKind.POSTGRES),
     _direct_arrow_profile(EngineKind.ALLOYDB),
     _staged_object_profile(EngineKind.ALLOYDB),
 )
+ALLOYDB_SYNC_ROUTE_PROFILE: RouteCostProfile = _alloydb_sync_profile()
 
 
 def _coerce_engine_kind(engine: EngineKind | str) -> EngineKind:
@@ -1360,14 +1647,20 @@ def get_transfer_route_profiles(
     target_engine: EngineKind | str,
     *,
     route: TransferRouteKind | str | None = None,
+    include_opt_in: bool = False,
 ) -> tuple[RouteCostProfile, ...]:
     """Return route cost profiles matching an engine pair and optional route."""
     source = _coerce_engine_kind(source_engine)
     target = _coerce_engine_kind(target_engine)
     route_kind = _coerce_route_kind(route)
+    candidates = (
+        (*TRANSFER_ROUTE_PROFILES, ALLOYDB_SYNC_ROUTE_PROFILE)
+        if include_opt_in or route_kind is TransferRouteKind.ALLOYDB_SYNC
+        else TRANSFER_ROUTE_PROFILES
+    )
     return tuple(
         profile
-        for profile in TRANSFER_ROUTE_PROFILES
+        for profile in candidates
         if profile.source_engine is source
         and profile.target_engine is target
         and (route_kind is None or profile.route is route_kind)
