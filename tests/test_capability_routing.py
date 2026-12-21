@@ -31,6 +31,12 @@ from airsql.planner import (
     WriteModeKind,
     describe_connection,
 )
+from airsql.planner.capabilities import (
+    ALLOYDB_SYNC_ROUTE_PROFILE,
+    TRANSFER_ROUTE_PROFILES,
+    RelationKind,
+    get_transfer_route_profiles,
+)
 from airsql.planner.routing import (
     ExecutionStrategyKind,
     StrategyCandidateEvaluation,
@@ -2473,3 +2479,166 @@ def test_bq_to_pg_gcs_staging_failure_cleanup_parity(
     assert len(routed['deleted']) == 1
     assert routed['deleted'][0][2] is not None
     assert routed['deleted_gen_matches_export'] is True
+
+
+# ---------------------------------------------------------------------------
+# Stage 3 Slice 3B: alloydb_sync routing (#93) & BigLake export guards (#92)
+# ---------------------------------------------------------------------------
+
+
+def test_alloydb_sync_route_profiles_opt_in_only() -> None:
+    assert len(TRANSFER_ROUTE_PROFILES) == 4
+    default_profiles = get_transfer_route_profiles('bigquery', 'alloydb')
+    assert len(default_profiles) == 2
+    assert {p.route for p in default_profiles} == {
+        TransferRouteKind.DIRECT_ARROW_STREAM,
+        TransferRouteKind.STAGED_OBJECT_STORAGE,
+    }
+    assert ALLOYDB_SYNC_ROUTE_PROFILE.route is TransferRouteKind.ALLOYDB_SYNC
+
+    explicit_route = get_transfer_route_profiles(
+        'bigquery', 'alloydb', route='alloydb_sync'
+    )
+    assert explicit_route == (ALLOYDB_SYNC_ROUTE_PROFILE,)
+
+    with_opt_in = get_transfer_route_profiles(
+        'bigquery', 'alloydb', include_opt_in=True
+    )
+    assert len(with_opt_in) == 3
+    assert ALLOYDB_SYNC_ROUTE_PROFILE in with_opt_in
+
+
+def test_alloydb_sync_routing_opt_in_and_reader_safe_guard() -> None:
+    bq_src = _bq('bq_src')
+    alloy_dst = _endpoint(EngineKind.ALLOYDB, 'alloy_dst')
+
+    default_decision = _plan(_request(bq_src, alloy_dst, modes.Append()))
+    assert all(
+        ev.strategy is not ExecutionStrategyKind.ALLOYDB_SYNC
+        for ev in default_decision.evaluations
+    )
+
+    opt_in_policy = PlannerPolicy(
+        allow_alloydb_sync=True,
+        preferred_routes=(TransferRouteKind.ALLOYDB_SYNC,),
+    )
+    append_decision = _plan(
+        _request(bq_src, alloy_dst, modes.Append()),
+        opt_in_policy,
+    )
+    assert append_decision.selected_strategy is ExecutionStrategyKind.ALLOYDB_SYNC
+
+    replace_unsafe = _plan(
+        _request(bq_src, alloy_dst, modes.Replace(reader_safe=False)),
+        opt_in_policy,
+    )
+    assert replace_unsafe.selected_strategy is ExecutionStrategyKind.ALLOYDB_SYNC
+
+    safe_modes: tuple[Any, ...] = (
+        modes.Replace(reader_safe=True),
+        modes.LoadReaderSafeReplace(),
+    )
+    for safe_mode in safe_modes:
+        safe_decision = _plan(
+            TransferRoutingRequest(
+                source=bq_src,
+                destination=alloy_dst,
+                write_mode=safe_mode,
+            ),
+            opt_in_policy,
+        )
+        assert safe_decision.selected_strategy is None
+        sync_eval = _eval(safe_decision, ExecutionStrategyKind.ALLOYDB_SYNC)
+        assert sync_eval.eligible is False
+        assert any(
+            'drops and recreates' in reason and '#77' in reason
+            for reason in sync_eval.reasons
+        )
+
+
+def test_alloydb_sync_rejected_falls_back_to_safe_arrow_or_staging() -> None:
+    bq_src = _bq('bq_src')
+    alloy_dst = _endpoint(EngineKind.ALLOYDB, 'alloy_dst')
+    policy = PlannerPolicy(
+        allow_alloydb_sync=True,
+        preferred_routes=(
+            TransferRouteKind.ALLOYDB_SYNC,
+            TransferRouteKind.DIRECT_ARROW_STREAM,
+            TransferRouteKind.STAGED_OBJECT_STORAGE,
+        ),
+    )
+    req = _request(
+        bq_src,
+        alloy_dst,
+        modes.Replace(reader_safe=True),
+        staging_routes=(_bq_to_pg_staging('bq_src'),),
+    )
+    arrow_decision = _plan(req, policy)
+    assert _eval(arrow_decision, ExecutionStrategyKind.ALLOYDB_SYNC).eligible is False
+    assert (
+        arrow_decision.selected_strategy is ExecutionStrategyKind.BQ_TO_PG_DIRECT_ARROW
+    )
+
+    staging_decision = _plan(req, policy, module_checker=_arrow_missing)
+    assert _eval(staging_decision, ExecutionStrategyKind.ALLOYDB_SYNC).eligible is False
+    assert (
+        staging_decision.selected_strategy is ExecutionStrategyKind.BQ_TO_PG_GCS_STAGING
+    )
+
+
+def test_alloydb_sync_rejects_unsupported_features_and_bq_to_postgres() -> None:
+    bq_src = _bq('bq_src')
+    alloy_dst = _endpoint(EngineKind.ALLOYDB, 'alloy_dst')
+    pg_dst = _pg('pg_dst')
+    policy = PlannerPolicy(
+        allow_alloydb_sync=True,
+        preferred_routes=(TransferRouteKind.ALLOYDB_SYNC,),
+    )
+
+    feature_cases: tuple[dict[str, Any], ...] = (
+        {'has_query_params': True},
+        {'has_timestamp_column': True},
+        {'is_session_temp_target': True},
+        {'deferrable': True},
+        {'schema_contract': SchemaContract()},
+    )
+    for feature in feature_cases:
+        decision = _plan(
+            _request(bq_src, alloy_dst, modes.Append(), **feature),
+            policy,
+        )
+        assert _eval(decision, ExecutionStrategyKind.ALLOYDB_SYNC).eligible is False
+
+    pg_decision = _plan(_request(bq_src, pg_dst, modes.Append()), policy)
+    assert _eval(pg_decision, ExecutionStrategyKind.ALLOYDB_SYNC).eligible is False
+
+
+@pytest.mark.parametrize(
+    ('relation_kind', 'expected_staging_eligible'),
+    [
+        (RelationKind.EXTERNAL_TABLE, False),
+        (RelationKind.TEMP_EXTERNAL_TABLE, False),
+        (RelationKind.BIGLAKE_EXTERNAL_TABLE, False),
+        (RelationKind.BIGLAKE_ICEBERG_EXTERNAL, False),
+        (RelationKind.BIGLAKE_MANAGED_ICEBERG, True),
+    ],
+)
+def test_bq_readonly_external_and_biglake_sources_reject_gcs_staging_export(
+    relation_kind: RelationKind,
+    expected_staging_eligible: bool,
+) -> None:
+    bq_src = _bq('bq_src', relation_kind=relation_kind)
+    pg_dst = _pg('pg_dst')
+    decision = _plan(
+        _request(
+            bq_src,
+            pg_dst,
+            modes.Append(),
+            staging_routes=(_bq_to_pg_staging('bq_src'),),
+        ),
+        module_checker=_arrow_missing,
+    )
+    staging_eval = _eval(decision, ExecutionStrategyKind.BQ_TO_PG_GCS_STAGING)
+    assert staging_eval.eligible is expected_staging_eligible
+    if not expected_staging_eligible:
+        assert any('export jobs are unsupported' in r for r in staging_eval.reasons)
