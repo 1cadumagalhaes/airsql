@@ -1,0 +1,15 @@
+{
+  "bundle_name": "airsql_shop",
+  "bundle_version": "v1.0.0",
+  "artifacts": {
+    "target/manifest.json": {
+      "sha256": "5913f229bb1acc408e995f3f2093b24ebdd54c76ccdab291321b4f1e1a130884"
+    },
+    "target/compiled/airsql_shop/models/staging/stg_orders.sql": {
+      "sha256": "08ff13343675ea60183b36fe385240210e142ebea9d6bfb7d0df73be642cc8cc"
+    },
+    "target/compiled/airsql_shop/models/marts/fct_customer_orders.sql": {
+      "sha256": "7b619b1c4208835c496f674e4388658c8c6d55691c2c8c2aa4dc006de7aea667"
+    }
+  }
+}

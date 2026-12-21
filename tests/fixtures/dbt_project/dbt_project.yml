@@ -1,0 +1,5 @@
+name: 'airsql_shop'
+version: '1.0.0'
+profile: 'airsql_shop'
+model-paths: ['models']
+target-path: 'target'

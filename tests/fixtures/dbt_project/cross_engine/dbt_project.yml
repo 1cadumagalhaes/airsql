@@ -1,0 +1,5 @@
+name: 'airsql_cross'
+version: '1.0.0'
+profile: 'airsql_cross'
+model-paths: ['models']
+target-path: 'target'
