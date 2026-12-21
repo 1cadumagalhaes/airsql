@@ -13,7 +13,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from airflow.dag_processing.dagbag import DagBag
 from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.sdk import DAG, TaskGroup
 from airflow.serialization.serialized_objects import DagSerialization
@@ -138,17 +137,54 @@ def test_example_ast_no_eager_optional_imports(example_path: Path) -> None:
 
 
 def test_all_example_dags_parse_and_serialize_roundtrip() -> None:
-    bag = DagBag(dag_folder=str(EXAMPLES_DIR), safe_mode=False)
-    assert bag.import_errors == {}
-    assert set(bag.dags) == EXPECTED_DAG_IDS
-
-    for dag_id, dag in sorted(bag.dags.items()):
-        serialized = DagSerialization.to_dict(dag)
-        restored = DagSerialization.from_dict(serialized)
-        assert restored.dag_id == dag_id
-        assert sorted(t.task_id for t in restored.tasks) == sorted(
-            t.task_id for t in dag.tasks
-        )
+    marker = 'DAGBAG_RESULT:'
+    probe = (
+        'import contextlib, io, json\n'
+        'from airflow.dag_processing.dagbag import DagBag\n'
+        'from airflow.serialization.serialized_objects import DagSerialization\n'
+        f'examples_dir = {str(EXAMPLES_DIR)!r}\n'
+        'with contextlib.redirect_stdout(io.StringIO()):\n'
+        '    bag = DagBag(dag_folder=examples_dir, safe_mode=False)\n'
+        '    mismatches = []\n'
+        '    task_counts = {}\n'
+        '    for dag_id, dag in sorted(bag.dags.items()):\n'
+        '        expected_tasks = sorted(t.task_id for t in dag.tasks)\n'
+        '        task_counts[dag_id] = len(expected_tasks)\n'
+        '        restored = DagSerialization.from_dict(DagSerialization.to_dict(dag))\n'
+        '        restored_tasks = sorted(t.task_id for t in restored.tasks)\n'
+        '        if restored.dag_id != dag_id or restored_tasks != expected_tasks:\n'
+        '            mismatches.append({\n'
+        "                'dag_id': dag_id,\n"
+        "                'restored_dag_id': restored.dag_id,\n"
+        "                'expected_tasks': expected_tasks,\n"
+        "                'restored_tasks': restored_tasks,\n"
+        '            })\n'
+        'payload = {\n'
+        "    'import_errors': bag.import_errors,\n"
+        "    'dag_ids': sorted(bag.dags),\n"
+        "    'roundtrip_mismatches': mismatches,\n"
+        "    'task_counts': task_counts,\n"
+        '}\n'
+        f'print({marker!r} + json.dumps(payload), flush=True)\n'
+    )
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, '-c', probe],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f'DagBag subprocess failed:\n{proc.stderr}'
+    result_lines = [
+        line for line in proc.stdout.splitlines() if line.startswith(marker)
+    ]
+    assert len(result_lines) == 1, (
+        f'Expected single {marker!r} line in stdout, got:\n{proc.stdout}'
+    )
+    payload = json.loads(result_lines[0].removeprefix(marker))
+    assert payload['import_errors'] == {}
+    assert set(payload['dag_ids']) == EXPECTED_DAG_IDS
+    assert payload['roundtrip_mismatches'] == []
 
 
 @pytest.mark.parametrize(
