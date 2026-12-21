@@ -845,3 +845,242 @@ def _table_payload(table: Table) -> dict[str, Any]:
         'temp_schema': table.temp_schema,
         'temporary_mode': table.temporary_mode,
     }
+
+
+class TestBigQueryExternalTables:
+    """Cross-engine planning integration tests for BigQuery external/BigLake (#92)."""
+
+    _BL_CONN = 'projects/proj/locations/us-central1/connections/lake-conn'
+
+    def test_permanent_external_and_biglake_sources_planned_in_place(self) -> None:
+        from airsql.planner.external_tables import (  # noqa: PLC0415
+            ExternalTableFormat,
+            ExternalTableKind,
+            ExternalTableSpec,
+        )
+
+        ext_spec = ExternalTableSpec(
+            name='ds.events',
+            kind=ExternalTableKind.BIGLAKE_EXTERNAL,
+            uris=('gs://lake-bucket/events/*.parquet',),
+            source_format=ExternalTableFormat.PARQUET,
+            connection_id=self._BL_CONN,
+            location='us-central1',
+        )
+        plan = plan_cross_engine_sql(
+            CrossEnginePlanRequest(
+                sql='SELECT event_id FROM events',
+                sources={'events': BQ_EVENTS},
+                execution_engine=BQ,
+                endpoint_capabilities={'bq': BQ_CAPS},
+                external_tables={'events': ext_spec},
+            )
+        )
+
+        assert plan.is_allowed is True
+        binding = plan.source_bindings[0]
+        assert binding.placement is PlacementKind.IN_PLACE
+        assert binding.selected_route is TransferRouteKind.SAME_ENGINE_SQL
+        assert binding.movement_required is False
+        assert binding.external_table_plan is not None
+        assert binding.external_table_plan.avoids_load_job is True
+        assert self._BL_CONN in plan.dependencies.required_federation_conn_ids
+
+    def test_hive_partition_pruning_in_explain_to_dict_and_fingerprint(self) -> None:
+        from airsql.planner.external_tables import (  # noqa: PLC0415
+            ExternalTableFormat,
+            ExternalTableKind,
+            ExternalTableSpec,
+            HivePartitioningConfig,
+            HivePartitionMode,
+        )
+
+        spec = ExternalTableSpec(
+            name='ds.events',
+            kind=ExternalTableKind.STANDARD_EXTERNAL,
+            uris=('gs://lake-bucket/events/*.parquet',),
+            source_format=ExternalTableFormat.PARQUET,
+            location='us-central1',
+            hive_partitioning=HivePartitioningConfig(
+                source_uri_prefix='gs://lake-bucket/events/',
+                mode=HivePartitionMode.CUSTOM,
+                partition_keys=('dt', 'region'),
+                partition_key_types={'dt': 'DATE', 'region': 'STRING'},
+            ),
+        )
+        pruned_plan = plan_cross_engine_sql(
+            CrossEnginePlanRequest(
+                sql="SELECT event_id FROM events WHERE dt >= DATE '2026-01-01'",
+                sources={'events': BQ_EVENTS},
+                execution_engine=BQ,
+                endpoint_capabilities={'bq': BQ_CAPS},
+                external_tables={'events': spec},
+                schemas={
+                    'events': {'event_id': 'INT64', 'dt': 'DATE', 'region': 'STRING'}
+                },
+            )
+        )
+        unpruned_plan = plan_cross_engine_sql(
+            CrossEnginePlanRequest(
+                sql='SELECT event_id FROM events',
+                sources={'events': BQ_EVENTS},
+                execution_engine=BQ,
+                endpoint_capabilities={'bq': BQ_CAPS},
+                external_tables={'events': spec},
+                schemas={
+                    'events': {'event_id': 'INT64', 'dt': 'DATE', 'region': 'STRING'}
+                },
+            )
+        )
+
+        assert pruned_plan.is_allowed is True
+        assert 'hive_keys=dt,region' in pruned_plan.explain()
+        assert 'hive_pruned=dt' in pruned_plan.explain()
+        ext_dict = pruned_plan.to_dict()['source_bindings'][0]['external_table_plan']
+        assert ext_dict['hive_pruning']['pruned_partition_keys'] == ['dt']
+        assert pruned_plan.fingerprint.digest != unpruned_plan.fingerprint.digest
+
+    def test_temp_external_source_rewrites_executable_sql(self) -> None:
+        from airsql.planner.external_tables import (  # noqa: PLC0415
+            ExternalTableFormat,
+            ExternalTableKind,
+            ExternalTableSpec,
+        )
+
+        spec = ExternalTableSpec(
+            name='ds.events',
+            kind=ExternalTableKind.TEMP_EXTERNAL,
+            uris=('gs://lake-bucket/events/*.parquet',),
+            source_format=ExternalTableFormat.PARQUET,
+            location='us-central1',
+        )
+        plan = plan_cross_engine_sql(
+            CrossEnginePlanRequest(
+                sql='SELECT event_id FROM events',
+                sources={'events': BQ_EVENTS},
+                execution_engine=BQ,
+                endpoint_capabilities={'bq': BQ_CAPS},
+                external_tables={'events': spec},
+            )
+        )
+
+        assert plan.is_allowed is True
+        ext = plan.source_bindings[0].external_table_plan
+        assert ext is not None
+        assert ext.is_temporary is True
+        assert ext.temp_table_name is not None
+        assert ext.create_sql is not None
+        assert ext.create_sql.startswith(
+            f'CREATE TEMP EXTERNAL TABLE `{ext.temp_table_name}`'
+        )
+        assert ext.drop_sql == f'DROP TABLE IF EXISTS `{ext.temp_table_name}`'
+        assert plan.executable_sql is not None
+        assert ext.temp_table_name in plan.executable_sql
+
+    def test_non_bigquery_engine_rejects_bq_external_source(self) -> None:
+        from airsql.planner.external_tables import (  # noqa: PLC0415
+            ExternalTableFormat,
+            ExternalTableKind,
+            ExternalTableSpec,
+        )
+
+        spec = ExternalTableSpec(
+            name='ds.events',
+            kind=ExternalTableKind.STANDARD_EXTERNAL,
+            uris=('gs://lake-bucket/events/*.parquet',),
+            source_format=ExternalTableFormat.PARQUET,
+            location='us-central1',
+        )
+        plan = plan_cross_engine_sql(
+            CrossEnginePlanRequest(
+                sql='SELECT event_id FROM events',
+                sources={'events': BQ_EVENTS},
+                execution_engine=PG,
+                endpoint_capabilities={'pg': PG_CAPS, 'bq': BQ_CAPS},
+                external_tables={'events': spec},
+            )
+        )
+
+        assert plan.is_allowed is False
+        assert plan.source_bindings[0].placement is PlacementKind.REJECTED
+        assert any('only be read in place on BigQuery' in r for r in plan.reasons)
+
+    @pytest.mark.parametrize(
+        'write_mode',
+        [None, 'append', 'replace'],
+    )
+    @pytest.mark.parametrize(
+        ('kind', 'source_format', 'conn_id'),
+        [
+            ('standard_external', 'parquet', None),
+            ('biglake_iceberg_external', 'iceberg', _BL_CONN),
+        ],
+    )
+    def test_destination_external_table_rejects_read_only_targets(
+        self,
+        kind: str,
+        source_format: str,
+        conn_id: str | None,
+        write_mode: str | None,
+    ) -> None:
+        from airsql.planner.external_tables import (  # noqa: PLC0415
+            ExternalTableKind,
+            ExternalTableSpec,
+        )
+
+        dst_spec = ExternalTableSpec(
+            name='ds.out',
+            kind=ExternalTableKind(kind),
+            uris=('gs://lake-bucket/out/',),
+            source_format=source_format,
+            connection_id=conn_id,
+            location='us-central1',
+        )
+        plan = plan_cross_engine_sql(
+            CrossEnginePlanRequest(
+                sql='SELECT event_id FROM events',
+                sources={'events': BQ_EVENTS},
+                destination=BQ_OUT,
+                execution_engine=BQ,
+                endpoint_capabilities={'bq': BQ_CAPS},
+                write_mode=write_mode,
+                destination_external_table=dst_spec,
+            )
+        )
+
+        assert plan.is_allowed is False
+        assert plan.destination is not None
+        assert plan.destination.placement is PlacementKind.REJECTED
+        assert any('read_only_write_target' in r for r in plan.reasons)
+
+    def test_destination_managed_iceberg_allowed(self) -> None:
+        from airsql.planner.external_tables import (  # noqa: PLC0415
+            ExternalTableFormat,
+            ExternalTableKind,
+            ExternalTableSpec,
+        )
+
+        dst_spec = ExternalTableSpec(
+            name='ds.out',
+            kind=ExternalTableKind.BIGLAKE_MANAGED_ICEBERG,
+            uris=('gs://lake-bucket/out/',),
+            source_format=ExternalTableFormat.ICEBERG,
+            connection_id=self._BL_CONN,
+            location='us-central1',
+        )
+        plan = plan_cross_engine_sql(
+            CrossEnginePlanRequest(
+                sql='SELECT event_id FROM events',
+                sources={'events': BQ_EVENTS},
+                destination=BQ_OUT,
+                execution_engine=BQ,
+                endpoint_capabilities={'bq': BQ_CAPS},
+                write_mode='append',
+                destination_external_table=dst_spec,
+            )
+        )
+
+        assert plan.is_allowed is True
+        assert plan.destination is not None
+        assert plan.destination.external_table_plan is not None
+        assert plan.destination.external_table_plan.is_allowed is True

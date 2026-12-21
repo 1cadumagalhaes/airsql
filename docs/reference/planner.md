@@ -361,6 +361,162 @@ and zero IAM provisioning.
 See `examples/cross_db_join_revenue_dag.py` for both Cloud SQL and AlloyDB
 `EXTERNAL_QUERY` DAG and factory examples.
 
+## BigQuery External Tables & BigLake Sources (`#92`)
+
+`airsql.planner.external_tables` plans and validates BigQuery external tables,
+temporary external tables, and BigLake/Iceberg tables over Google Cloud Storage
+(GCS) with zero network I/O and zero IAM provisioning.
+
+- **Permanent and temporary GCS external tables:** Supports `CSV`,
+  `NEWLINE_DELIMITED_JSON` (aliases `jsonl`, `ndjson`, `json`), `AVRO`, `ORC`,
+  and `PARQUET` (normalized via `normalize_external_table_format()`). Both
+  permanent definitions and session-scoped `CREATE TEMP EXTERNAL TABLE`
+  definitions avoid BigQuery load jobs when queried directly.
+- **Hive partitioning (max `10` keys):** `HivePartitioningConfig` supports
+  `HivePartitionMode.AUTO`, `HivePartitionMode.STRINGS`, and
+  `HivePartitionMode.CUSTOM` (requiring explicit BigQuery types for every key).
+  `MAX_HIVE_PARTITION_KEYS = 10`; declaring more than `10` keys is rejected with
+  `ExternalTableRejectionCode.TOO_MANY_HIVE_PARTITION_KEYS`.
+  `HivePartitionPruningMetadata` records pruned partition keys, projected
+  partition/data columns, and `require_partition_filter` satisfaction (failing
+  with `ExternalTableRejectionCode.PARTITION_FILTER_REQUIRED` when a required
+  filter is absent in a matched optimization plan). Hive partitioning is
+  rejected for Iceberg table kinds.
+- **URI validation and redaction:** GCS URIs must use the `gs://` scheme without
+  whitespace, NUL bytes, or unsafe quoting characters. Query strings and
+  fragments (`?` / `#`) are rejected and redacted as `?[REDACTED]` /
+  `#[REDACTED]`. Wildcards are disallowed in `HivePartitioningConfig.source_uri_prefix`.
+- **Storage access delegation (no IAM provisioning):**
+  - **BigLake Cloud Resource connection (`AccessDelegationMode.BIGLAKE_CONNECTION`):**
+    Required for `BIGLAKE_EXTERNAL`, `BIGLAKE_ICEBERG_EXTERNAL`, and
+    `BIGLAKE_MANAGED_ICEBERG`. Expects `roles/bigquery.connectionUser`
+    (`BIGLAKE_REQUIRED_IAM_ROLES`) and enforces `connection.location == target.region`
+    even when `PlannerPolicy.allow_cross_region=True`.
+  - **Direct GCS permissions (`AccessDelegationMode.DIRECT_GCS_PERMISSIONS`):**
+    Used for `STANDARD_EXTERNAL` and `TEMP_EXTERNAL`. Expects
+    `roles/storage.objectViewer` (`DIRECT_GCS_REQUIRED_IAM_ROLES`). Any
+    `connection_id` supplied on these kinds is ignored with a warning.
+  - `ExternalTablePlan.provisions_iam` is always `False` (passing `True` raises
+    `ValueError`).
+- **Relation capability matrix (`#82`):** `DEFAULT_RELATION_CAPABILITIES` and
+  `get_relation_capabilities()` govern write/job operations by `RelationKind`:
+
+| `RelationKind` | `read_only` | DML | Export Job | Copy Job | Clustering | RLS/CLS | Delegates Storage | Requires `connection_id` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `MANAGED_TABLE` | `False` | `supported` | `supported` | `supported` | `supported` | `supported` | `False` | `False` |
+| `TEMP_TABLE` | `False` | `supported` | `supported` | `supported` | `supported` | `unsupported` | `False` | `False` |
+| `EXTERNAL_TABLE` | `True` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `False` | `False` |
+| `TEMP_EXTERNAL_TABLE` | `True` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `False` | `False` |
+| `BIGLAKE_EXTERNAL_TABLE` | `True` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `supported` | `True` | `True` |
+| `BIGLAKE_ICEBERG_EXTERNAL` | `True` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `supported` | `True` | `True` |
+| `BIGLAKE_MANAGED_ICEBERG` | `False` | `supported` | `supported` | `supported` | `supported` | `supported` | `True` | `True` |
+| `BIGLAKE_TABLE` | `False` | `supported` | `supported` | `supported` | `supported` | `supported` | `True` | `True` |
+| `FOREIGN_TABLE` | `True` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `unsupported` | `False` | `False` |
+| `UNKNOWN` | `False` | `unknown` | `unknown` | `unknown` | `unknown` | `unknown` | `False` | `False` |
+
+  `BIGLAKE_MANAGED_ICEBERG` is writable and emits
+  `CREATE TABLE ... WITH CONNECTION ... OPTIONS (file_format = 'PARQUET', table_format = 'ICEBERG'...)`;
+  it rejects `temporary=True`, more than one URI (`len(uris) > 1`),
+  `READER_SAFE_REPLACE`, and `PARTITION_SWAP`. `BIGLAKE_TABLE` stays writable
+  unless `read_only=True` is passed to `get_relation_capabilities()`, which
+  flips `read_only=True` and marks DML, export jobs, copy jobs, and clustering
+  `unsupported`.
+- **Upfront read-only target & export-job rejection:**
+  `validate_bigquery_external_target()` rejects read-only external/BigLake
+  targets upfront with `ExternalTableRejectionCode.READ_ONLY_WRITE_TARGET`,
+  even when `write_mode=None`. In `airsql.planner.routing`, the
+  `ExecutionStrategyKind.BQ_TO_PG_GCS_STAGING` strategy rejects BigQuery export
+  jobs on read-only external/BigLake sources when `export_job` is `unsupported`.
+- **Attempt-scoped temporary external table cleanup:**
+  `build_attempt_temp_external_table_name()` builds deterministic or
+  nonce-suffixed names (`_airsql_ext_<binding>_<hash8>_<nonce>`).
+  `TempExternalTableRegistry`, `ActiveStagingRegistry.register_temp_external()`,
+  `BigQueryBackend.temporary_external_table()`, and
+  `BigQueryBackend.execute_with_temp_external_tables()` handle idempotent
+  cleanup. In `execute_with_temp_external_tables()` and cross-engine
+  execution, each temporary table is registered before executing
+  `CREATE TEMP EXTERNAL TABLE` so partial creation failures still trigger
+  `DROP TABLE IF EXISTS`.
+
+## AlloyDB Foreign Tables & BigQuery Sync Evaluation (`#93`)
+
+`airsql.planner.alloydb_fdw` plans read-only AlloyDB foreign table federation
+(`bigquery_fdw` and `postgres_fdw`) and performs fail-closed safety evaluation
+for the opt-in `alloydb_sync` transfer strategy without provisioning extensions
+or IAM roles.
+
+- **Supported FDW extensions & introspection:**
+  - `AlloyDBFDWExtension.BIGQUERY_FDW`: Real-time Lakehouse Federation from
+    AlloyDB over BigQuery managed tables and BigLake/Iceberg tables.
+  - `AlloyDBFDWExtension.POSTGRES_FDW`: Foreign table reads from AlloyDB or
+    PostgreSQL over remote PostgreSQL or AlloyDB tables.
+  - Integrated into `plan_cross_engine_sql()`, `explain()`, and
+    `rewrite_sql_with_fdw_tables()` (which fails closed with `ValueError` when
+    `foreign_table_ref_sql` is missing).
+  - `PostgresBackend` provides opt-in catalog introspection
+    (`is_foreign_table()`, `get_foreign_table_metadata()`,
+    `list_installed_fdw_extensions()`, `describe_foreign_table_capabilities()`).
+    It reads `pg_foreign_table`, `pg_class`, `pg_namespace`, `pg_foreign_server`,
+    and `pg_foreign_data_wrapper`, never queries `pg_user_mapping`, and redacts
+    secret-like `ftoptions` keys (for example `password`, `token`, `secret`,
+    `key`, `credential`, `dsn`, `private`).
+- **Data type validation:**
+  - `validate_bigquery_to_alloydb_type()` returns
+    `(alloydb_type, reason, warning)`, emits an overflow warning for
+    `BIGNUMERIC`/`BIGDECIMAL` (and precision/scale above standard
+    `NUMERIC(38, 9)`), and rejects `GEOGRAPHY`, `STRUCT`/`RECORD`, `INTERVAL`,
+    `RANGE`, and nested arrays. In `plan_alloydb_fdw_source()`, unsupported
+    columns that are pruned by projection pruning are allowed, while selected
+    or unpruned columns fail closed with
+    `AlloyDBFDWRejectionCode.UNSUPPORTED_TYPE`.
+  - `validate_postgres_fdw_type()` validates strict modifier bounds:
+    `numeric`/`decimal` (`precision 1..1000`, `0 <= scale <= precision`),
+    length types (`varchar`/`character varying`/`char`/`character`/`bpchar`/`bit`/`bit varying`/`varbit`,
+    integer `>= 1`), time/timestamp/interval precision (`0..6`), `float(1..53)`,
+    multi-dimensional arrays (rejected), and pseudo/internal types
+    (`regclass`, `trigger`, `event_trigger`, `internal`, `void`, `any*`,
+    `opaque`, `record`, `cstring`, `unknown`, `pg_lsn`, handler types).
+- **Pushdown, cost, and provisioning boundaries:**
+  `get_fdw_pushdown_boundary()` returns an `FDWPushdownBoundary`:
+
+| Extension | Projection | Predicate | Limit | Aggregate | Join | Sort | Writes | Recommended Thresholds |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `bigquery_fdw` | `True` | `True` | `True` | `False` | `False` | `False` | `False` | `5_000_000` rows, `2 GiB` |
+| `postgres_fdw` | `True` | `True` | `True` | `True` | `True` | `True` | `False` | None |
+
+  `PlannerPolicy.max_staged_rows` and `max_staged_bytes` are enforced as hard
+  rejections (`AlloyDBFDWRejectionCode.COST_OR_ROW_LIMIT_EXCEEDED`), while
+  recommended thresholds emit warnings. Both `provisions_extensions` and
+  `provisions_iam` are always `False` (passing `True` raises `ValueError`).
+- **AlloyDB platform boundaries:** `validate_alloydb_platform_mechanism()`
+  rejects unsupported mechanisms whether supplied on
+  `ForeignTableMetadata.extension` or on `FederationMapping` (even when
+  colocated):
+  - `file_fdw` (`PLATFORM_UNSUPPORTED_FILE_FDW`): AlloyDB does NOT provide
+    `file_fdw`.
+  - `native_gcs_external_table` / `gcs_external_table` / `gcs_fdw`
+    (`PLATFORM_UNSUPPORTED_GCS_EXTERNAL`): AlloyDB has no native GCS external
+    tables; GCS access is batch import/export only.
+  - `google_columnar_engine` / `columnar_engine`
+    (`MISCONCEPTION_COLUMNAR_ENGINE`): `google_columnar_engine` is an in-memory
+    HTAP columnar cache for local AlloyDB tables, NOT an external table or
+    federation mechanism.
+- **`alloydb_sync` opt-in transfer strategy:** Disabled by default
+  (`PlannerPolicy.allow_alloydb_sync=False`). `TRANSFER_ROUTE_PROFILES` keeps
+  its 4 default entries; opt in to inspect the route profile via
+  `ALLOYDB_SYNC_ROUTE_PROFILE` or
+  `get_transfer_route_profiles(..., include_opt_in=True)`.
+  `evaluate_alloydb_sync_strategy()` (and `airsql.planner.policies`) reject
+  `alloydb_sync` **fail-closed** with
+  `AlloyDBSyncRejectionCode.READER_SAFE_REPLACE_UNSUPPORTED` (policy
+  `RejectionCode.UNSAFE_REPLACE_STRATEGY`) whenever reader-safe replacement
+  (`#77`, `Replace(reader_safe=True)` / `LoadReaderSafeReplace()` /
+  `WriteModeKind.READER_SAFE_REPLACE` / `require_reader_safe_replace=True`) is
+  required, because `alloydb_sync` replace drops and recreates the target table
+  upfront, exposing an empty or partial table to concurrent readers during
+  import. Recommended alternative: `bq_to_pg_direct_arrow` or
+  `bq_to_pg_gcs_staging` with `Replace(reader_safe=True)`.
+
 ## API Reference
 
 ### Dialect Translation Guard (`airsql.planner.dialect`)
@@ -816,6 +972,452 @@ See `examples/cross_db_join_revenue_dag.py` for both Cloud SQL and AlloyDB
 ## InvalidFederationConnectionError
 
 ::: airsql.planner.InvalidFederationConnectionError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### Relation Capabilities & Opt-In Route Profile (`airsql.planner.capabilities`)
+
+## ALLOYDB_SYNC_ROUTE_PROFILE
+
+::: airsql.planner.ALLOYDB_SYNC_ROUTE_PROFILE
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## DEFAULT_RELATION_CAPABILITIES
+
+::: airsql.planner.DEFAULT_RELATION_CAPABILITIES
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## RelationCapabilityProfile
+
+::: airsql.planner.RelationCapabilityProfile
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## get_relation_capabilities
+
+::: airsql.planner.get_relation_capabilities
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### BigQuery External Tables & BigLake (`airsql.planner.external_tables`)
+
+## BIGLAKE_EXTERNAL_FORMATS
+
+::: airsql.planner.BIGLAKE_EXTERNAL_FORMATS
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## BIGLAKE_REQUIRED_IAM_ROLES
+
+::: airsql.planner.BIGLAKE_REQUIRED_IAM_ROLES
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## DIRECT_GCS_REQUIRED_IAM_ROLES
+
+::: airsql.planner.DIRECT_GCS_REQUIRED_IAM_ROLES
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## ICEBERG_FORMATS
+
+::: airsql.planner.ICEBERG_FORMATS
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## MAX_HIVE_PARTITION_KEYS
+
+::: airsql.planner.MAX_HIVE_PARTITION_KEYS
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## STANDARD_EXTERNAL_FORMATS
+
+::: airsql.planner.STANDARD_EXTERNAL_FORMATS
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## AccessDelegationMode
+
+::: airsql.planner.AccessDelegationMode
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## BigLakeGovernanceMetadata
+
+::: airsql.planner.BigLakeGovernanceMetadata
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## ExternalTableFormat
+
+::: airsql.planner.ExternalTableFormat
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## ExternalTableKind
+
+::: airsql.planner.ExternalTableKind
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## ExternalTablePlan
+
+::: airsql.planner.ExternalTablePlan
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## ExternalTablePlanError
+
+::: airsql.planner.ExternalTablePlanError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## ExternalTableRejection
+
+::: airsql.planner.ExternalTableRejection
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## ExternalTableRejectionCode
+
+::: airsql.planner.ExternalTableRejectionCode
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## ExternalTableSpec
+
+::: airsql.planner.ExternalTableSpec
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## HivePartitioningConfig
+
+::: airsql.planner.HivePartitioningConfig
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## HivePartitionMode
+
+::: airsql.planner.HivePartitionMode
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## HivePartitionPruningMetadata
+
+::: airsql.planner.HivePartitionPruningMetadata
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## TempExternalTableRegistry
+
+::: airsql.planner.TempExternalTableRegistry
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## build_attempt_temp_external_table_name
+
+::: airsql.planner.build_attempt_temp_external_table_name
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## build_bigquery_external_config
+
+::: airsql.planner.build_bigquery_external_config
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## build_create_external_table_sql
+
+::: airsql.planner.build_create_external_table_sql
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## build_drop_temp_external_table_sql
+
+::: airsql.planner.build_drop_temp_external_table_sql
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## connector_capabilities_from_external_spec
+
+::: airsql.planner.connector_capabilities_from_external_spec
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## normalize_external_table_format
+
+::: airsql.planner.normalize_external_table_format
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## plan_bigquery_external_source
+
+::: airsql.planner.plan_bigquery_external_source
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## validate_bigquery_external_target
+
+::: airsql.planner.validate_bigquery_external_target
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## validate_hive_partitioning
+
+::: airsql.planner.validate_hive_partitioning
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### AlloyDB Foreign Tables & BigQuery Sync (`airsql.planner.alloydb_fdw`)
+
+## ALLOYDB_SYNC_STRATEGY_DESCRIPTOR
+
+::: airsql.planner.ALLOYDB_SYNC_STRATEGY_DESCRIPTOR
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## AlloyDBFDWExtension
+
+::: airsql.planner.AlloyDBFDWExtension
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## AlloyDBFDWPlan
+
+::: airsql.planner.AlloyDBFDWPlan
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## AlloyDBFDWPlanError
+
+::: airsql.planner.AlloyDBFDWPlanError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## AlloyDBFDWRejection
+
+::: airsql.planner.AlloyDBFDWRejection
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## AlloyDBFDWRejectionCode
+
+::: airsql.planner.AlloyDBFDWRejectionCode
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## AlloyDBSyncEvaluation
+
+::: airsql.planner.AlloyDBSyncEvaluation
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## AlloyDBSyncRejection
+
+::: airsql.planner.AlloyDBSyncRejection
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## AlloyDBSyncRejectionCode
+
+::: airsql.planner.AlloyDBSyncRejectionCode
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## AlloyDBSyncSafetyError
+
+::: airsql.planner.AlloyDBSyncSafetyError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## AlloyDBSyncStrategyDescriptor
+
+::: airsql.planner.AlloyDBSyncStrategyDescriptor
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## AlloyDBUnsupportedMechanism
+
+::: airsql.planner.AlloyDBUnsupportedMechanism
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## FDWColumnTypeCheck
+
+::: airsql.planner.FDWColumnTypeCheck
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## FDWPushdownBoundary
+
+::: airsql.planner.FDWPushdownBoundary
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## ForeignTableMetadata
+
+::: airsql.planner.ForeignTableMetadata
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## build_foreign_table_ddl_hint
+
+::: airsql.planner.build_foreign_table_ddl_hint
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## evaluate_alloydb_sync_strategy
+
+::: airsql.planner.evaluate_alloydb_sync_strategy
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## get_fdw_pushdown_boundary
+
+::: airsql.planner.get_fdw_pushdown_boundary
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## plan_alloydb_fdw_source
+
+::: airsql.planner.plan_alloydb_fdw_source
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## rewrite_sql_with_fdw_tables
+
+::: airsql.planner.rewrite_sql_with_fdw_tables
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## validate_alloydb_platform_mechanism
+
+::: airsql.planner.validate_alloydb_platform_mechanism
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## validate_bigquery_to_alloydb_type
+
+::: airsql.planner.validate_bigquery_to_alloydb_type
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## validate_postgres_fdw_type
+
+::: airsql.planner.validate_postgres_fdw_type
     options:
       show_root_heading: false
       show_source: false

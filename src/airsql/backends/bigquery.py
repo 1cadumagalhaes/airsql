@@ -10,7 +10,8 @@ import logging
 import re
 import string
 import time
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, assert_never
 from uuid import uuid4
 
@@ -42,7 +43,7 @@ from airsql.schema import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
     from types import ModuleType
 
     import pandas as pd
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
         ExternalJobState,
         RecoveryPhase,
     )
+    from airsql.planner.external_tables import ExternalTablePlan, ExternalTableSpec
     from airsql.table import Table
 
 _TMO = 600
@@ -1915,6 +1917,270 @@ class BigQueryBackend:
     def drop_table(self, target: Table) -> None:
         cl, tid, _ = self._ctx(target)
         cl.delete_table(tid, not_found_ok=True)
+
+    def create_external_table(
+        self,
+        spec: ExternalTableSpec,
+        *,
+        table_name: str | None = None,
+        dry_run: bool = False,
+        location: str | None = None,
+        project: str | None = None,
+    ) -> modes.OperationSummary:
+        """Create a BigQuery external or BigLake table via DDL."""
+        from airsql.planner.external_tables import (  # noqa: PLC0415
+            build_create_external_table_sql,
+        )
+
+        sql = build_create_external_table_sql(spec, table_name=table_name)
+        return self.execute_ddl(
+            sql,
+            dry_run=dry_run,
+            location=location or spec.location,
+            project=project,
+        )
+
+    def drop_external_table(
+        self,
+        table_name: str | Table,
+        *,
+        location: str | None = None,
+        project: str | None = None,
+    ) -> None:
+        """Drop an external table idempotently using ``DROP TABLE IF EXISTS``."""
+        from airsql.table import Table as _Table  # noqa: PLC0415
+
+        if isinstance(table_name, _Table):
+            self.drop_table(table_name)
+            return
+        from airsql.planner.external_tables import (  # noqa: PLC0415
+            build_drop_temp_external_table_sql,
+        )
+
+        sql = build_drop_temp_external_table_sql(table_name)
+        self.execute_ddl(sql, location=location, project=project)
+
+    @contextmanager
+    def temporary_external_table(
+        self,
+        spec: ExternalTableSpec,
+        *,
+        binding_name: str = 'ext',
+        attempt_key: str | None = None,
+        location: str | None = None,
+        project: str | None = None,
+    ) -> Generator[ExternalTablePlan]:
+        """Context manager that creates and reliably drops a temp external table."""
+        from airsql.planner.capabilities import redact_secrets  # noqa: PLC0415
+        from airsql.planner.external_tables import (  # noqa: PLC0415
+            build_attempt_temp_external_table_name,
+            build_create_external_table_sql,
+            build_drop_temp_external_table_sql,
+            plan_bigquery_external_source,
+        )
+
+        plan = plan_bigquery_external_source(
+            binding_name=binding_name,
+            spec=spec,
+            attempt_key=attempt_key,
+        ).require_allowed()
+        name = plan.temp_table_name or build_attempt_temp_external_table_name(
+            binding_name,
+            attempt_key=attempt_key,
+        )
+        create_sql = (
+            plan.create_sql
+            if plan.is_temporary and plan.create_sql is not None
+            else build_create_external_table_sql(spec, table_name=name, temporary=True)
+        )
+        drop_sql = (
+            plan.drop_sql
+            if plan.is_temporary and plan.drop_sql is not None
+            else build_drop_temp_external_table_sql(name)
+        )
+        yielded_plan = (
+            plan
+            if plan.temp_table_name is not None
+            else replace(
+                plan,
+                is_temporary=True,
+                temp_table_name=name,
+                create_sql=create_sql,
+                drop_sql=drop_sql,
+            )
+        )
+        eff_location = location or spec.location
+        try:
+            self.execute_ddl(create_sql, location=eff_location, project=project)
+            yield yielded_plan
+        finally:
+            try:
+                self.drop_external_table(name, location=eff_location, project=project)
+            except Exception as exc:  # noqa: BLE001
+                _logger.warning(
+                    'Failed to drop temporary external table %s: %s',
+                    redact_secrets(name),
+                    redact_secrets(str(exc)),
+                )
+
+    def execute_with_temp_external_tables(  # noqa: PLR0913
+        self,
+        sql: str,
+        temp_tables: Mapping[str, ExternalTableSpec] | Sequence[ExternalTableSpec],
+        *,
+        target: Table | None = None,
+        target_spec: ExternalTableSpec | None = None,
+        mode: modes.WriteMode | None = None,
+        dry_run: bool = False,
+        params: Mapping[str, Any] | None = None,
+        location: str | None = None,
+        project: str | None = None,
+    ) -> modes.OperationSummary:
+        """Run a BigQuery query against temporary external tables with zero load jobs."""
+        from collections.abc import Mapping as _Mapping  # noqa: PLC0415
+
+        from airsql.planner.external_tables import (  # noqa: PLC0415
+            TempExternalTableRegistry,
+            build_attempt_temp_external_table_name,
+            build_create_external_table_sql,
+            build_drop_temp_external_table_sql,
+            plan_bigquery_external_source,
+            validate_bigquery_external_target,
+        )
+
+        if target_spec is not None:
+            validate_bigquery_external_target(target_spec, mode).require_allowed()
+
+        items = (
+            list(temp_tables.items())
+            if isinstance(temp_tables, _Mapping)
+            else [(spec.name, spec) for spec in temp_tables]
+        )
+        planned = [
+            (
+                binding_name,
+                spec,
+                plan_bigquery_external_source(
+                    binding_name=binding_name,
+                    spec=spec,
+                ).require_allowed(),
+            )
+            for binding_name, spec in items
+        ]
+
+        registry = TempExternalTableRegistry()
+        try:
+            if not dry_run:
+                for binding_name, spec, plan in planned:
+                    name = (
+                        plan.temp_table_name
+                        or build_attempt_temp_external_table_name(binding_name)
+                    )
+                    create_sql = (
+                        plan.create_sql
+                        if plan.is_temporary and plan.create_sql is not None
+                        else build_create_external_table_sql(
+                            spec, table_name=name, temporary=True
+                        )
+                    )
+                    drop_sql = (
+                        plan.drop_sql
+                        if plan.is_temporary and plan.drop_sql is not None
+                        else build_drop_temp_external_table_sql(name)
+                    )
+                    eff_location = location or spec.location
+                    registry.register(
+                        self,
+                        name,
+                        drop_sql=drop_sql,
+                        location=eff_location,
+                        project=project,
+                    )
+                    self.execute_ddl(create_sql, location=eff_location, project=project)
+            if target is not None:
+                return self.execute_sql_to_table(
+                    sql,
+                    target,
+                    mode or modes.Append(),
+                    dry_run=dry_run,
+                    params=params,
+                )
+            return self.execute_ddl(
+                sql,
+                dry_run=dry_run,
+                params=params,
+                location=location,
+                project=project,
+            )
+        finally:
+            if not dry_run:
+                registry.cleanup_all(_logger)
+
+    def inspect_external_table_metadata(self, target: Table) -> dict[str, Any]:
+        """Inspect BigQuery table metadata and classify its :class:`RelationKind`."""
+        from airsql.planner.capabilities import (  # noqa: PLC0415
+            RelationKind,
+            get_relation_capabilities,
+        )
+
+        cl, tid, _ = self._ctx(target)
+        _, not_found = _bq_exceptions()
+        try:
+            tbl = cl.get_table(tid)
+        except not_found:
+            return {'exists': False, 'relation_kind': RelationKind.UNKNOWN.value}
+
+        table_type = getattr(tbl, 'table_type', None)
+        ext_cfg = getattr(tbl, 'external_data_configuration', None)
+        biglake_cfg = getattr(tbl, 'biglake_configuration', None)
+        table_format = getattr(tbl, 'table_format', None)
+
+        conn_id: str | None = None
+        src_fmt: str | None = None
+        src_uris: list[str] = []
+        hive_mode: str | None = None
+        req_pf: bool | None = None
+
+        if ext_cfg is not None:
+            conn_id = getattr(ext_cfg, 'connection_id', None)
+            src_fmt = str(getattr(ext_cfg, 'source_format', '') or '').upper() or None
+            src_uris = list(getattr(ext_cfg, 'source_uris', None) or ())
+            hive_opts = getattr(ext_cfg, 'hive_partitioning', None)
+            if hive_opts is not None:
+                hive_mode = getattr(hive_opts, 'mode', None)
+                req_pf = getattr(hive_opts, 'require_partition_filter', None)
+            if src_fmt == 'ICEBERG' and conn_id:
+                rel_kind = RelationKind.BIGLAKE_ICEBERG_EXTERNAL
+            elif conn_id:
+                rel_kind = RelationKind.BIGLAKE_EXTERNAL_TABLE
+            else:
+                rel_kind = RelationKind.EXTERNAL_TABLE
+        elif (
+            biglake_cfg is not None
+            or str(table_type or '').upper() == 'BIGLAKE'
+            or str(table_format or '').upper() == 'ICEBERG'
+        ):
+            rel_kind = RelationKind.BIGLAKE_MANAGED_ICEBERG
+            conn_id = (
+                getattr(biglake_cfg, 'connection_id', None)
+                if biglake_cfg is not None
+                else getattr(tbl, 'connection_id', None)
+            )
+            src_fmt = str(table_format or '').upper() or 'ICEBERG'
+        else:
+            rel_kind = RelationKind.MANAGED_TABLE
+
+        return {
+            'exists': True,
+            'relation_kind': rel_kind.value,
+            'table_type': table_type,
+            'source_format': src_fmt,
+            'source_uris': src_uris,
+            'connection_id': conn_id,
+            'hive_partitioning_mode': hive_mode,
+            'require_partition_filter': req_pf,
+            'is_read_only': get_relation_capabilities(rel_kind).read_only,
+        }
 
     def table_exists(self, table: Table) -> bool:
         cl, tid, _ = self._ctx(table)

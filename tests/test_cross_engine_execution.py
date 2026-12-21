@@ -55,6 +55,11 @@ from airsql.planner.cross_engine_exec import (
     execute_cross_engine_materialization,
     rewrite_execution_sql,
 )
+from airsql.planner.external_tables import (
+    ExternalTableFormat,
+    ExternalTableKind,
+    ExternalTableSpec,
+)
 from airsql.planner.policies import BoundedLocalPolicy, MovementMode, PlannerPolicy
 from airsql.planner.pushdown import SourceOptimizationPlan
 from airsql.table import Table
@@ -2091,3 +2096,241 @@ def test_example_dag_offline_plans_and_explain() -> None:
     assert fed_alloy.executable_sql is not None
     assert 'EXTERNAL_QUERY(' in fed_alloy.executable_sql
     assert 'alloydb_postgres' in fed_alloy.explain()
+
+
+# ---------------------------------------------------------------------------
+# 10. BigQuery temporary external table registry cleanup (#92)
+# ---------------------------------------------------------------------------
+
+
+def test_active_staging_registry_temp_external_drop_and_fallback_idempotent() -> None:
+    dropped: list[tuple[str, str | None, str | None]] = []
+    ddl_calls: list[tuple[str, str | None, str | None]] = []
+
+    class _DropExtBackend:
+        def drop_external_table(
+            self,
+            table_name: str,
+            *,
+            location: str | None = None,
+            project: str | None = None,
+        ) -> None:
+            if table_name == '_airsql_ext_fail':
+                raise RuntimeError('drop failed token=super-secret-val')
+            dropped.append((table_name, location, project))
+
+    class _FallbackDDLBackend:
+        def execute_ddl(
+            self,
+            query: str,
+            *,
+            location: str | None = None,
+            project: str | None = None,
+        ) -> None:
+            ddl_calls.append((query, location, project))
+
+    warnings: list[str] = []
+
+    class _Log:
+        def warning(self, msg: str, *args: object) -> None:
+            warnings.append(msg % args if args else msg)
+
+    reg = ActiveStagingRegistry()
+    drop_bk = _DropExtBackend()
+    fb_bk = _FallbackDDLBackend()
+    reg.register_temp_external(
+        drop_bk, '_airsql_ext_fail', location='us-central1', project='proj-a'
+    )
+    reg.register_temp_external(
+        drop_bk, '_airsql_ext_ok', location='us-central1', project='proj-a'
+    )
+    reg.register_temp_external(fb_bk, '_airsql_ext_fb', location='eu', project='proj-b')
+
+    first = reg.cleanup_all(_Log())
+    second = reg.cleanup_all(_Log())
+
+    assert first == ('_airsql_ext_ok', '_airsql_ext_fb')
+    assert second == ()
+    assert dropped == [('_airsql_ext_ok', 'us-central1', 'proj-a')]
+    assert ddl_calls == [('DROP TABLE IF EXISTS `_airsql_ext_fb`', 'eu', 'proj-b')]
+    assert len(warnings) == 1
+    assert 'super-secret-val' not in warnings[0]
+
+
+@dataclass
+class _TempExternalBQBackend(FakeBackend):
+    ddl_calls: list[tuple[str, str | None, str | None]] = field(default_factory=list)
+    drop_external_calls: list[tuple[str, str | None, str | None]] = field(
+        default_factory=list
+    )
+    events: list[tuple[str, str]] = field(default_factory=list)
+
+    def execute_ddl(
+        self,
+        query: str,
+        *,
+        location: str | None = None,
+        project: str | None = None,
+    ) -> modes.OperationSummary:
+        self.ddl_calls.append((query, location, project))
+        self.events.append(('ddl', query))
+        return modes.OperationSummary(
+            'execute_ddl', 0, 0, 0, 0.01, None, self.dialect, dry_run=False
+        )
+
+    def execute_sql_to_table(
+        self,
+        query: str,
+        destination: Table,
+        mode: modes.WriteMode,
+        **kwargs: Any,
+    ) -> modes.OperationSummary:
+        self.events.append(('query', query))
+        return super().execute_sql_to_table(query, destination, mode, **kwargs)
+
+    def drop_external_table(
+        self,
+        table_name: str,
+        *,
+        location: str | None = None,
+        project: str | None = None,
+    ) -> None:
+        self.drop_external_calls.append((table_name, location, project))
+        self.events.append(('drop_external', table_name))
+
+
+def _temp_external_spec() -> ExternalTableSpec:
+    return ExternalTableSpec(
+        name='analytics.raw_events',
+        kind=ExternalTableKind.TEMP_EXTERNAL,
+        uris=('gs://lake-bucket/events/*.parquet',),
+        source_format=ExternalTableFormat.PARQUET,
+        location='us-central1',
+        schema={'event_id': 'INT64', 'user_id': 'INT64'},
+    )
+
+
+def _temp_external_source_table() -> Table:
+    return Table(
+        conn_id='bq_src',
+        table_name='analytics.raw_events',
+        project='proj-a',
+        location='us-central1',
+        db_type='bigquery',
+    )
+
+
+def test_execute_cross_engine_temp_external_success_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    load_calls = _install_cross_conn_stub(monkeypatch)
+    backend = _TempExternalBQBackend(
+        dialect='bigquery', conn_id='bq_src', raise_on_schema=True
+    )
+
+    result = execute_cross_engine_materialization(
+        sql='SELECT event_id, user_id FROM raw_events',
+        sources={'raw_events': _temp_external_source_table()},
+        destination=BQ_DST,
+        execution_engine=BQ_SRC_CAPS,
+        mode=modes.Replace(),
+        authored_dialect='bigquery',
+        execution_dialect='bigquery',
+        planner_policy=PlannerPolicy(movement=MovementMode.ALLOW),
+        endpoint_capabilities={'bq_src': BQ_SRC_CAPS},
+        external_tables={'raw_events': _temp_external_spec()},
+        backend_resolver=lambda conn_id: {'bq_src': backend}[conn_id],
+    )
+
+    ext_plan = result.plan.source_bindings[0].external_table_plan
+    assert ext_plan is not None
+    assert ext_plan.temp_table_name is not None
+    temp_name = ext_plan.temp_table_name
+
+    assert load_calls == []
+    assert result.staged_sources == ()
+    assert backend.schema_calls == []
+    assert len(backend.ddl_calls) == 1
+    assert backend.ddl_calls[0][0].startswith(
+        f'CREATE TEMP EXTERNAL TABLE `{temp_name}`'
+    )
+    assert len(backend.executed_sql) == 1
+    assert temp_name in result.execution_sql
+    assert temp_name in backend.executed_sql[0][0]
+    assert backend.drop_external_calls == [(temp_name, 'us-central1', 'proj-a')]
+    assert temp_name in result.cleaned_staging_tables
+    assert [kind for kind, _ in backend.events] == ['ddl', 'query', 'drop_external']
+
+
+def test_execute_cross_engine_temp_external_cleans_up_on_query_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    load_calls = _install_cross_conn_stub(monkeypatch)
+    backend = _TempExternalBQBackend(
+        dialect='bigquery',
+        conn_id='bq_src',
+        publish_error=RuntimeError('query boom'),
+        raise_on_schema=True,
+    )
+
+    with pytest.raises(RuntimeError, match='query boom'):
+        execute_cross_engine_materialization(
+            sql='SELECT event_id, user_id FROM raw_events',
+            sources={'raw_events': _temp_external_source_table()},
+            destination=BQ_DST,
+            execution_engine=BQ_SRC_CAPS,
+            mode=modes.Replace(),
+            authored_dialect='bigquery',
+            execution_dialect='bigquery',
+            planner_policy=PlannerPolicy(movement=MovementMode.ALLOW),
+            endpoint_capabilities={'bq_src': BQ_SRC_CAPS},
+            external_tables={'raw_events': _temp_external_spec()},
+            backend_resolver=lambda conn_id: {'bq_src': backend}[conn_id],
+        )
+
+    assert load_calls == []
+    assert backend.schema_calls == []
+    assert len(backend.ddl_calls) == 1
+    assert len(backend.executed_sql) == 1
+    assert len(backend.drop_external_calls) == 1
+    assert backend.drop_external_calls[0][0].startswith('_airsql_ext_raw_events_')
+    assert backend.drop_external_calls[0][1:] == ('us-central1', 'proj-a')
+    assert [kind for kind, _ in backend.events] == ['ddl', 'query', 'drop_external']
+
+
+def test_execute_cross_engine_rejects_read_only_destination_external_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    load_calls = _install_cross_conn_stub(monkeypatch)
+    backend = _TempExternalBQBackend(
+        dialect='bigquery', conn_id='bq_src', raise_on_schema=True
+    )
+    read_only_spec = ExternalTableSpec(
+        name='analytics.joined',
+        kind=ExternalTableKind.STANDARD_EXTERNAL,
+        uris=('gs://lake-bucket/out/*.parquet',),
+        source_format=ExternalTableFormat.PARQUET,
+        location='us-central1',
+    )
+
+    with pytest.raises(CrossEnginePlanError, match='read_only_write_target'):
+        execute_cross_engine_materialization(
+            sql='SELECT event_id, user_id FROM raw_events',
+            sources={'raw_events': _temp_external_source_table()},
+            destination=BQ_DST,
+            execution_engine=BQ_SRC_CAPS,
+            mode=modes.Replace(),
+            authored_dialect='bigquery',
+            execution_dialect='bigquery',
+            planner_policy=PlannerPolicy(movement=MovementMode.ALLOW),
+            endpoint_capabilities={'bq_src': BQ_SRC_CAPS},
+            external_tables={'raw_events': _temp_external_spec()},
+            destination_external_table=read_only_spec,
+            backend_resolver=lambda conn_id: {'bq_src': backend}[conn_id],
+        )
+
+    assert load_calls == []
+    assert backend.schema_calls == []
+    assert backend.ddl_calls == []
+    assert backend.executed_sql == []
+    assert backend.drop_external_calls == []
