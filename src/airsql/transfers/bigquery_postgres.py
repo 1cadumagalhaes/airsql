@@ -46,7 +46,7 @@ from airsql.transfers.gcs_postgres import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Sequence
+    from collections.abc import Callable, Collection, Iterable, Sequence
     from types import ModuleType
 
     import jinja2
@@ -220,6 +220,15 @@ def _first_str(*values: object) -> str | None:
         if isinstance(value, str) and value:
             return value
     return None
+
+
+def _is_transient_asset(asset: object) -> bool:
+    uri = getattr(asset, 'uri', None)
+    return isinstance(uri, str) and is_transient_staging_uri(uri)
+
+
+def _strip_transient_assets(assets: Iterable[Any] | None) -> list[Any]:
+    return [asset for asset in (assets or ()) if not _is_transient_asset(asset)]
 
 
 def _get_bigquery_hook_cls() -> Callable[..., Any]:
@@ -748,22 +757,14 @@ class BigQueryToPostgresOperator(BaseOperator):
                     if self.source_table
                     else []
                 )
-            self.inlets = [
-                asset
-                for asset in self.inlets
-                if not is_transient_staging_uri(asset.uri)
-            ]
             if not self.outlets:
                 self.outlets = [
                     cmn.table_asset(
                         'postgres', self.postgres_conn_id, self.destination_table
                     )
                 ]
-            self.outlets = [
-                asset
-                for asset in self.outlets
-                if not is_transient_staging_uri(asset.uri)
-            ]
+        self.inlets = _strip_transient_assets(self.inlets)
+        self.outlets = _strip_transient_assets(self.outlets)
         init_auto_outlets(
             self,
             [o for o in (self.outlets or ()) if isinstance(o, Asset)],

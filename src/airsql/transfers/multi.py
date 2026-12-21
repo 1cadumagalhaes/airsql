@@ -55,7 +55,7 @@ from airsql.transfers.postgres_bigquery import PostgresToBigQueryOperator
 from airsql.transfers.postgres_gcs import PostgresToGCSOperator
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Generator
+    from collections.abc import Collection, Generator, Iterable
     from concurrent.futures import Future
 
     from airflow.sdk import Context
@@ -286,13 +286,23 @@ def _strip_outlet_events(context: Context) -> Context:
     return context
 
 
+def _is_transient_asset(asset: object) -> bool:
+    uri = getattr(asset, 'uri', None)
+    return isinstance(uri, str) and is_transient_staging_uri(uri)
+
+
+def _strip_transient_assets(assets: Iterable[Any] | None) -> list[Any]:
+    return [asset for asset in (assets or ()) if not _is_transient_asset(asset)]
+
+
 def _dedup_assets(assets: Sequence[Asset]) -> list[Asset]:
     seen: set[str] = set()
     unique: list[Asset] = []
     for asset in assets:
-        if is_transient_staging_uri(asset.uri) or asset.uri in seen:
+        uri = getattr(asset, 'uri', None)
+        if not isinstance(uri, str) or is_transient_staging_uri(uri) or uri in seen:
             continue
-        seen.add(asset.uri)
+        seen.add(uri)
         unique.append(asset)
     return unique
 
@@ -1633,6 +1643,8 @@ class MultiTransferOperator(BaseOperator):
                 self.inlets = _dedup_assets(inlets)
             if not self.outlets:
                 self.outlets = _dedup_assets(outlets)
+        self.inlets = _strip_transient_assets(self.inlets)
+        self.outlets = _strip_transient_assets(self.outlets)
         init_auto_outlets(
             self,
             tuple(a for a in (self.outlets or ()) if isinstance(a, Asset)),
