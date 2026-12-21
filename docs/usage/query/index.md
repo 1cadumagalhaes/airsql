@@ -32,6 +32,7 @@ Upgrading from an earlier release? See the [Migration Notes](../../core-concepts
 | [`@sql.replace`](replace.md) | Execute SQL and replace entire table content (`method='replace' \| 'truncate'`) | Table reference |
 | [`@sql.truncate`](truncate.md) | Truncate table and insert new data | Table reference |
 | [`@sql.merge`](merge.md) | Execute SQL and merge/upsert into table | Table reference |
+| `SQLToTableOperator(..., mode=modes.SCD2(...))` | Execute SQL and maintain declarative [SCD Type 2 history](merge.md#slowly-changing-dimension-type-2-scd2) | Table reference |
 | `@sql.delete_insert` | Delete matching rows (`delete_where`) and insert query results | Table reference |
 | [`@sql.load_dataframe`](load-dataframe.md) | Load a pandas DataFrame into a table | None |
 | [`@sql.merge_dataframe`](merge-dataframe.md) | Merge/upsert a DataFrame into a table | None |
@@ -880,15 +881,15 @@ print(result.row_count, result.peak_spill_bytes, result.residual_spill_files)
 
 #### Target Write-Mode Support Summary
 
-| Engine | Supported `WriteModeKind` | Unsupported `WriteModeKind` |
-| --- | --- | --- |
-| `postgres` | All 9 modes | — |
-| `alloydb` | All 9 modes\* | — |
-| `bigquery` | `append`, `replace`, `replace_truncate`, `fail_if_exists`, `merge`, `delete_insert`, `execute_ddl` | `reader_safe_replace`, `partition_swap` |
-| `trino` | `append`, `replace`, `replace_truncate`, `fail_if_exists`, `delete_insert`, `execute_ddl` | `reader_safe_replace`, `merge`, `partition_swap` |
-| `duckdb` | *(read-only)* | All 9 modes (fails closed in planner and backend) |
+| Engine | Supported `WriteModeKind` | Unsupported `WriteModeKind` | `modes.SCD2` (Native SQL) |
+| --- | --- | --- | --- |
+| `postgres` | All 9 modes | — | Supported (`PostgresBackend`) |
+| `alloydb` | All 9 modes\* | — | Supported (`PostgresBackend`) |
+| `bigquery` | `append`, `replace`, `replace_truncate`, `fail_if_exists`, `merge`, `delete_insert`, `execute_ddl` | `reader_safe_replace`, `partition_swap` | Supported (`BigQueryBackend`) |
+| `trino` | `append`, `replace`, `replace_truncate`, `fail_if_exists`, `delete_insert`, `execute_ddl` | `reader_safe_replace`, `merge`, `partition_swap` | Unsupported (fails closed with `ValueError`) |
+| `duckdb` | *(read-only)* | All 9 modes (fails closed in planner and backend) | Unsupported (fails closed with `ValueError`) |
 
-\*`alloydb_sync` rejects `reader_safe_replace` fail-closed (`#77`).
+\*`alloydb_sync` rejects `reader_safe_replace` fail-closed (`#77`). See [Slowly Changing Dimension Type 2 (SCD2)](merge.md#slowly-changing-dimension-type-2-scd2) for `modes.SCD2` usage via `SQLToTableOperator` and `execute_sql_to_table`.
 
 See [Local Execution Engines: DuckDB vs DataFusion](../../architecture/local-engines.md)
 and the [Planner API Reference](../../reference/planner.md) for full details.

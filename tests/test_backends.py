@@ -23,7 +23,12 @@ import airsql
 from airsql import modes
 from airsql._lineage import build_openlineage_facets
 from airsql.backends import resolve_backend, resolve_update_columns
-from airsql.backends.bigquery import BigQueryBackend, _merge_sql, _qp
+from airsql.backends.bigquery import (
+    BigQueryBackend,
+    _merge_sql,
+    _mode_fingerprint,
+    _qp,
+)
 from airsql.backends.postgres import PostgresBackend, _copy_df, is_session_temp
 from airsql.enums import PartitionType
 from airsql.schema import (
@@ -1852,6 +1857,123 @@ class TestPostgresBackend:
                 staged_rows=2,
             )
 
+    def test_scd2_dry_run_and_write_dataframe_rejection(
+        self, monkeypatch: pytest.MonkeyPatch, sample_df: pd.DataFrame
+    ) -> None:
+        conn = FakePGConn()
+        bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', conn)
+        )
+        target = Table(conn_id='postgres_conn', table_name='public.dst')
+        mode = modes.SCD2(
+            business_keys=('id',),
+            tracked_columns=('tier',),
+            effective_at='2026-01-01T00:00:00Z',
+        )
+
+        with pytest.raises(TypeError, match='SCD2 mode is not supported'):
+            bk.write_dataframe(sample_df, target, mode)
+        assert conn.executed == []
+        assert conn.copy_statements == []
+
+        summary = bk.execute_sql_to_table(
+            "SELECT 1 AS id, 'gold' AS tier",
+            target,
+            mode,
+            dry_run=True,
+        )
+        assert summary.dry_run is True
+        assert summary.operation_type == 'scd2'
+        assert conn.commits == 0
+        assert conn.rollbacks == 1
+        assert conn.executed == [
+            ('SET LOCAL TRANSACTION READ ONLY', None),
+            ("EXPLAIN SELECT 1 AS id, 'gold' AS tier", None),
+        ]
+
+    def test_scd2_initial_and_incremental_execution(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mode = modes.SCD2(
+            business_keys=('id',),
+            tracked_columns=('tier',),
+            effective_at='2026-01-01T00:00:00Z',
+        )
+        target = Table(conn_id='postgres_conn', table_name='public.dst')
+
+        def _make_handler(*, exists: bool) -> Any:
+            def _handler(sql_text: str, params: Any) -> dict[str, Any] | None:
+                _ = params
+                result: dict[str, Any] = {'rowcount': 0}
+                if 'FROM pg_attribute' in sql_text:
+                    result = {'rows': [('id', 'integer'), ('tier', 'text')]}
+                elif 'information_schema.tables' in sql_text:
+                    result = {'rows': [(exists,)]}
+                elif 'information_schema.columns' in sql_text:
+                    result = {
+                        'rows': [
+                            ('id', 'integer'),
+                            ('tier', 'text'),
+                            ('valid_from', 'timestamp with time zone'),
+                            ('valid_to', 'timestamp with time zone'),
+                            ('is_current', 'boolean'),
+                        ]
+                    }
+                elif sql_text.startswith('SELECT COUNT(*)'):
+                    result = {'rows': [(0,)]}
+                elif sql_text.startswith('UPDATE '):
+                    result = {'rowcount': 1}
+                elif sql_text.startswith('INSERT INTO '):
+                    result = {'rowcount': 2}
+                return result
+
+            return _handler
+
+        init_conn = FakePGConn(query_handler=_make_handler(exists=False))
+        bk_init = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk_init, '_get_hook', lambda: FakePostgresHook('postgres_conn', init_conn)
+        )
+        created_events: list[str] = []
+        init_summary = bk_init.execute_sql_to_table(
+            "SELECT 1 AS id, 'gold' AS tier",
+            target,
+            mode,
+            on_table_created=lambda: created_events.append('created'),
+        )
+        assert init_summary.operation_type == 'scd2'
+        assert init_summary.rows_loaded == 2
+        assert init_conn.commits == 1
+        assert created_events == ['created']
+        init_sqls = [q for q, _ in init_conn.executed]
+        assert any('CREATE TABLE "public"."dst"' in q for q in init_sqls)
+        assert any('INSERT INTO "public"."dst"' in q for q in init_sqls)
+
+        inc_conn = FakePGConn(query_handler=_make_handler(exists=True))
+        bk_inc = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk_inc, '_get_hook', lambda: FakePostgresHook('postgres_conn', inc_conn)
+        )
+        inc_created: list[str] = []
+        inc_summary = bk_inc.execute_sql_to_table(
+            "SELECT 1 AS id, 'platinum' AS tier",
+            target,
+            mode,
+            on_table_created=lambda: inc_created.append('created'),
+        )
+        assert inc_summary.operation_type == 'scd2'
+        assert inc_summary.rows_loaded == 3
+        assert inc_conn.commits == 1
+        assert inc_created == []
+        inc_sqls = [q for q, _ in inc_conn.executed]
+        assert any(
+            'LOCK TABLE "public"."dst" IN SHARE ROW EXCLUSIVE MODE' in q
+            for q in inc_sqls
+        )
+        assert any('UPDATE "public"."dst" AS t SET' in q for q in inc_sqls)
+        assert any('INSERT INTO "public"."dst"' in q for q in inc_sqls)
+
 
 class TestBigQueryBackend:
     """Verify BigQueryBackend WriteModes, empty update_columns guard, UUID temp tables, and dry_run."""
@@ -3042,6 +3164,126 @@ class TestBigQueryBackend:
         src_copied, dst_copied, copy_cfg, _ = client.copies[0]
         assert (src_copied, dst_copied) == ('proj.ds.cand', 'proj.ds.dst')
         assert copy_cfg.write_disposition == 'WRITE_TRUNCATE'
+
+    def test_scd2_mode_fingerprint_and_write_dataframe_rejection(
+        self, monkeypatch: pytest.MonkeyPatch, sample_df: pd.DataFrame
+    ) -> None:
+        hook = FakeBigQueryHook()
+        bk = BigQueryBackend('bigquery_conn')
+        monkeypatch.setattr(bk, '_get_hook', lambda: hook)
+        target = Table(conn_id='bigquery_conn', table_name='ds.tbl')
+        mode = modes.SCD2(
+            business_keys=('id',),
+            tracked_columns=('tier',),
+            open_valid_to='2099-12-31T00:00:00Z',
+            effective_at_column='updated_at',
+            duplicate_key_policy='deduplicate_latest',
+            late_arrival_policy='ignore',
+            deduplicate_order_by=('seq',),
+        )
+
+        assert _mode_fingerprint(mode) == {
+            'type': 'SCD2',
+            'business_keys': ['id'],
+            'tracked_columns': ['tier'],
+            'valid_from_column': 'valid_from',
+            'valid_to_column': 'valid_to',
+            'open_valid_to': '2099-12-31T00:00:00+00:00',
+            'is_current_column': 'is_current',
+            'effective_at': None,
+            'effective_at_column': 'updated_at',
+            'duplicate_key_policy': 'deduplicate_latest',
+            'late_arrival_policy': 'ignore',
+            'deduplicate_order_by': ['seq'],
+        }
+
+        with pytest.raises(TypeError, match='SCD2 mode is not supported'):
+            bk.write_dataframe(sample_df, target, mode)
+        assert hook.client.loads == []
+        assert hook.client.queries == []
+
+    def test_scd2_execute_sql_to_table_dry_run_initial_and_incremental(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        hook = FakeBigQueryHook()
+        probe_schema = [
+            bq.SchemaField('id', 'INT64'),
+            bq.SchemaField('tier', 'STRING'),
+        ]
+
+        def _query_handler(sql: str, cfg: Any, loc: str | None) -> FakeBQJob:
+            _ = loc
+            if getattr(cfg, 'dry_run', False):
+                return FakeBQJob(schema=probe_schema, total_bytes_processed=2048)
+            return FakeBQJob(num_dml_affected_rows=4, total_bytes_processed=512)
+
+        hook.client.query_handler = _query_handler
+        bk = BigQueryBackend('bigquery_conn')
+        monkeypatch.setattr(bk, '_get_hook', lambda: hook)
+        target = Table(conn_id='bigquery_conn', table_name='ds.tbl')
+        mode = modes.SCD2(
+            business_keys=('id',),
+            tracked_columns=('tier',),
+            effective_at='2026-01-01T00:00:00Z',
+        )
+
+        dry_summary = bk.execute_sql_to_table(
+            "SELECT 1 AS id, 'gold' AS tier",
+            target,
+            mode,
+            dry_run=True,
+        )
+        assert dry_summary.dry_run is True
+        assert dry_summary.operation_type == 'scd2'
+        assert dry_summary.bytes_processed == 2048
+        assert len(hook.client.queries) == 1
+        assert hook.client.queries[0][1].dry_run is True
+
+        hook.client.queries.clear()
+        created_events: list[str] = []
+        init_summary = bk.execute_sql_to_table(
+            "SELECT 1 AS id, 'gold' AS tier",
+            target,
+            mode,
+            on_table_created=lambda: created_events.append('created'),
+        )
+        assert init_summary.dry_run is False
+        assert init_summary.operation_type == 'scd2'
+        assert init_summary.rows_loaded == 4
+        assert created_events == ['created']
+        assert len(hook.client.queries) == 2
+        init_script = hook.client.queries[1][0]
+        assert 'CREATE TEMP TABLE _airsql_scd2_raw AS' in init_script
+        assert 'CREATE TABLE `test-project.ds.tbl` AS' in init_script
+        assert 'BEGIN TRANSACTION;' not in init_script
+
+        hook.client.queries.clear()
+        hook.client.tables['test-project.ds.tbl'] = bq.Table(
+            'test-project.ds.tbl',
+            schema=[
+                bq.SchemaField('id', 'INT64'),
+                bq.SchemaField('tier', 'STRING'),
+                bq.SchemaField('valid_from', 'TIMESTAMP'),
+                bq.SchemaField('valid_to', 'TIMESTAMP'),
+                bq.SchemaField('is_current', 'BOOL'),
+            ],
+        )
+        inc_created: list[str] = []
+        inc_summary = bk.execute_sql_to_table(
+            "SELECT 1 AS id, 'platinum' AS tier",
+            target,
+            mode,
+            on_table_created=lambda: inc_created.append('created'),
+        )
+        assert inc_summary.operation_type == 'scd2'
+        assert inc_summary.rows_loaded == 4
+        assert inc_created == []
+        assert len(hook.client.queries) == 2
+        inc_script = hook.client.queries[1][0]
+        assert inc_script.startswith('BEGIN\n  BEGIN TRANSACTION;\n')
+        assert 'CREATE TEMP TABLE _airsql_scd2_actions AS' in inc_script
+        assert 'MERGE `test-project.ds.tbl` AS target' in inc_script
+        assert 'COMMIT TRANSACTION;' in inc_script
 
 
 class TestLineageFacets:

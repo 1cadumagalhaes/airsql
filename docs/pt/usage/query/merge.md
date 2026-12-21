@@ -209,6 +209,201 @@ def process_batch():
     return 'SELECT * FROM batch_data'
 ```
 
+## Slowly Changing Dimension Tipo 2 (SCD2)
+
+O modo declarativo `modes.SCD2` mantém histórico completo de dimensões usando
+SQL nativo e transacional no warehouse de destino, sem trazer dados para o
+worker Python. Use `modes.SCD2` diretamente com `SQLToTableOperator` ou com o
+método `execute_sql_to_table` de `PostgresBackend` e `BigQueryBackend`.
+
+> **Nota:** o decorator `@sql.query` não expõe nem repassa o parâmetro `mode`.
+> Para materialização SCD2 em DAGs Airflow, utilize `SQLToTableOperator(..., mode=modes.SCD2(...))`
+> ou `execute_sql_to_table(...)` em `PostgresBackend` / `BigQueryBackend`.
+> `PostgresBackend.write_dataframe` e `BigQueryBackend.write_dataframe` rejeitam
+> `modes.SCD2` com `TypeError`, enquanto `TrinoBackend` e `DuckDBBackend` falham
+> de forma fechada (*fail-closed*) com `ValueError` tanto em
+> `execute_sql_to_table` quanto em `write_dataframe`.
+
+### Uso com `SQLToTableOperator`
+
+```python
+from datetime import UTC, datetime
+
+from airsql import Table, modes
+from airsql.operators import SQLToTableOperator
+
+scd2_customers = SQLToTableOperator(
+    task_id='sync_dim_customers',
+    sql="""
+    SELECT customer_id, full_name, plan_tier, updated_at
+    FROM staging.customers
+    """,
+    output_table=Table(
+        conn_id='postgres_conn',
+        table_name='warehouse.dim_customers',
+        db_type='postgres',
+    ),
+    source_conn='postgres_conn',
+    mode=modes.SCD2(
+        business_keys=('customer_id',),
+        tracked_columns=('full_name', 'plan_tier'),
+        effective_at_column='updated_at',
+        duplicate_key_policy='deduplicate_latest',
+        late_arrival_policy='error',
+    ),
+)
+```
+
+Você também pode usar um timestamp de corte fixo e determinístico com
+`effective_at` (por exemplo, `datetime(2026, 1, 15, 0, 0, tzinfo=UTC)` ou uma
+string ISO-8601 com fuso horário explícito) em vez de `effective_at_column`.
+
+### Uso direto com Backends
+
+```python
+from datetime import UTC, datetime
+
+from airsql import Table, modes
+from airsql.backends.bigquery import BigQueryBackend
+from airsql.backends.postgres import PostgresBackend
+
+pg = PostgresBackend(conn_id='postgres_conn')
+pg.execute_sql_to_table(
+    'SELECT customer_id, full_name, plan_tier FROM staging.customers',
+    target=Table(
+        conn_id='postgres_conn',
+        table_name='warehouse.dim_customers',
+        db_type='postgres',
+    ),
+    mode=modes.SCD2(
+        business_keys=('customer_id',),
+        effective_at=datetime(2026, 1, 15, 0, 0, tzinfo=UTC),
+    ),
+)
+
+bq = BigQueryBackend(conn_id='bigquery_conn', location='us-central1')
+bq.execute_sql_to_table(
+    'SELECT customer_id, full_name, plan_tier, updated_at FROM staging.customers',
+    target=Table(
+        conn_id='bigquery_conn',
+        table_name='analytics.dim_customers',
+        db_type='bigquery',
+        location='us-central1',
+    ),
+    mode=modes.SCD2(
+        business_keys=('customer_id',),
+        tracked_columns=('full_name', 'plan_tier'),
+        effective_at_column='updated_at',
+        open_valid_to='9999-12-31T00:00:00+00:00',
+        is_current_column=None,
+    ),
+)
+```
+
+### Parâmetros de `modes.SCD2`
+
+| Parâmetro | Tipo | Padrão | Descrição |
+|-----------|------|--------|-----------|
+| `business_keys` | `tuple[str, ...]` | *(obrigatório)* | Colunas que identificam a entidade de negócio (não podem conter `NULL` na origem) |
+| `tracked_columns` | `tuple[str, ...] \| None` | `None` | Colunas comparadas para detectar novas versões; quando `None`, resolve automaticamente todas as colunas de dados exceto `business_keys`, `effective_at_column` e `deduplicate_order_by` |
+| `valid_from_column` | `str` | `'valid_from'` | Nome da coluna de início da vigência (inclusive) |
+| `valid_to_column` | `str` | `'valid_to'` | Nome da coluna de fim da vigência (exclusivo) |
+| `open_valid_to` | `datetime \| str \| None` | `None` | Sentinela UTC opcional para linhas correntes (`None` grava `NULL` em `valid_to_column`) |
+| `is_current_column` | `str \| None` | `'is_current'` | Flag booleana indicando a versão corrente (`None` desabilita a coluna) |
+| `effective_at` | `datetime \| str \| None` | `None` | Timestamp UTC único para todo o lote (exige fuso horário explícito; mutuamente exclusivo com `effective_at_column`) |
+| `effective_at_column` | `str \| None` | `None` | Coluna da origem com o timestamp de vigência de cada linha (cast para `TIMESTAMPTZ` / `TIMESTAMP`; mutuamente exclusivo com `effective_at`) |
+| `duplicate_key_policy` | `Literal['error', 'deduplicate_latest']` | `'error'` | Como tratar chaves de negócio duplicadas no mesmo lote (`'error'` levanta `SCD2DuplicateKeyError`; `'deduplicate_latest'` ordena por `deduplicate_order_by` ou `effective_at_column` com `DESC NULLS LAST` e mantém uma linha por chave) |
+| `late_arrival_policy` | `Literal['error', 'ignore']` | `'error'` | Como tratar linhas tardias ou conflitantes em relação ao histórico existente |
+| `deduplicate_order_by` | `tuple[str, ...] \| None` | `None` | Colunas de ordenação (`DESC NULLS LAST`) usadas quando `duplicate_key_policy='deduplicate_latest'` (usa `effective_at_column` automaticamente se omitido). Inclua colunas suficientes para desempatar de forma única, pois a escolha entre linhas empatadas não é especificada pelo SQL |
+
+As validações de configuração exigem nomes de coluna não vazios, sem espaços
+nas extremidades nem caracteres de controle, sem uso de colunas internas
+reservadas (`_airsql_scd2_eff_at`, `_airsql_scd2_action`, `_airsql_scd2_op`,
+`_airsql_scd2_rn`), e sem sobreposição entre `business_keys`, `tracked_columns`
+e colunas de histórico. `effective_at_column` não pode colidir com
+`business_keys`, `tracked_columns`, `valid_to_column` ou `is_current_column`
+(mas pode coincidir com `valid_from_column`).
+
+### Intervalos de Validade e Semântica de Linha Corrente
+
+- **Intervalo semiaberto `[valid_from, valid_to)`:** cada versão é válida desde
+  `valid_from` (inclusive) até `valid_to` (exclusivo). Quando uma chave muda, a
+  versão anterior recebe `valid_to = effective_at` e a nova inicia com
+  `valid_from = effective_at`.
+- **Linhas abertas (`NULL` vs sentinela UTC):** por padrão (`open_valid_to=None`),
+  linhas correntes mantêm `valid_to` como `NULL`. Ao informar `open_valid_to`,
+  o valor é normalizado para UTC ISO-8601 e usado como limite superior aberto
+  (com `effective_at < open_valid_to` obrigatório).
+- **Flag `is_current_column` opcional:** com o padrão `'is_current'`, a versão
+  corrente é marcada como `TRUE` e versões fechadas como `FALSE`. Com
+  `is_current_column=None`, nenhuma coluna booleana é criada ou atualizada, e a
+  identificação de linha corrente usa `valid_to IS NULL` (ou
+  `valid_to IS NOT DISTINCT FROM open_valid_to`).
+- **Timestamps UTC determinísticos:** `effective_at` e `open_valid_to` são
+  convertidos para UTC ISO-8601 e recebem cast explícito para `TIMESTAMPTZ` no
+  PostgreSQL e `TIMESTAMP` no BigQuery. Quando nem `effective_at` nem
+  `effective_at_column` são definidos, o plano usa o instante UTC atual
+  (`datetime.now(UTC)`).
+- **Colunas de controle exclusivas da origem:** na criação inicial da tabela,
+  `effective_at_column` e as colunas de `deduplicate_order_by` que não estejam
+  em `business_keys` nem em `tracked_columns` explícitas são excluídas do
+  esquema de destino. Na resolução automática de `tracked_columns`,
+  `effective_at_column` e `deduplicate_order_by` também são excluídas.
+
+### Detecção de Mudanças Segura para `NULL`
+
+A comparação entre o lote de origem e a linha corrente usa `IS DISTINCT FROM`
+para cada coluna em `tracked_columns`:
+
+- `NULL -> valor` e `valor -> NULL` são tratados como mudança real, fechando a
+  versão anterior e inserindo uma nova.
+- `NULL -> NULL` e alterações apenas em colunas não rastreadas são *no-op* (não
+  geram nova versão).
+- Chaves de negócio ausentes do lote de origem permanecem intocadas no destino.
+
+### Políticas de Chaves Duplicadas e Chegada Tardia
+
+- **`duplicate_key_policy`:**
+  - `'error'` *(padrão)*: detecta chaves duplicadas na origem antes de alterar a
+    tabela de destino, levanta `SCD2DuplicateKeyError` e faz rollback.
+  - `'deduplicate_latest'`: ordena linhas duplicadas por chave de negócio usando `deduplicate_order_by` (ou `effective_at_column` quando `deduplicate_order_by` for `None`) `DESC NULLS LAST` via `ROW_NUMBER() OVER (PARTITION BY <business_keys> ORDER BY <colunas> DESC NULLS LAST)` e mantém apenas a linha `rn = 1`. Exige `effective_at_column` ou `deduplicate_order_by`. Inclua colunas de ordenação suficientes para desempatar de forma única e garantir seleção determinística, pois a escolha entre linhas empatadas com chaves de ordenação idênticas não é especificada pelo SQL.
+- **`late_arrival_policy`:**
+  - `'error'` *(padrão)*: levanta `SCD2LateArrivalError` se alguma linha tiver
+    `effective_at < valid_from` da versão corrente, sobrepor qualquer intervalo
+    fechado `[valid_from, valid_to)`, ou apresentar mudança conflitante no mesmo
+    `effective_at` da linha corrente.
+  - `'ignore'`: descarta do stage apenas as linhas tardias ou conflitantes e
+    processa normalmente as demais linhas válidas do mesmo lote.
+
+### Replay Idempotente e Recuperação de Falhas
+
+- **Idempotência:** reexecutar um lote idêntico com o mesmo `effective_at`
+  classifica as linhas existentes como `'unchanged'` (*no-op*), sem fechar nem
+  inserir versões duplicadas.
+- **Validação prévia de origem:** chaves de negócio nulas, valores nulos em
+  `effective_at_column` ou `effective_at_column >= open_valid_to` levantam
+  `SCD2ValidationError` antes de qualquer modificação persistida.
+- **Rollback atômico:** qualquer erro de validação ou SQL desfaz a transação
+  inteira sem deixar linhas parcialmente fechadas, preservando intervalos
+  `[valid_from, valid_to)` sem sobreposição e exatamente uma linha corrente por
+  chave de negócio.
+
+### Execução Nativa no Warehouse e Matriz de Suporte
+
+| Backend | Comportamento com `modes.SCD2` |
+|---------|--------------------------------|
+| **PostgreSQL** (`PostgresBackend`) | SQL nativo transacional com tabelas temporárias `ON COMMIT DROP`, `LOCK TABLE ... IN SHARE ROW EXCLUSIVE MODE`, e `UPDATE` de fechamento executado **antes** do `INSERT` das novas versões — compatível com índices únicos parciais `WHERE is_current` e chaves substitutas `BIGSERIAL`. |
+| **BigQuery** (`BigQueryBackend`) | Script SQL nativo com guardas de validação (`RAISE USING MESSAGE`) antes de `CREATE TABLE ... AS SELECT` na carga inicial e `BEGIN TRANSACTION; ... MERGE ...; COMMIT TRANSACTION;` com `EXCEPTION WHEN ERROR THEN ROLLBACK TRANSACTION; RAISE;` em tabelas existentes. |
+| **Trino** (`TrinoBackend`) | Rejeição *fail-closed* com `ValueError` explícito tanto em `execute_sql_to_table` quanto em `write_dataframe`, informando que `scd2` não é suportado e que a materialização declarativa requer `PostgresBackend` ou `BigQueryBackend`. |
+| **DuckDB** (`DuckDBBackend`) | Rejeição *fail-closed* com `ValueError` explícito tanto em `execute_sql_to_table` quanto em `write_dataframe`, informando que `DuckDBBackend` é somente leitura para consultas locais limitadas; use `PostgresBackend` ou `BigQueryBackend`. |
+
+> **DataFrames:** `PostgresBackend.write_dataframe` e
+> `BigQueryBackend.write_dataframe` rejeitam `modes.SCD2` com `TypeError`,
+> enquanto `TrinoBackend` e `DuckDBBackend` falham de forma fechada
+> (*fail-closed*) com `ValueError` tanto em `execute_sql_to_table` quanto em
+> `write_dataframe` — use `execute_sql_to_table` em `PostgresBackend` ou
+> `BigQueryBackend` para execução SQL nativa no warehouse.
+
 ## Operações Relacionadas
 
 - [`@sql.query`](query.md) - Gravar resultados em uma tabela
