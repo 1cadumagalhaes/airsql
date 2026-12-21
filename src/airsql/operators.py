@@ -2,6 +2,8 @@
 
 import inspect
 import logging
+import math
+import re
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
@@ -45,7 +47,7 @@ from airsql._recovery import (
     resolve_deadline_utc,
     resolve_timeout_seconds,
 )
-from airsql.backends import Backend, resolve_backend
+from airsql.backends import Backend, resolve_backend, validate_matched_columns
 from airsql.bundles import (
     BundleResolutionError,
     load_bundle_manifest,
@@ -83,6 +85,11 @@ from airsql.planner.routing import (
     default_operator_routing_policy,
     plan_transfer_execution,
 )
+from airsql.staging import (
+    StagedValidationError,
+    execute_staged_replace,
+    resolve_staged_validation_config,
+)
 from airsql.storage import parse_storage_path, resolve_storage_path, to_asset_uri
 from airsql.table import Table
 
@@ -104,6 +111,12 @@ if TYPE_CHECKING:
     from airsql.planner.policies import PlannerPolicy
     from airsql.planner.pushdown import TableStatistics
     from airsql.schema import SchemaContract
+    from airsql.staging import (
+        ApprovalTokenInput,
+        CheckInput,
+        StagedPublishResult,
+        StagedValidationConfig,
+    )
     from airsql.storage import StoragePathLike
 
 try:
@@ -133,7 +146,70 @@ else:
 
 _BQ_CONN_TYPES = frozenset({'google_cloud_platform', 'gcpbigquery', 'bigquery'})
 _PG_CONN_TYPES = frozenset({'postgres', 'postgresql'})
+_PG_TIMEOUT_UNITS_MS: dict[str | None, int] = {
+    None: 1,
+    'ms': 1,
+    's': 1000,
+    'min': 60_000,
+    'h': 3_600_000,
+    'd': 86_400_000,
+}
+_PG_TIMEOUT_STR_RE = re.compile(
+    r'^\s*(\d+(?:\.\d+)?)\s*(ms|s|min|h|d)?\s*$', re.IGNORECASE
+)
 _logger = logging.getLogger(__name__)
+
+
+def _validate_timeout_seconds(value: float | None) -> float | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError(
+            f'timeout_seconds must be a positive finite number, got {value!r}'
+        )
+    return value
+
+
+def _parse_timeout_ms(value: int | str | None) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if not isinstance(value, str):
+        return None
+    match = _PG_TIMEOUT_STR_RE.match(value)
+    if match is None:
+        return None
+    unit = match.group(2).lower() if match.group(2) else None
+    ms = int(float(match.group(1)) * _PG_TIMEOUT_UNITS_MS[unit])
+    return ms if ms > 0 else None
+
+
+def _derive_check_timeouts(
+    conn_id: str | None,
+    timeout_seconds: float | None,
+    statement_timeout: int | str | None,
+    job_timeout_ms: int | None,
+) -> tuple[int | str | None, int | None]:
+    if timeout_seconds is None:
+        return statement_timeout, job_timeout_ms
+    tmo_ms = max(1, int(timeout_seconds * 1000))
+    dialect = _check_conn_dialect(conn_id)
+    eff_stmt = statement_timeout
+    eff_job_ms = job_timeout_ms
+    if dialect in {'postgres', None}:
+        parsed_stmt = _parse_timeout_ms(eff_stmt)
+        if eff_stmt is None or (parsed_stmt is not None and tmo_ms < parsed_stmt):
+            eff_stmt = f'{tmo_ms}ms'
+    if dialect in {'bigquery', None} and (eff_job_ms is None or tmo_ms < eff_job_ms):
+        eff_job_ms = tmo_ms
+    return eff_stmt, eff_job_ms
+
 
 AIRFLOW_OPERATOR_KWARGS: frozenset[str] = frozenset(
     inspect.signature(BaseOperator.__init__).parameters
@@ -1062,6 +1138,45 @@ def _resolve_exec_temp(
     return exec_target, True, backend.table_exists(exec_target)
 
 
+def _validate_postgres_cross_conn_candidate(
+    dst_bk: Backend,
+    candidate: Table,
+    dst: Table,
+    *,
+    eff_contract: 'SchemaContract | None',
+    publication_strategy: modes.PublicationStrategy,
+    warnings: tuple[str, ...],
+) -> tuple[list[str], tuple[str, ...]]:
+    cand_cols = list(dst_bk.get_table_schema(candidate).keys())
+    if getattr(dst_bk, 'dialect', None) != 'postgres' or not dst_bk.table_exists(dst):
+        return cand_cols, warnings
+    if eff_contract is not None and callable(
+        getattr(dst_bk, 'get_table_schema_spec', None)
+    ):
+        from airsql.schema import (  # noqa: PLC0415
+            SchemaContractError,
+            evaluate_schema_contract,
+        )
+
+        diff = evaluate_schema_contract(
+            cast('Any', dst_bk).get_table_schema_spec(candidate),
+            cast('Any', dst_bk).get_table_schema_spec(dst),
+            eff_contract,
+            allow_target_ddl=False,
+        )
+        if not diff.is_compatible or diff.columns_to_add:
+            raise SchemaContractError(diff, str(dst))
+        return list(diff.matched_columns), (*warnings, *diff.warnings)
+    if publication_strategy != 'swap':
+        matched_cols = validate_matched_columns(
+            cand_cols,
+            list(dst_bk.get_table_schema(dst).keys()),
+            target_label=dst,
+        )
+        return matched_cols, warnings
+    return cand_cols, warnings
+
+
 def _safe_drop_temp(
     log: _WarnLogger,
     backend: Backend,
@@ -1882,6 +1997,15 @@ class SQLToTableOperator(BaseSQLOperator):
         estimated_rows: int | None = None,
         estimated_bytes: int | None = None,
         asset_partition_key: AssetPartitionKeyInput = None,
+        checks: 'CheckInput | Sequence[CheckInput] | None' = None,
+        post_publish_checks: 'CheckInput | Sequence[CheckInput] | None' = None,
+        publication_strategy: modes.PublicationStrategy = 'auto',
+        staging_schema: str | None = None,
+        staging_dataset: str | None = None,
+        validation_timeout: float | None = None,
+        approval_token: 'ApprovalTokenInput' = None,
+        approval_secret_key: bytes | None = None,
+        staged_validation: 'StagedValidationConfig | None' = None,
         _airsql_auto_outlets: Sequence[Asset] | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
@@ -1936,6 +2060,21 @@ class SQLToTableOperator(BaseSQLOperator):
         self._asset_partition_key_template: AssetPartitionKeyInput = asset_partition_key
         self.last_summary: modes.OperationSummary | None = None
         self.last_routing_decision: TransferRoutingDecision | None = None
+        self.staged_validation: StagedValidationConfig | None = (
+            resolve_staged_validation_config(
+                checks=checks,
+                post_publish_checks=post_publish_checks,
+                publication_strategy=publication_strategy,
+                staging_schema=staging_schema,
+                staging_dataset=staging_dataset,
+                validation_timeout=validation_timeout,
+                approval_token=approval_token,
+                approval_secret_key=approval_secret_key,
+                staged_validation=staged_validation,
+                mode=mode_value,
+            )
+        )
+        self.last_staged_result: StagedPublishResult | None = None
         self.definition = self._build_definition(
             operation=operation,
             output=def_output,
@@ -2573,6 +2712,138 @@ class SQLToTableOperator(BaseSQLOperator):
             log=self.log,
         )
 
+    def _materialize_staged_cross_conn_summary(
+        self,
+        src: Backend,
+        dst_bk: Backend,
+        dst: Table,
+        candidate: Table,
+        context: 'Context',
+        *,
+        eff_contract: 'SchemaContract | None',
+    ) -> modes.OperationSummary:
+        if candidate.temporary and candidate.temporary_mode == 'session':
+            from airsql._cross_conn import (  # noqa: PLC0415
+                CrossConnWriteOptions,
+                execute_cross_connection_write,
+            )
+
+            return execute_cross_connection_write(
+                src,
+                dst_bk,
+                cast('str', self.sql),
+                candidate,
+                modes.Replace(truncate=False),
+                options=CrossConnWriteOptions(
+                    batch_size=self.batch_size,
+                    timestamp_column=self.timestamp_column,
+                    schema_contract=None,
+                    dry_run=False,
+                ),
+                params=self.query_params,
+                log=self.log,
+            )
+        return self._run_cross_conn_write(
+            src,
+            dst_bk,
+            dst,
+            candidate,
+            modes.Replace(truncate=False),
+            context,
+            dry=False,
+            ts=self.timestamp_column,
+            eff_contract=eff_contract,
+            is_temp=False,
+            existed_before=False,
+            on_created=None,
+        )
+
+    def _execute_staged_write(
+        self,
+        src: Backend,
+        dst_bk: Backend,
+        dst: Table,
+        m: modes.WriteMode,
+        context: 'Context',
+    ) -> str:
+        if not isinstance(m, modes.Replace):
+            raise ValueError(  # noqa: TRY004
+                'Staged validation is only supported with Replace write mode, '
+                f'got {type(m).__name__}'
+            )
+        cfg = self.staged_validation
+        if cfg is None:
+            raise ValueError('staged_validation configuration is required')
+        suppress_auto_outlets(self, self._target_assets() or None)
+        eff_contract = (
+            self.schema_contract
+            if self.schema_contract is not None
+            else dst.schema_contract
+        )
+        materialize_fn: (
+            Callable[[Table], tuple[int, list[str], int | None, tuple[str, ...]]] | None
+        ) = None
+        if self.source_conn != dst.conn_id:
+
+            def _materialize_cross_conn(
+                candidate: Table,
+            ) -> tuple[int, list[str], int | None, tuple[str, ...]]:
+                summary = self._materialize_staged_cross_conn_summary(
+                    src,
+                    dst_bk,
+                    dst,
+                    candidate,
+                    context,
+                    eff_contract=eff_contract,
+                )
+                matched_cols, warnings = _validate_postgres_cross_conn_candidate(
+                    dst_bk,
+                    candidate,
+                    dst,
+                    eff_contract=eff_contract,
+                    publication_strategy=cfg.publication_strategy,
+                    warnings=summary.validation_warnings,
+                )
+                return (
+                    summary.rows_loaded,
+                    matched_cols,
+                    summary.bytes_processed,
+                    warnings,
+                )
+
+            materialize_fn = _materialize_cross_conn
+        try:
+            result = execute_staged_replace(
+                src_backend=src,
+                dst_backend=dst_bk,
+                sql=cast('str', self.sql),
+                target=dst,
+                mode=m,
+                config=cfg,
+                context=context,
+                task_id=self.task_id,
+                definition=self.definition,
+                params=self.query_params,
+                schema_contract=eff_contract,
+                operator_template_vars=self.template_vars,
+                jinja_env=getattr(self, '_jinja_env', None),
+                materialize_fn=materialize_fn,
+                log=self.log,
+                routing_decision=self.last_routing_decision,
+            )
+        except StagedValidationError as exc:
+            if exc.publish_result is not None:
+                self.last_staged_result = exc.publish_result
+            suppress_auto_outlets(self, self._target_assets() or None)
+            raise
+        except Exception:
+            suppress_auto_outlets(self, self._target_assets() or None)
+            raise
+        self.last_staged_result = result
+        self._publish_outcome(context, result.summary, dry=False)
+        self.log.info(result.summary.to_log_summary())
+        return str(dst)
+
     def _run_sync_write(
         self,
         src: Backend,
@@ -2583,6 +2854,8 @@ class SQLToTableOperator(BaseSQLOperator):
         *,
         dry: bool,
     ) -> str:
+        if self.staged_validation is not None and not dry:
+            return self._execute_staged_write(src, dst_bk, dst, m, context)
         ts = self.timestamp_column
         eff_contract = (
             self.schema_contract
@@ -2747,9 +3020,23 @@ class SQLToTableOperator(BaseSQLOperator):
         self.log.info(result.summary.to_log_summary())
         return str(dst)
 
+    def _validate_deferrable_write(self, src: Backend, dst: Table) -> None:
+        if self.staged_validation is not None:
+            raise ValueError('deferrable=True is not supported with staged validation')
+        if not _is_bigquery_backend(src) or self.source_conn != dst.conn_id:
+            raise ValueError(
+                'deferrable=True is only supported for same-connection '
+                'BigQuery operations.'
+            )
+
     def execute(self, context: 'Context') -> str:
         _resolve_exec_sql(self, context)
         if self.sources and not isinstance(self.mode, modes.ExecuteDDL):
+            if self.staged_validation is not None:
+                raise ValueError(
+                    'Staged validation is not supported with cross-engine '
+                    'sources=... execution'
+                )
             return self._execute_cross_engine_sources(context)
         if not self.source_conn:
             raise ValueError(f'source_conn is required for {self.__class__.__name__}.')
@@ -2776,11 +3063,7 @@ class SQLToTableOperator(BaseSQLOperator):
             else self._resolve_conn_backend(dst.conn_id)
         )
         if self.deferrable and not dry:
-            if not _is_bigquery_backend(src) or self.source_conn != dst.conn_id:
-                raise ValueError(
-                    'deferrable=True is only supported for same-connection '
-                    'BigQuery operations.'
-                )
+            self._validate_deferrable_write(src, dst)
             return self._execute_deferrable_write(src, dst_bk, dst, m, context)
         return self._run_sync_write(src, dst_bk, dst, m, context, dry=dry)
 
@@ -3792,6 +4075,7 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         endpoint_capabilities: Mapping[str, ConnectorCapabilities] | None = None,
         federation_mappings: 'Sequence[FederationMapping]' = (),
         planner_policy: 'PlannerPolicy | None' = None,
+        timeout_seconds: float | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         resolved_sql, provider, tv_copy = _init_sql_source(
@@ -3864,6 +4148,7 @@ class SQLCheckOperator(BaseSQLCheckOperator):
             federation_mappings
         )
         self.planner_policy: PlannerPolicy | None = planner_policy
+        self.timeout_seconds = _validate_timeout_seconds(timeout_seconds)
         _init_bundle_attrs(
             self,
             provider,
@@ -3956,12 +4241,18 @@ class SQLCheckOperator(BaseSQLCheckOperator):
             if self.priority is not None
             else None
         )
+        eff_stmt, eff_job_ms = _derive_check_timeouts(
+            self.conn_id,
+            self.timeout_seconds,
+            self.statement_timeout,
+            self.job_timeout_ms,
+        )
         backend = resolve_backend(
             self.conn_id,
             location=eff_loc,
             lock_timeout=self.lock_timeout,
-            statement_timeout=self.statement_timeout,
-            job_timeout_ms=self.job_timeout_ms,
+            statement_timeout=eff_stmt,
+            job_timeout_ms=eff_job_ms,
             priority=prio,
             maximum_bytes_billed=self.maximum_bytes_billed,
         )
@@ -4113,7 +4404,9 @@ class SQLCheckOperator(BaseSQLCheckOperator):
                 f'(got {dialect or "unknown"}).'
             )
         if dialect == 'postgres' and (
-            self.lock_timeout is not None or self.statement_timeout is not None
+            self.lock_timeout is not None
+            or self.statement_timeout is not None
+            or self.timeout_seconds is not None
         ):
             self._execute_via_backend(context=context)
             return
