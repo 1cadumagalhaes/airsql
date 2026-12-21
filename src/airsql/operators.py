@@ -33,6 +33,15 @@ from airsql._assets import (
     validate_asset_partition_key_spec,
 )
 from airsql._extras import require_module
+from airsql._file_checks import (
+    FileCheckExecutionStats,
+    FileCheckPolicy,
+    FileCheckSource,
+    execute_file_check,
+    is_truthy_check_value,
+    resolve_file_check_policy,
+    validate_file_sources,
+)
 from airsql._lineage import (
     build_openlineage_facets,
     extract_table_schemas,
@@ -54,6 +63,7 @@ from airsql.bundles import (
     load_bundle_manifest,
     resolve_active_bundle,
 )
+from airsql.checks import QualityRule, resolve_check_dialect
 from airsql.cursors import (
     CursorCommitContext,
     CursorManager,
@@ -346,6 +356,13 @@ def _render_check_fields(
         op.parameters = cast(
             'Iterable[Any] | Mapping[str, Any] | None', _rv(op.parameters, render_fn)
         )
+    if op.file_sources:
+        op.file_sources = MappingProxyType({
+            name: replace(src, path=_render_storage_path(src.path, render_fn))
+            for name, src in op.file_sources.items()
+        })
+    if op.storage_conn_id is not None:
+        op.storage_conn_id = cast('str', _rv(op.storage_conn_id, render_fn))
 
 
 def _resolve_exec_sql(
@@ -4650,6 +4667,155 @@ class DataFrameToTableOperator(BaseOperator):
         )
 
 
+def _unpack_quality_rule_arg(
+    sql: 'str | File | Any | None',  # noqa: ANN401
+    source_table: Table | Sequence[Table] | None,
+    source_conn: str | None,
+    kwargs: Mapping[str, Any],
+    sql_provider: SQLProvider | None,
+    file_sources: Mapping[str, Any] | None,
+) -> tuple[
+    Any,
+    QualityRule | None,
+    Table | Sequence[Table] | None,
+    str | None,
+    SQLProvider | None,
+]:
+    if not isinstance(sql, QualityRule):
+        return sql, None, source_table, source_conn, sql_provider
+    provider = (
+        CallableSQL(callable_name=type(sql).__name__)
+        if sql_provider is None
+        else sql_provider
+    )
+    eff_table = (
+        sql.table
+        if source_table is None and isinstance(sql.table, Table)
+        else source_table
+    )
+    eff_conn = (
+        sql.table.conn_id
+        if (
+            source_conn is None
+            and 'conn_id' not in kwargs
+            and file_sources is None
+            and isinstance(sql.table, Table)
+        )
+        else source_conn
+    )
+    return SET_DURING_EXECUTION, sql, eff_table, eff_conn, provider
+
+
+def _resolve_check_file_sources(
+    file_sources: Mapping[str, Any] | None,
+    *,
+    source_conn: str | None,
+    conn_id: str | None,
+    deferrable: bool,
+    file_check_policy: FileCheckPolicy | None,
+    allowed_directories: Sequence[str | Path] | None,
+    storage_conn_id: str | None,
+) -> tuple[tuple[tuple[str, FileCheckSource], ...], FileCheckPolicy | None]:
+    if file_sources is None:
+        if (
+            file_check_policy is not None
+            or allowed_directories is not None
+            or storage_conn_id is not None
+        ):
+            raise ValueError(
+                'file_check_policy, allowed_directories, and storage_conn_id '
+                'require file_sources.'
+            )
+        return (), None
+    if source_conn or conn_id:
+        raise ValueError(
+            'Cannot combine file_sources with database conn_id or source_conn.'
+        )
+    if deferrable:
+        raise ValueError('deferrable=True is not supported for file checks.')
+    return (
+        validate_file_sources(file_sources),
+        resolve_file_check_policy(file_check_policy, allowed_directories),
+    )
+
+
+def _prepare_check_sources(
+    sql: 'str | File | Any | None',  # noqa: ANN401
+    source_table: Table | Sequence[Table] | None,
+    source_conn: str | None,
+    kwargs: Mapping[str, Any],
+    sql_provider: SQLProvider | None,
+    *,
+    file_sources: Mapping[str, Any] | None,
+    deferrable: bool,
+    file_check_policy: FileCheckPolicy | None,
+    allowed_directories: Sequence[str | Path] | None,
+    storage_conn_id: str | None,
+) -> tuple[
+    Any,
+    QualityRule | None,
+    Table | Sequence[Table] | None,
+    str | None,
+    SQLProvider | None,
+    tuple[tuple[str, FileCheckSource], ...],
+    FileCheckPolicy | None,
+]:
+    sql, quality_rule, eff_table, eff_conn, provider = _unpack_quality_rule_arg(
+        sql, source_table, source_conn, kwargs, sql_provider, file_sources
+    )
+    normalized_file_sources, resolved_file_policy = _resolve_check_file_sources(
+        file_sources,
+        source_conn=eff_conn,
+        conn_id=kwargs.get('conn_id'),
+        deferrable=deferrable,
+        file_check_policy=file_check_policy,
+        allowed_directories=allowed_directories,
+        storage_conn_id=storage_conn_id,
+    )
+    return (
+        sql,
+        quality_rule,
+        eff_table,
+        eff_conn,
+        provider,
+        normalized_file_sources,
+        resolved_file_policy,
+    )
+
+
+def _merge_file_inlet_assets(
+    inlets: list[Asset],
+    normalized_file_sources: tuple[tuple[str, FileCheckSource], ...],
+    op_kw: dict[str, Any],
+) -> None:
+    if normalized_file_sources:
+        file_inlets = _storage_asset_list([
+            src.path for _, src in normalized_file_sources
+        ])
+        seen_uris = {asset.uri for asset in inlets}
+        for asset in file_inlets:
+            if asset.uri not in seen_uris:
+                seen_uris.add(asset.uri)
+                inlets.append(asset)
+    if inlets:
+        op_kw.setdefault('inlets', inlets)
+
+
+def _attach_file_check_attrs(
+    op: 'SQLCheckOperator',
+    *,
+    quality_rule: QualityRule | None,
+    file_sources: tuple[tuple[str, FileCheckSource], ...],
+    file_check_policy: FileCheckPolicy | None,
+    storage_conn_id: str | None,
+) -> None:
+    op._quality_rule = quality_rule
+    op.file_sources = MappingProxyType(dict(file_sources))
+    op.file_check_policy = file_check_policy
+    op.storage_conn_id = storage_conn_id
+    op.last_file_check_stats = None
+
+
 class SQLCheckOperator(BaseSQLCheckOperator):
     """Wrapper around Airflow SQLCheckOperator with AirSQL Jinja rendering."""
 
@@ -4666,6 +4832,11 @@ class SQLCheckOperator(BaseSQLCheckOperator):
     bundle_manifest: str | None
     require_manifest_version: bool
     prefer_compiled_sql: bool
+    _quality_rule: QualityRule | None
+    file_sources: Mapping[str, FileCheckSource]
+    file_check_policy: FileCheckPolicy | None
+    storage_conn_id: str | None
+    last_file_check_stats: FileCheckExecutionStats | None
     last_active_bundle: 'ActiveBundle | None'
     last_bundle_artifact: 'PairedBundleArtifact | None'
 
@@ -4707,8 +4878,32 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         federation_mappings: 'Sequence[FederationMapping]' = (),
         planner_policy: 'PlannerPolicy | None' = None,
         timeout_seconds: float | None = None,
+        file_sources: Mapping[str, Any] | None = None,
+        file_check_policy: FileCheckPolicy | None = None,
+        allowed_directories: Sequence[str | Path] | None = None,
+        storage_conn_id: str | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
+        (
+            sql,
+            quality_rule,
+            source_table,
+            source_conn,
+            _sql_provider,
+            normalized_file_sources,
+            resolved_file_policy,
+        ) = _prepare_check_sources(
+            sql,
+            source_table,
+            source_conn,
+            kwargs,
+            _sql_provider,
+            file_sources=file_sources,
+            deferrable=deferrable,
+            file_check_policy=file_check_policy,
+            allowed_directories=allowed_directories,
+            storage_conn_id=storage_conn_id,
+        )
         resolved_sql, provider, tv_copy = _init_sql_source(
             sql,
             sql_file,
@@ -4733,16 +4928,18 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         }
         op_kw, extra = split_operator_kwargs(kwargs)
         extra_containers = tuple(_extra_input_containers)
-        inlets = collect_inlet_assets(
-            source_table,
-            tv_copy,
-            extra,
-            dynamic_params,
-            *extra_containers,
-            tuple(table for _, table in named_sources),
+        _merge_file_inlet_assets(
+            collect_inlet_assets(
+                source_table,
+                tv_copy,
+                extra,
+                dynamic_params,
+                *extra_containers,
+                tuple(table for _, table in named_sources),
+            ),
+            normalized_file_sources,
+            op_kw,
         )
-        if inlets:
-            op_kw.setdefault('inlets', inlets)
         super().__init__(sql=resolved_sql, **op_kw, **pkw)
         self.source_conn = source_conn or cast('str | None', pkw.get('conn_id'))
         self.source_table = source_table
@@ -4780,6 +4977,13 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         )
         self.planner_policy: PlannerPolicy | None = planner_policy
         self.timeout_seconds = _validate_timeout_seconds(timeout_seconds)
+        _attach_file_check_attrs(
+            self,
+            quality_rule=quality_rule,
+            file_sources=normalized_file_sources,
+            file_check_policy=resolved_file_policy,
+            storage_conn_id=storage_conn_id,
+        )
         _init_bundle_attrs(
             self,
             provider,
@@ -4907,6 +5111,23 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         )
         return backend, params, eff_loc
 
+    def _fail_check(
+        self,
+        message: str,
+        *,
+        backend: Any = None,  # noqa: ANN401
+        handle: 'BigQueryJobHandle | None' = None,
+        context: Mapping[str, Any] | None = None,
+        clear_results: bool = False,
+    ) -> NoReturn:
+        if clear_results:
+            self.check_results = self._build_check_results(None)
+        if backend is not None and handle is not None:
+            backend.mark_checkpoint_phase(
+                handle, context=context, durable=self.durable, phase='failed'
+            )
+        self._raise_exception(message)
+
     def _evaluate_check_rows(
         self,
         rows: list[tuple[Any, ...]],
@@ -4915,24 +5136,46 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         backend: Any = None,  # noqa: ANN401
         handle: 'BigQueryJobHandle | None' = None,
         context: Mapping[str, Any] | None = None,
+        reject_multiple_rows: bool = False,
+        strict_single_column: bool = False,
     ) -> None:
+        if reject_multiple_rows and len(rows) > 1:
+            self._fail_check(
+                'Ambiguous check result: query returned multiple rows '
+                f'(expected a single summary row).\nQuery:\n{sql_label}',
+                backend=backend,
+                handle=handle,
+                context=context,
+                clear_results=True,
+            )
         records = rows[0] if rows else None
         self.check_results = self._build_check_results(records)
         if not records:
-            if backend is not None and handle is not None:
-                backend.mark_checkpoint_phase(
-                    handle, context=context, durable=self.durable, phase='failed'
-                )
-            self._raise_exception(
-                f'The following query returned zero rows: {sql_label}'
+            self._fail_check(
+                f'The following query returned zero rows: {sql_label}',
+                backend=backend,
+                handle=handle,
+                context=context,
             )
-        if not all(records):
-            if backend is not None and handle is not None:
-                backend.mark_checkpoint_phase(
-                    handle, context=context, durable=self.durable, phase='failed'
-                )
-            self._raise_exception(
-                f'Test failed.\nQuery:\n{sql_label}\nResults:\n{records!s}'
+        if strict_single_column and len(records) != 1:
+            self._fail_check(
+                f'Ambiguous check result: query returned {len(records)} columns '
+                f'(expected 1).\nQuery:\n{sql_label}\nResults:\n{records!s}',
+                backend=backend,
+                handle=handle,
+                context=context,
+                clear_results=True,
+            )
+        if not all(is_truthy_check_value(v) for v in records):
+            clear = bool(
+                self.check_results and all(r.success for r in self.check_results)
+            )
+            self._fail_check(
+                f'Test failed.\nQuery:\n{sql_label}\nResults:\n{records!s}',
+                backend=backend,
+                handle=handle,
+                context=context,
+                clear_results=clear,
             )
         if backend is not None and handle is not None:
             backend.mark_checkpoint_phase(
@@ -5020,7 +5263,42 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         )
 
     def execute(self, context: 'Context') -> None:
+        if self._quality_rule is not None and self.sql is SET_DURING_EXECUTION:
+            eff_dialect = resolve_check_dialect(
+                self._quality_rule.dialect,
+                self._quality_rule.table,
+                fallback_dialect=_check_conn_dialect(self.conn_id),
+            )
+            self.sql = self._quality_rule.to_sql(dialect=eff_dialect)
+            _render_sql(self, cast('Mapping[str, Any]', context))
         _resolve_exec_sql(self, context)
+        if self.file_sources:
+            self.log.info('Executing file SQL data quality check via DataFusion')
+            params = (
+                self.query_params
+                if self.query_params is not None
+                else (
+                    cast('dict[str, Any]', self.parameters)
+                    if isinstance(self.parameters, Mapping)
+                    else None
+                )
+            )
+            policy = self.file_check_policy or FileCheckPolicy()
+            rows, stats = execute_file_check(
+                sql=self.sql,
+                file_sources=self.file_sources,
+                policy=policy,
+                storage_conn_id=self.storage_conn_id,
+                query_params=params,
+            )
+            self.last_file_check_stats = stats
+            self._evaluate_check_rows(
+                rows,
+                sql_label=self.sql,
+                reject_multiple_rows=True,
+                strict_single_column=policy.strict_single_column,
+            )
+            return
         self.log.info('Executing SQL data quality check')
         dialect = _check_conn_dialect(self.conn_id)
         if dialect == 'bigquery':
