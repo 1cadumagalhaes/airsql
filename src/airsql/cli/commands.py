@@ -492,7 +492,7 @@ def _safe_table_identifier(
     from airsql.analysis.types import TableIdentifier  # noqa: PLC0415
 
     table_dialect: AnalysisDialect | None = (
-        table.db_type if table.db_type in _DIALECT_ALIASES else None
+        _DIALECT_ALIASES.get(table.db_type) if table.db_type is not None else None
     )
     try:
         return TableIdentifier.from_table(table, dialect=table_dialect or dialect)

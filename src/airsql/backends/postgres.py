@@ -429,7 +429,7 @@ def _upsert(
 class PostgresBackend:
     """PostgreSQL backend using psycopg v3 and Arrow CSV COPY."""
 
-    dialect: Literal['postgres', 'bigquery'] = 'postgres'
+    dialect: Literal['postgres', 'bigquery', 'trino', 'duckdb'] = 'postgres'
 
     def __init__(
         self,

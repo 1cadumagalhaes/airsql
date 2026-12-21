@@ -793,7 +793,7 @@ class _StagedDmlPlan:
 class BigQueryBackend:
     """BigQuery backend executing server-side SQL and DataFrame load jobs."""
 
-    dialect: Literal['postgres', 'bigquery'] = 'bigquery'
+    dialect: Literal['postgres', 'bigquery', 'trino', 'duckdb'] = 'bigquery'
 
     def __init__(
         self,
