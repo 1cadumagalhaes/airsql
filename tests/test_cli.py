@@ -1054,3 +1054,532 @@ class TestSecretRedaction:
         combined = stdout + stderr
         assert 's3cr3t' not in combined
         assert 'sk_live_cli_12345' not in combined
+
+
+# ---------------------------------------------------------------------------
+# Staging-aware column lineage CLI
+# ---------------------------------------------------------------------------
+
+
+class TestStagingAwareLineageCLI:
+    """Offline staging-aware column lineage CLI output and safety tests."""
+
+    def test_cross_engine_spec_lineage_json_and_text(self) -> None:
+        code, payload, stderr = _run_json([
+            'lineage',
+            str(CROSS_ENGINE_SPEC),
+            '--format',
+            'json',
+        ])
+        assert code == ExitCode.OK
+        assert stderr == ''
+        _assert_envelope(payload, command='lineage', ok=True, exit_code=ExitCode.OK)
+        assert payload['lineage_level'] == 'column'
+        assert payload['lineage_status'] == 'complete'
+        assert payload['plan_mode'] == 'mixed'
+
+        logical_sources = payload['logical_sources']
+        assert len(logical_sources) == 2
+        by_uri = {src['asset_uri']: src for src in logical_sources}
+        assert set(by_uri) == {
+            'airsql://database/pg/public.orders',
+            'airsql://database/bq/proj.ds.users',
+        }
+        assert by_uri['airsql://database/pg/public.orders']['staged'] is True
+        assert by_uri['airsql://database/bq/proj.ds.users']['staged'] is False
+
+        edges_by_col = {edge['output_column']: edge for edge in payload['edges']}
+        for col in ('id', 'amount'):
+            assert edges_by_col[col]['source']['schema'] == 'public'
+            assert edges_by_col[col]['source']['name'] == 'orders'
+            assert (
+                edges_by_col[col]['source_uri'] == 'airsql://database/pg/public.orders'
+            )
+            assert edges_by_col[col]['binding_name'] == 'pg_orders'
+            assert edges_by_col[col]['staged'] is True
+
+        assert edges_by_col['country']['source']['catalog'] == 'proj'
+        assert edges_by_col['country']['source']['schema'] == 'ds'
+        assert edges_by_col['country']['source']['name'] == 'users'
+        assert (
+            edges_by_col['country']['source_uri']
+            == 'airsql://database/bq/proj.ds.users'
+        )
+        assert edges_by_col['country']['binding_name'] == 'bq_users'
+        assert edges_by_col['country']['staged'] is False
+
+        text_code, text_out, text_err = _run_cli([
+            'lineage',
+            str(CROSS_ENGINE_SPEC),
+            '--format',
+            'text',
+        ])
+        assert text_code == ExitCode.OK
+        assert text_err == ''
+        for expected in (
+            'Plan mode: mixed',
+            'Lineage level: column',
+            'Logical sources:',
+            'id <- public.orders.id',
+            'country <- proj.ds.users.country',
+        ):
+            assert expected in text_out, f'missing {expected!r} in:\n{text_out}'
+        assert 'catalog=' not in text_out
+
+    @pytest.mark.parametrize(
+        ('fmt_ext', 'shape'),
+        [
+            ('.json', 'staging_mappings'),
+            ('.toml', 'staging_mappings'),
+            ('.yaml', 'staging_mappings'),
+            ('.json', 'staged_sources'),
+            ('.json', 'direct_str'),
+            ('.json', 'direct_obj'),
+        ],
+    )
+    def test_staging_map_formats_and_shapes_trace_joins_ctes_computed(
+        self, tmp_path: Path, fmt_ext: str, shape: str
+    ) -> None:
+        schema_path = tmp_path / 'schema.json'
+        schema_path.write_text(
+            json.dumps({
+                'public.orders': {'id': 'INTEGER', 'amount': 'NUMERIC'},
+                'public.items': {'order_id': 'INTEGER', 'sku': 'TEXT'},
+            }),
+            encoding='utf-8',
+        )
+        sql_text = (
+            'WITH joined AS (\n'
+            '  SELECT o.id, o.amount, i.sku\n'
+            '  FROM ds._airsql_xjoin_orders AS o\n'
+            '  JOIN ds._airsql_xstg_items AS i ON o.id = i.order_id\n'
+            ')\n'
+            'SELECT id, amount * 1.15 AS total_amount, sku FROM joined\n'
+        )
+        sql_path = tmp_path / 'query.sql'
+        sql_path.write_text(sql_text, encoding='utf-8')
+
+        map_path = tmp_path / f'staging_map{fmt_ext}'
+        if fmt_ext == '.toml':
+            map_path.write_text(
+                '[[staging_mappings]]\n'
+                'staging_table = "ds._airsql_xjoin_orders"\n'
+                'source_table = "public.orders"\n'
+                'binding_name = "pg_orders"\n'
+                'source_dialect = "postgres"\n'
+                'mode = "staged"\n\n'
+                '[[staging_mappings]]\n'
+                'staging_table = "ds._airsql_xstg_items"\n'
+                'source_table = "public.items"\n'
+                'binding_name = "pg_items"\n'
+                'source_dialect = "postgres"\n'
+                'mode = "staged"\n',
+                encoding='utf-8',
+            )
+        elif fmt_ext == '.yaml':
+            map_path.write_text(
+                'staging_mappings:\n'
+                '  - staging_table: ds._airsql_xjoin_orders\n'
+                '    source_table: public.orders\n'
+                '    binding_name: pg_orders\n'
+                '    source_dialect: postgres\n'
+                '    mode: staged\n'
+                '  - staging_table: ds._airsql_xstg_items\n'
+                '    source_table: public.items\n'
+                '    binding_name: pg_items\n'
+                '    source_dialect: postgres\n'
+                '    mode: staged\n',
+                encoding='utf-8',
+            )
+        elif shape == 'staging_mappings':
+            map_path.write_text(
+                json.dumps({
+                    'staging_mappings': [
+                        {
+                            'staging_table': 'ds._airsql_xjoin_orders',
+                            'source_table': 'public.orders',
+                            'binding_name': 'pg_orders',
+                            'source_dialect': 'postgres',
+                            'mode': 'staged',
+                        },
+                        {
+                            'staging_table': 'ds._airsql_xstg_items',
+                            'source_table': 'public.items',
+                            'binding_name': 'pg_items',
+                            'source_dialect': 'postgres',
+                            'mode': 'staged',
+                        },
+                    ]
+                }),
+                encoding='utf-8',
+            )
+        elif shape == 'staged_sources':
+            map_path.write_text(
+                json.dumps({
+                    'staged_sources': [
+                        {
+                            'staging_table': 'ds._airsql_xjoin_orders',
+                            'source_table': 'public.orders',
+                            'binding_name': 'pg_orders',
+                            'source_dialect': 'postgres',
+                            'execution_dialect': 'bigquery',
+                            'pushed_predicates': ['amount > 0'],
+                            'pushed_at_extract': True,
+                            'selected_route': 'gcs_parquet',
+                            'selected_strategy': 'staged_move',
+                            'staging_route': 'gs://bucket',
+                            'rows_staged': 100,
+                            'bytes_staged': 4096,
+                        },
+                        {
+                            'staging_table': 'ds._airsql_xstg_items',
+                            'source_table': 'public.items',
+                            'binding_name': 'pg_items',
+                            'source_dialect': 'postgres',
+                            'rows_staged': 50,
+                        },
+                    ]
+                }),
+                encoding='utf-8',
+            )
+        elif shape == 'direct_str':
+            map_path.write_text(
+                json.dumps({
+                    'ds._airsql_xjoin_orders': 'public.orders',
+                    'ds._airsql_xstg_items': 'public.items',
+                }),
+                encoding='utf-8',
+            )
+        else:
+            map_path.write_text(
+                json.dumps({
+                    'ds._airsql_xjoin_orders': {
+                        'source_table': 'public.orders',
+                        'binding_name': 'pg_orders',
+                        'source_dialect': 'postgres',
+                        'mode': 'staged',
+                    },
+                    'ds._airsql_xstg_items': {
+                        'source_table': 'public.items',
+                        'binding_name': 'pg_items',
+                        'source_dialect': 'postgres',
+                        'mode': 'staged',
+                    },
+                }),
+                encoding='utf-8',
+            )
+
+        code, payload, stderr = _run_json([
+            'lineage',
+            str(sql_path),
+            '--dialect',
+            'bigquery',
+            '--schema',
+            str(schema_path),
+            '--staging-map',
+            str(map_path),
+            '--format',
+            'json',
+        ])
+        assert code == ExitCode.OK, payload
+        assert stderr == ''
+        assert payload['ok'] is True
+        assert payload['lineage_level'] == 'column'
+        assert payload['lineage_status'] == 'complete'
+
+        edges = {edge['output_column']: edge for edge in payload['edges']}
+        assert edges['id']['source']['name'] == 'orders'
+        assert edges['id']['staged'] is True
+        assert edges['id']['via_staging_tables'] == ['ds._airsql_xjoin_orders']
+        assert edges['total_amount']['source']['name'] == 'orders'
+        assert edges['total_amount']['source_column'] == 'amount'
+        assert edges['total_amount']['transformation'] == 'computed'
+        assert edges['total_amount']['staged'] is True
+        assert edges['total_amount']['via_staging_tables'] == [
+            'ds._airsql_xjoin_orders'
+        ]
+        assert edges['sku']['source']['name'] == 'items'
+        assert edges['sku']['staged'] is True
+        assert edges['sku']['via_staging_tables'] == ['ds._airsql_xstg_items']
+        assert len(payload['staging_steps']) >= 2
+        assert all(step['resolved'] is True for step in payload['staging_steps'])
+
+        text_code, text_out, text_err = _run_cli([
+            'lineage',
+            str(sql_path),
+            '--dialect',
+            'bigquery',
+            '--schema',
+            str(schema_path),
+            '--staging-map',
+            str(map_path),
+            '--format',
+            'text',
+        ])
+        assert text_code == ExitCode.OK
+        assert text_err == ''
+        assert 'Staging resolution:' in text_out
+        assert 'through ds._airsql_xjoin_orders' in text_out
+        assert 'through ds._airsql_xstg_items' in text_out
+
+    def test_inline_staging_mappings_in_cross_engine_spec(self, tmp_path: Path) -> None:
+        spec_path = tmp_path / 'spec_with_inline_staging.json'
+        spec_path.write_text(
+            json.dumps({
+                'sql': (
+                    'SELECT o.id, o.amount * 2 AS doubled, u.country '
+                    'FROM ds._airsql_xjoin_orders AS o '
+                    'JOIN proj.ds.users AS u ON o.user_id = u.id'
+                ),
+                'sources': {
+                    'pg_orders': {
+                        'conn_id': 'pg',
+                        'table_name': 'public.orders',
+                        'db_type': 'postgres',
+                    },
+                    'bq_users': {
+                        'conn_id': 'bq',
+                        'table_name': 'ds.users',
+                        'project': 'proj',
+                        'db_type': 'bigquery',
+                    },
+                },
+                'staging_mappings': [
+                    {
+                        'staging_table': 'ds._airsql_xjoin_orders',
+                        'source_table': {
+                            'conn_id': 'pg',
+                            'table_name': 'public.orders',
+                            'db_type': 'postgres',
+                        },
+                        'binding_name': 'pg_orders',
+                        'source_dialect': 'postgres',
+                        'mode': 'staged',
+                    }
+                ],
+                'execution_engine': 'bigquery',
+                'authored_dialect': 'bigquery',
+                'execution_dialect': 'bigquery',
+                'schemas': {
+                    'public.orders': {
+                        'id': 'INTEGER',
+                        'user_id': 'INTEGER',
+                        'amount': 'NUMERIC',
+                    },
+                    'proj.ds.users': {'id': 'INT64', 'country': 'STRING'},
+                },
+            }),
+            encoding='utf-8',
+        )
+        code, payload, stderr = _run_json([
+            'lineage',
+            str(spec_path),
+            '--format',
+            'json',
+        ])
+        assert code == ExitCode.OK, payload
+        assert stderr == ''
+        assert payload['plan_mode'] == 'mixed'
+        edges = {edge['output_column']: edge for edge in payload['edges']}
+        assert edges['id']['source']['name'] == 'orders'
+        assert edges['id']['staged'] is True
+        assert edges['id']['via_staging_tables'] == ['ds._airsql_xjoin_orders']
+        assert edges['doubled']['transformation'] == 'computed'
+        assert edges['doubled']['staged'] is True
+        assert edges['country']['source']['name'] == 'users'
+        assert edges['country']['staged'] is False
+
+    def test_conflicting_staging_mappings_and_staged_sources_exits_2(
+        self, tmp_path: Path
+    ) -> None:
+        conflict_path = tmp_path / 'conflict.json'
+        conflict_path.write_text(
+            json.dumps({
+                'staging_mappings': [
+                    {
+                        'staging_table': 'ds._airsql_xjoin_a',
+                        'source_table': 'public.a',
+                    }
+                ],
+                'staged_sources': [
+                    {
+                        'staging_table': 'ds._airsql_xjoin_b',
+                        'source_table': 'public.b',
+                    }
+                ],
+            }),
+            encoding='utf-8',
+        )
+        code, payload, _ = _run_json([
+            'lineage',
+            '--sql',
+            'SELECT id FROM ds._airsql_xjoin_a',
+            '--staging-map',
+            str(conflict_path),
+            '--format',
+            'json',
+        ])
+        assert code == ExitCode.USAGE_ERROR
+        assert payload['error']['code'] == 'conflicting_staging_mappings'
+
+    def test_staging_map_python_file_rejected_offline(self, tmp_path: Path) -> None:
+        bad_py = tmp_path / 'bad.py'
+        bad_py.write_text(
+            "raise AssertionError('staging map python file must not execute')\n",
+            encoding='utf-8',
+        )
+        code, payload, _ = _run_json([
+            'lineage',
+            '--sql',
+            'SELECT id FROM public.orders',
+            '--staging-map',
+            str(bad_py),
+            '--format',
+            'json',
+        ])
+        assert code == ExitCode.USAGE_ERROR
+        assert payload['error']['code'] == 'python_execution_forbidden'
+
+    @pytest.mark.parametrize(
+        ('transient_table', 'sql_text'),
+        [
+            (
+                'ds._airsql_xjoin_orders',
+                'SELECT u.country, x.amount '
+                'FROM public.users AS u '
+                'JOIN ds._airsql_xjoin_orders AS x ON u.id = x.user_id',
+            ),
+            (
+                'ds._airsql_xstg_orders',
+                'SELECT u.country, x.amount '
+                'FROM public.users AS u '
+                'JOIN ds._airsql_xstg_orders AS x ON u.id = x.user_id',
+            ),
+        ],
+    )
+    def test_unmapped_transient_staging_table_degrades_gracefully(
+        self, tmp_path: Path, transient_table: str, sql_text: str
+    ) -> None:
+        schema_path = tmp_path / 'schema.json'
+        schema_path.write_text(
+            json.dumps({
+                'public.users': {'id': 'INT64', 'country': 'STRING'},
+                transient_table: {'user_id': 'INT64', 'amount': 'NUMERIC'},
+            }),
+            encoding='utf-8',
+        )
+        code, payload, stderr = _run_json([
+            'lineage',
+            '--sql',
+            sql_text,
+            '--dialect',
+            'bigquery',
+            '--schema',
+            str(schema_path),
+            '--format',
+            'json',
+        ])
+        assert code == ExitCode.OK, payload
+        assert stderr == ''
+        assert payload['lineage_status'] in {'partial', 'unknown'}
+        assert payload['lineage_level'] in {'partial_column', 'dataset_only'}
+        assert any(d['code'] == 'partial_lineage' for d in payload['diagnostics'])
+
+        edges_dump = json.dumps(payload['edges'])
+        assert '_airsql_xjoin_' not in edges_dump
+        assert '_airsql_xstg_' not in edges_dump
+
+        logical_names = {
+            src['identifier']['name'] for src in payload['logical_sources']
+        }
+        assert 'users' in logical_names
+        logical_dump = json.dumps(payload['logical_sources'])
+        assert '_airsql_xjoin_' not in logical_dump
+        assert '_airsql_xstg_' not in logical_dump
+
+        cols_by_name = {col['name']: col for col in payload['output_columns']}
+        assert cols_by_name['country']['lineage_complete'] is True
+        assert cols_by_name['amount']['lineage_complete'] is False
+
+    def test_lineage_non_disclosure_of_sql_and_extract_secrets(
+        self, tmp_path: Path
+    ) -> None:
+        schema_path = tmp_path / 'schema.json'
+        schema_path.write_text(
+            json.dumps({
+                'public.orders': {'id': 'INTEGER', 'amount': 'NUMERIC'},
+            }),
+            encoding='utf-8',
+        )
+        sql_text = (
+            "SELECT id, amount * 1.1 AS gross, 'UNPATTERNED_CLI_SECRET_777' AS tag "
+            'FROM public.orders'
+        )
+        for fmt in ('json', 'text'):
+            code, stdout, stderr = _run_cli([
+                'lineage',
+                '--sql',
+                sql_text,
+                '--dialect',
+                'postgres',
+                '--schema',
+                str(schema_path),
+                '--format',
+                fmt,
+            ])
+            assert code == ExitCode.OK, stdout + stderr
+            combined = stdout + stderr
+            assert '1.1' not in combined
+            assert 'UNPATTERNED_CLI_SECRET_777' not in combined
+            if fmt == 'json':
+                payload = json.loads(stdout)
+                for col in payload['output_columns']:
+                    assert 'expression_sql' not in col
+
+        map_path = tmp_path / 'secret_extract_map.json'
+        map_path.write_text(
+            json.dumps({
+                'staging_mappings': [
+                    {
+                        'staging_table': 'ds._airsql_xjoin_orders',
+                        'source_table': 'public.orders',
+                        'binding_name': 'pg_orders',
+                        'source_dialect': 'postgres',
+                        'extract_sql': (
+                            'SELECT id, amount FROM public.orders '
+                            "WHERE dsn = 'postgresql://alice:s3cr3t@host/db' "
+                            "AND api_key = 'sk_live_stg_999' "
+                            "AND tag = 'UNPATTERNED_EXTRACT_SECRET_888'"
+                        ),
+                    }
+                ]
+            }),
+            encoding='utf-8',
+        )
+        staged_sql = 'SELECT id, amount FROM ds._airsql_xjoin_orders'
+        for fmt in ('json', 'text'):
+            code, stdout, stderr = _run_cli([
+                'lineage',
+                '--sql',
+                staged_sql,
+                '--dialect',
+                'bigquery',
+                '--schema',
+                str(schema_path),
+                '--staging-map',
+                str(map_path),
+                '--format',
+                fmt,
+            ])
+            assert code == ExitCode.OK, stdout + stderr
+            combined = stdout + stderr
+            for secret_frag in (
+                'extract_sql',
+                'alice:s3cr3t',
+                's3cr3t',
+                'sk_live_stg_999',
+                'UNPATTERNED_EXTRACT_SECRET_888',
+            ):
+                assert secret_frag not in combined, (
+                    f'leaked {secret_frag!r} in {fmt}:\n{combined}'
+                )

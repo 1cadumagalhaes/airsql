@@ -13,11 +13,15 @@ from airflow.sdk import DAG, Asset
 from airflow.sdk.bases.hook import BaseHook
 
 import airsql._lineage as lineage_mod
+from airsql._extras import MissingExtraError
 from airsql._lineage import (
     _parse_asset_uri,
+    build_column_lineage_facet,
     build_openlineage_facets,
+    build_openlineage_facets_from_sql,
     is_transient_staging_uri,
 )
+from airsql.analysis import StagingSourceMapping, trace_staged_column_lineage
 from airsql.decorators import sql
 from airsql.operators import (
     DataFrameToTableOperator,
@@ -1069,3 +1073,673 @@ class TestOpenLineageFacetsAndLazyImport:
         self, uri: str, expected: tuple[str, str]
     ) -> None:
         assert _parse_asset_uri(uri) == expected
+
+
+class _FakeTransformation:
+    def __init__(self, *, type: str, subtype: str = '') -> None:
+        self.type = type
+        self.subtype = subtype
+
+
+class _FakeInputField:
+    def __init__(
+        self,
+        *,
+        namespace: str,
+        name: str,
+        field: str,
+        transformations: list[Any] | None = None,
+    ) -> None:
+        self.namespace = namespace
+        self.name = name
+        self.field = field
+        self.transformations = transformations or []
+
+
+class _FakeFields:
+    def __init__(
+        self,
+        *,
+        inputFields: list[Any],
+        transformationDescription: str = '',
+        transformationType: str = '',
+    ) -> None:
+        self.inputFields = inputFields
+        self.transformationDescription = transformationDescription
+        self.transformationType = transformationType
+
+
+class _FakeColumnLineageDatasetFacet:
+    def __init__(self, *, fields: dict[str, Any]) -> None:
+        self.fields = fields
+
+
+def _fake_ol_column_deps() -> tuple[Any, Any, Any, Any]:
+    return (
+        _FakeColumnLineageDatasetFacet,
+        _FakeFields,
+        _FakeInputField,
+        _FakeTransformation,
+    )
+
+
+class TestOpenLineageColumnLineageFacets:
+    """Tests for OpenLineage ColumnLineageDatasetFacet & staged SQL extraction."""
+
+    def test_build_column_lineage_facet_and_openlineage_facets_map_staged_columns(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(lineage_mod, '_import_openlineage', _fake_ol_deps)
+        monkeypatch.setattr(
+            lineage_mod, '_import_openlineage_column_lineage', _fake_ol_column_deps
+        )
+
+        pg_orders = Table(
+            conn_id='pg',
+            table_name='public.orders',
+            db_type='postgres',
+            schema_fields=[
+                {'name': 'id', 'type': 'INTEGER'},
+                {'name': 'user_id', 'type': 'INTEGER'},
+                {'name': 'amount', 'type': 'NUMERIC'},
+            ],
+        )
+        bq_users = Table(
+            conn_id='bq',
+            table_name='ds.users',
+            project='proj',
+            db_type='bigquery',
+            schema_fields=[
+                {'name': 'id', 'type': 'INT64'},
+                {'name': 'country', 'type': 'STRING'},
+            ],
+        )
+        bq_out = Table(
+            conn_id='bq',
+            table_name='ds.out',
+            project='proj',
+            db_type='bigquery',
+            schema_fields=[
+                {'name': 'id', 'type': 'INT64'},
+                {'name': 'total_amount', 'type': 'NUMERIC'},
+                {'name': 'country', 'type': 'STRING'},
+            ],
+        )
+        sql_text = (
+            'WITH staged_orders AS ('
+            'SELECT id, user_id, amount FROM proj.ds._airsql_xjoin_orders'
+            ') '
+            'SELECT o.id, o.amount * 1.1 AS total_amount, u.country '
+            'FROM staged_orders AS o '
+            'JOIN proj.ds._airsql_xstg_users AS u ON o.user_id = u.id'
+        )
+        mappings = [
+            StagingSourceMapping(
+                staging_table='proj.ds._airsql_xjoin_orders',
+                source_table=pg_orders,
+                binding_name='pg_orders',
+                source_dialect='postgres',
+                mode='staged',
+            ),
+            StagingSourceMapping(
+                staging_table='proj.ds._airsql_xstg_users',
+                source_table=bq_users,
+                binding_name='bq_users',
+                source_dialect='bigquery',
+                mode='staged',
+            ),
+        ]
+        traced = trace_staged_column_lineage(
+            sql_text,
+            dialect='bigquery',
+            staging_mappings=mappings,
+            strict=False,
+        )
+
+        direct_facet = cast(
+            '_FakeColumnLineageDatasetFacet',
+            build_column_lineage_facet(traced),
+        )
+        assert set(direct_facet.fields) == {'id', 'total_amount', 'country'}
+
+        ol = cast(
+            '_FakeOperatorLineage',
+            build_openlineage_facets(
+                [
+                    pg_orders.as_asset(),
+                    bq_users.as_asset(),
+                    Asset(uri='airsql://database/bq/proj.ds._airsql_xjoin_orders'),
+                    Asset(uri='airsql://database/bq/proj.ds._airsql_xstg_users'),
+                ],
+                [bq_out.as_asset()],
+                schemas={
+                    bq_out.get_asset_uri(): {
+                        'id': 'INT64',
+                        'total_amount': 'NUMERIC',
+                        'country': 'STRING',
+                    }
+                },
+                column_lineage=traced,
+            ),
+        )
+        assert [(ds.namespace, ds.name) for ds in ol.inputs] == [
+            ('airsql://database/pg', 'public.orders'),
+            ('airsql://database/bq', 'proj.ds.users'),
+        ]
+        out_facets = ol.outputs[0].facets
+        assert 'schema' in out_facets
+        assert 'columnLineage' in out_facets
+        col_facet = cast('_FakeColumnLineageDatasetFacet', out_facets['columnLineage'])
+
+        id_entry = col_facet.fields['id']
+        assert id_entry.transformationType == 'IDENTITY'
+        assert id_entry.transformationDescription == ''
+        assert len(id_entry.inputFields) == 1
+        assert (
+            id_entry.inputFields[0].namespace,
+            id_entry.inputFields[0].name,
+            id_entry.inputFields[0].field,
+        ) == ('airsql://database/pg', 'public.orders', 'id')
+        assert id_entry.inputFields[0].transformations[0].type == 'DIRECT'
+        assert id_entry.inputFields[0].transformations[0].subtype == 'IDENTITY'
+
+        amt_entry = col_facet.fields['total_amount']
+        assert amt_entry.transformationType == 'TRANSFORMATION'
+        assert amt_entry.transformationDescription == ''
+        assert (
+            amt_entry.inputFields[0].namespace,
+            amt_entry.inputFields[0].name,
+            amt_entry.inputFields[0].field,
+        ) == ('airsql://database/pg', 'public.orders', 'amount')
+        assert amt_entry.inputFields[0].transformations[0].type == 'DIRECT'
+        assert amt_entry.inputFields[0].transformations[0].subtype == 'TRANSFORMATION'
+
+        country_entry = col_facet.fields['country']
+        assert country_entry.transformationType == 'IDENTITY'
+        assert country_entry.transformationDescription == ''
+        assert (
+            country_entry.inputFields[0].namespace,
+            country_entry.inputFields[0].name,
+            country_entry.inputFields[0].field,
+        ) == ('airsql://database/bq', 'proj.ds.users', 'country')
+
+        serialized_text = repr({
+            k: (
+                v.transformationType,
+                v.transformationDescription,
+                [(f.namespace, f.name, f.field) for f in v.inputFields],
+            )
+            for k, v in col_facet.fields.items()
+        })
+        assert '_airsql_xjoin_' not in serialized_text
+        assert '_airsql_xstg_' not in serialized_text
+        assert '1.1' not in serialized_text
+        assert 'SELECT' not in serialized_text
+
+    def test_build_column_lineage_facet_defense_in_depth_filters_transient_edges(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            lineage_mod, '_import_openlineage_column_lineage', _fake_ol_column_deps
+        )
+
+        transient_only = [
+            {
+                'output_column': 'bad_xjoin',
+                'source': 'proj.ds._airsql_xjoin_tmp',
+                'source_column': 'x',
+                'source_uri': 'airsql://database/bq/proj.ds._airsql_xjoin_tmp',
+                'transformation': 'direct',
+            },
+            {
+                'output_column': 'bad_xstg',
+                'source': 'proj.ds._airsql_xstg_tmp',
+                'source_column': 'y',
+                'transformation': 'direct',
+            },
+        ]
+        assert (
+            build_column_lineage_facet(
+                transient_only, default_namespace='airsql://database/bq'
+            )
+            is None
+        )
+
+        mixed_edges = [
+            *transient_only,
+            {
+                'output_column': 'id',
+                'source': 'public.orders',
+                'source_column': 'id',
+                'source_uri': 'airsql://database/pg/public.orders',
+                'transformation': 'direct',
+            },
+        ]
+        facet = cast(
+            '_FakeColumnLineageDatasetFacet',
+            build_column_lineage_facet(
+                mixed_edges, default_namespace='airsql://database/bq'
+            ),
+        )
+        assert list(facet.fields) == ['id']
+
+    def test_build_column_lineage_facet_omits_uncertain_edges(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            lineage_mod, '_import_openlineage_column_lineage', _fake_ol_column_deps
+        )
+
+        uncertain_only = [
+            {
+                'output_column': 'u1',
+                'source': 'public.orders',
+                'source_column': 'id',
+                'source_uri': 'airsql://database/pg/public.orders',
+                'transformation': 'unknown',
+            },
+            {
+                'output_column': 'u2',
+                'source': 'public.orders',
+                'source_column': 'id',
+                'transformation': 'direct',
+            },
+        ]
+        assert build_column_lineage_facet(uncertain_only) is None
+
+        mixed = [
+            *uncertain_only,
+            {
+                'output_column': 'ok_id',
+                'source': 'public.orders',
+                'source_column': 'id',
+                'source_uri': 'airsql://database/pg/public.orders',
+                'transformation': 'direct',
+            },
+        ]
+        facet = cast(
+            '_FakeColumnLineageDatasetFacet', build_column_lineage_facet(mixed)
+        )
+        assert list(facet.fields) == ['ok_id']
+
+    def test_build_column_lineage_facet_minimal_stub_fallback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _MinimalInputField:
+            def __init__(self, *, namespace: str, name: str, field: str) -> None:
+                self.namespace = namespace
+                self.name = name
+                self.field = field
+
+        class _MinimalFields:
+            def __init__(self, *, inputFields: list[Any]) -> None:
+                self.inputFields = inputFields
+
+        monkeypatch.setattr(
+            lineage_mod,
+            '_import_openlineage_column_lineage',
+            lambda: (
+                _FakeColumnLineageDatasetFacet,
+                _MinimalFields,
+                _MinimalInputField,
+                None,
+            ),
+        )
+        facet = cast(
+            '_FakeColumnLineageDatasetFacet',
+            build_column_lineage_facet([
+                {
+                    'output_column': 'id',
+                    'source': 'public.orders',
+                    'source_column': 'id',
+                    'source_uri': 'airsql://database/pg/public.orders',
+                    'transformation': 'direct',
+                }
+            ]),
+        )
+        entry = facet.fields['id']
+        assert type(entry) is _MinimalFields
+        assert (
+            entry.inputFields[0].namespace,
+            entry.inputFields[0].name,
+            entry.inputFields[0].field,
+        ) == ('airsql://database/pg', 'public.orders', 'id')
+
+    def test_import_openlineage_column_lineage_rejects_create_no_op(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def create_no_op(*_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        compat_mod = SimpleNamespace(
+            ColumnLineageDatasetFacet=create_no_op,
+            Fields=create_no_op,
+            InputField=create_no_op,
+            Transformation=create_no_op,
+        )
+
+        def _fake_import_all_noop(name: str) -> Any:
+            if name == 'airflow.providers.common.compat.openlineage.facet':
+                return compat_mod
+            raise ModuleNotFoundError(name, name=name)
+
+        monkeypatch.setattr(lineage_mod, 'import_module', _fake_import_all_noop)
+        assert lineage_mod._import_openlineage_column_lineage() is None
+
+        compat_partial = SimpleNamespace(
+            ColumnLineageDatasetFacet=_FakeColumnLineageDatasetFacet,
+            Fields=_FakeFields,
+            InputField=_FakeInputField,
+            Transformation=create_no_op,
+        )
+
+        def _fake_import_partial(name: str) -> Any:
+            if name == 'airflow.providers.common.compat.openlineage.facet':
+                return compat_partial
+            raise ModuleNotFoundError(name, name=name)
+
+        monkeypatch.setattr(lineage_mod, 'import_module', _fake_import_partial)
+        deps = lineage_mod._import_openlineage_column_lineage()
+        assert deps == (
+            _FakeColumnLineageDatasetFacet,
+            _FakeFields,
+            _FakeInputField,
+            None,
+        )
+
+    def test_build_openlineage_facets_from_sql_unavailable_ol_skips_analysis(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(lineage_mod, '_import_openlineage', lambda: None)
+        import airsql.analysis._staging_lineage as staging_mod  # noqa: PLC0415
+
+        def _boom(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError('trace_staged_column_lineage must not be called')
+
+        monkeypatch.setattr(staging_mod, 'trace_staged_column_lineage', _boom)
+        assert (
+            build_openlineage_facets_from_sql(
+                'SELECT id FROM public.orders',
+                dialect='postgres',
+                inputs=[],
+                outputs=[],
+            )
+            is None
+        )
+
+        script = (
+            'import sys\n'
+            'class _BlockOL:\n'
+            '    def find_spec(self, fullname, path, target=None):\n'
+            "        if fullname == 'openlineage' or fullname.startswith('openlineage.') or fullname.startswith('airflow.providers.openlineage'):\n"
+            '            raise ModuleNotFoundError(fullname, name=fullname)\n'
+            '        return None\n'
+            'sys.meta_path.insert(0, _BlockOL())\n'
+            'from airsql._lineage import build_openlineage_facets_from_sql\n'
+            'from airsql.table import Table\n'
+            "src = Table(conn_id='pg', table_name='public.orders')\n"
+            "dst = Table(conn_id='pg', table_name='public.out')\n"
+            'res = build_openlineage_facets_from_sql(\n'
+            "    'SELECT id FROM public.orders', dialect='postgres', inputs=[src.as_asset()], outputs=[dst.as_asset()]\n"
+            ')\n'
+            'assert res is None\n'
+            "assert 'sqlglot' not in sys.modules\n"
+            "assert 'airsql.analysis' not in sys.modules\n"
+        )
+        proc = subprocess.run(  # noqa: S603
+            [sys.executable, '-c', script],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0
+
+    def test_build_openlineage_facets_from_sql_missing_sqlglot_retains_dataset_facets(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(lineage_mod, '_import_openlineage', _fake_ol_deps)
+        monkeypatch.setattr(
+            lineage_mod, '_import_openlineage_column_lineage', _fake_ol_column_deps
+        )
+        import airsql.analysis as analysis_mod  # noqa: PLC0415
+
+        def _missing_sqlglot(*_args: object, **_kwargs: object) -> None:
+            raise MissingExtraError(
+                package='sqlglot', extra='analysis', feature='SQL analysis'
+            )
+
+        monkeypatch.setattr(analysis_mod, 'analyze_sql', _missing_sqlglot)
+        src = Table(
+            conn_id='pg',
+            table_name='public.orders',
+            schema_fields=[{'name': 'id', 'type': 'INTEGER'}],
+        )
+        dst = Table(
+            conn_id='bq',
+            table_name='ds.out',
+            project='proj',
+            schema_fields=[{'name': 'id', 'type': 'INT64'}],
+        )
+        ol = cast(
+            '_FakeOperatorLineage',
+            build_openlineage_facets_from_sql(
+                'SELECT id FROM public.orders',
+                dialect='postgres',
+                inputs=[src.as_asset()],
+                outputs=[dst.as_asset()],
+                schemas={
+                    src.get_asset_uri(): {'id': 'INTEGER'},
+                    dst.get_asset_uri(): {'id': 'INT64'},
+                },
+            ),
+        )
+        assert (ol.inputs[0].namespace, ol.inputs[0].name) == (
+            'airsql://database/pg',
+            'public.orders',
+        )
+        assert _schema_dict(ol.inputs[0]) == {'id': 'INTEGER'}
+        assert (ol.outputs[0].namespace, ol.outputs[0].name) == (
+            'airsql://database/bq',
+            'proj.ds.out',
+        )
+        assert _schema_dict(ol.outputs[0]) == {'id': 'INT64'}
+        assert 'columnLineage' not in ol.outputs[0].facets
+
+    def test_build_openlineage_facets_from_sql_unparseable_secret_sql_retains_schema(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(lineage_mod, '_import_openlineage', _fake_ol_deps)
+        monkeypatch.setattr(
+            lineage_mod, '_import_openlineage_column_lineage', _fake_ol_column_deps
+        )
+        src = Table(
+            conn_id='pg',
+            table_name='public.orders',
+            schema_fields=[{'name': 'id', 'type': 'INTEGER'}],
+        )
+        dst = Table(
+            conn_id='pg',
+            table_name='public.out',
+            schema_fields=[{'name': 'id', 'type': 'INTEGER'}],
+        )
+        bad_sql = (
+            "SELECT ??? FROM 'postgresql://alice:s3cr3t@host/db' "
+            "WHERE api_key = 'sk_live_999' AND tag = 'UNPATTERNED_OL_SECRET_111'"
+        )
+        ol = cast(
+            '_FakeOperatorLineage',
+            build_openlineage_facets_from_sql(
+                bad_sql,
+                dialect='postgres',
+                inputs=[src.as_asset()],
+                outputs=[dst.as_asset()],
+                schemas={
+                    src.get_asset_uri(): {'id': 'INTEGER'},
+                    dst.get_asset_uri(): {'id': 'INTEGER'},
+                },
+            ),
+        )
+        assert _schema_dict(ol.inputs[0]) == {'id': 'INTEGER'}
+        assert _schema_dict(ol.outputs[0]) == {'id': 'INTEGER'}
+        assert 'columnLineage' not in ol.outputs[0].facets
+        dumped = repr([ol.inputs[0].facets, ol.outputs[0].facets])
+        assert 's3cr3t' not in dumped
+        assert 'sk_live_999' not in dumped
+        assert 'UNPATTERNED_OL_SECRET_111' not in dumped
+        assert 'SELECT ???' not in dumped
+
+    def test_build_openlineage_facets_from_sql_valid_staged_sql_merges_and_emits(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(lineage_mod, '_import_openlineage', _fake_ol_deps)
+        monkeypatch.setattr(
+            lineage_mod, '_import_openlineage_column_lineage', _fake_ol_column_deps
+        )
+        pg_orders = Table(
+            conn_id='pg',
+            table_name='public.orders',
+            db_type='postgres',
+            schema_fields=[
+                {'name': 'id', 'type': 'INTEGER'},
+                {'name': 'user_id', 'type': 'INTEGER'},
+                {'name': 'amount', 'type': 'NUMERIC'},
+            ],
+        )
+        bq_users = Table(
+            conn_id='bq',
+            table_name='ds.users',
+            project='proj',
+            db_type='bigquery',
+            schema_fields=[
+                {'name': 'id', 'type': 'INT64'},
+                {'name': 'country', 'type': 'STRING'},
+            ],
+        )
+        bq_out = Table(
+            conn_id='bq',
+            table_name='ds.out',
+            project='proj',
+            db_type='bigquery',
+            schema_fields=[
+                {'name': 'id', 'type': 'INT64'},
+                {'name': 'gross_amount', 'type': 'NUMERIC'},
+                {'name': 'country', 'type': 'STRING'},
+            ],
+        )
+        sql_text = (
+            'WITH o AS ('
+            'SELECT id, user_id, amount FROM proj.ds._airsql_xjoin_orders '
+            "WHERE tag != 'UNPATTERNED_OL_SECRET_222' "
+            "AND dsn != 'postgresql://alice:s3cr3t@host/db'"
+            ') '
+            'SELECT o.id, o.amount * 1.25 AS gross_amount, u.country '
+            'FROM o JOIN proj.ds.users AS u ON o.user_id = u.id'
+        )
+        ol = cast(
+            '_FakeOperatorLineage',
+            build_openlineage_facets_from_sql(
+                sql_text,
+                dialect='bigquery',
+                inputs=[Asset(uri='airsql://database/bq/proj.ds._airsql_xjoin_orders')],
+                outputs=[bq_out.as_asset()],
+                schemas={
+                    bq_out.get_asset_uri(): {
+                        'id': 'INT64',
+                        'gross_amount': 'NUMERIC',
+                        'country': 'STRING',
+                    }
+                },
+                analysis_schema={
+                    'public.orders': {
+                        'id': 'INTEGER',
+                        'user_id': 'INTEGER',
+                        'amount': 'NUMERIC',
+                    },
+                    'proj.ds.users': {'id': 'INT64', 'country': 'STRING'},
+                },
+                table_bindings={'bq_users': bq_users},
+                staging_mappings=[
+                    StagingSourceMapping(
+                        staging_table='proj.ds._airsql_xjoin_orders',
+                        source_table=pg_orders,
+                        binding_name='pg_orders',
+                        source_dialect='postgres',
+                        mode='staged',
+                    )
+                ],
+            ),
+        )
+        assert {(ds.namespace, ds.name) for ds in ol.inputs} == {
+            ('airsql://database/pg', 'public.orders'),
+            ('airsql://database/bq', 'proj.ds.users'),
+        }
+        assert all(
+            not is_transient_staging_uri(f'{ds.namespace}/{ds.name}')
+            for ds in ol.inputs
+        )
+        out_facets = ol.outputs[0].facets
+        assert 'schema' in out_facets
+        assert 'columnLineage' in out_facets
+        col_facet = cast('_FakeColumnLineageDatasetFacet', out_facets['columnLineage'])
+        assert set(col_facet.fields) == {'id', 'gross_amount', 'country'}
+        assert col_facet.fields['id'].transformationType == 'IDENTITY'
+        assert (
+            col_facet.fields['id'].inputFields[0].namespace,
+            col_facet.fields['id'].inputFields[0].name,
+            col_facet.fields['id'].inputFields[0].field,
+        ) == ('airsql://database/pg', 'public.orders', 'id')
+        assert col_facet.fields['gross_amount'].transformationType == 'TRANSFORMATION'
+        assert (
+            col_facet.fields['gross_amount'].inputFields[0].namespace,
+            col_facet.fields['gross_amount'].inputFields[0].name,
+            col_facet.fields['gross_amount'].inputFields[0].field,
+        ) == ('airsql://database/pg', 'public.orders', 'amount')
+        assert (
+            col_facet.fields['country'].inputFields[0].namespace,
+            col_facet.fields['country'].inputFields[0].name,
+            col_facet.fields['country'].inputFields[0].field,
+        ) == ('airsql://database/bq', 'proj.ds.users', 'country')
+
+        for item in col_facet.fields.values():
+            assert item.transformationDescription == ''
+        dumped = repr([
+            (ds.namespace, ds.name, ds.facets) for ds in (*ol.inputs, *ol.outputs)
+        ])
+        assert '_airsql_xjoin_' not in dumped
+        assert '1.25' not in dumped
+        assert 's3cr3t' not in dumped
+        assert 'UNPATTERNED_OL_SECRET_222' not in dumped
+        assert 'SELECT' not in dumped
+
+    def test_import_and_instantiation_leave_openlineage_and_sqlglot_unloaded(
+        self,
+    ) -> None:
+        code = (
+            'import sys\n'
+            'import airsql\n'
+            'import airsql._lineage\n'
+            'import airsql.analysis\n'
+            'from airsql.table import Table\n'
+            'from airsql.operators import SQLToTableOperator, SQLCheckOperator\n'
+            'from airsql.transfers import GCSToPostgresOperator, PostgresToGCSOperator\n'
+            "src = Table(conn_id='pg', table_name='public.src')\n"
+            "dst = Table(conn_id='pg', table_name='public.dst')\n"
+            "SQLToTableOperator(task_id='s', sql='SELECT 1', source_table=src, output_table=dst)\n"
+            "SQLCheckOperator(task_id='c', sql='SELECT 1', source_conn='pg', source_table=src)\n"
+            "GCSToPostgresOperator(task_id='g', target_table_name='public.dst', bucket_name='b', object_name='f.parquet', postgres_conn_id='pg')\n"
+            "PostgresToGCSOperator(task_id='p', postgres_conn_id='pg', bucket_name='b', object_name='f.parquet', source_table='public.src')\n"
+            'bad = [\n'
+            '    m for m in sys.modules\n'
+            '    if m == "openlineage" or m.startswith("openlineage.")\n'
+            '    or m == "airflow.providers.openlineage" or m.startswith("airflow.providers.openlineage.")\n'
+            '    or m == "sqlglot" or m.startswith("sqlglot.")\n'
+            ']\n'
+            'assert not bad, f"Unexpected lazy-dependency imports: {bad}"\n'
+        )
+        proc = subprocess.run(  # noqa: S603
+            [sys.executable, '-c', code],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0
