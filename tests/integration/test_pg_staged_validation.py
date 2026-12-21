@@ -225,10 +225,7 @@ class TestPostgresStagedValidationIntegration:
                     pre_publish_checks=(
                         pre_publish_check(
                             name='sleep_timeout',
-                            sql=(
-                                'SELECT pg_sleep(5) IS NULL OR true '
-                                'FROM public.orders LIMIT 1'
-                            ),
+                            sql='SELECT COUNT(*) > 0 FROM public.orders, pg_sleep(5)',
                             statement_timeout='50ms',
                         ),
                     ),
