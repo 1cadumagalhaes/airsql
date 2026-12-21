@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pyarrow as pa
@@ -11,6 +12,11 @@ import pytest
 
 import airsql
 from airsql import modes
+from airsql.backends.postgres import PostgresBackend
+from airsql.decorators import sql
+from airsql.operators import SQLReplaceOperator
+from airsql.staging import StagedCheck
+from airsql.table import Table
 from airsql.transfers._pg_copy import load_gcs_to_postgres
 from airsql.transfers.bigquery_postgres import BigQueryToPostgresOperator
 from airsql.transfers.gcs_postgres import GCSToPostgresOperator
@@ -568,3 +574,212 @@ class TestReaderSafeEngine:
         with pytest.raises(ValueError, match='allow_empty_snapshot=False'):
             _load(pg_conn, gcs, 'empty.parquet', strategy=strategy)
         assert not any('DELETE FROM' in q for q in _sqls(pg_conn))
+
+
+class TestStagedReaderSafeReplace:
+    """Verify staged validation integration with reader_safe PostgreSQL replace."""
+
+    @staticmethod
+    def _staged_pg_handler(
+        *,
+        oid: int = 1234,
+        try_lock_ok: bool = True,
+        staged_rows: int = 2,
+        insert_rowcount: int = 2,
+    ) -> Any:
+        prefix_rows: tuple[tuple[str, dict[str, Any]], ...] = (
+            (
+                'SELECT table_schema FROM information_schema.tables',
+                {'rows': [('pg_temp_1',)]},
+            ),
+            (
+                'SELECT EXISTS (SELECT 1 FROM information_schema.tables',
+                {'rows': [(True,)]},
+            ),
+            (
+                'SELECT column_name, data_type FROM information_schema.columns',
+                {'rows': [('id', 'int8'), ('name', 'text')]},
+            ),
+            ('SELECT c.oid, c.relkind FROM pg_class c', {'rows': [(oid, 'r')]}),
+            ('SELECT pg_try_advisory_xact_lock', {'rows': [(try_lock_ok,)]}),
+            (
+                'SELECT * FROM (',
+                {
+                    'description': [
+                        SimpleNamespace(name='id'),
+                        SimpleNamespace(name='name'),
+                    ]
+                },
+            ),
+            ('CREATE TEMP TABLE', {'rowcount': staged_rows}),
+            (
+                'SELECT COUNT(*)',
+                {'description': [SimpleNamespace(name='ok')], 'rows': [(True,)]},
+            ),
+            ('INSERT INTO "public"."dst"', {'rowcount': insert_rowcount}),
+        )
+
+        def _h(sql_text: str, _params: Any) -> dict[str, Any]:
+            for prefix, reply in prefix_rows:
+                if sql_text.startswith(prefix):
+                    return reply
+            return {'rows': [], 'rowcount': 0}
+
+        return _h
+
+    def test_decorator_and_operator_preserve_reader_safe_run_check_and_promote_in_place(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        _ = conn_registry
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+
+        @sql.replace(
+            output_table=dst,
+            source_conn='postgres_conn',
+            method='reader_safe',
+            checks=[
+                StagedCheck(
+                    name='row_count',
+                    sql='SELECT COUNT(*) > 0 FROM {{ candidate }}',
+                )
+            ],
+        )
+        def build_dst() -> str:
+            return "SELECT 1 AS id, 'a' AS name"
+
+        dec_op = cast('SQLReplaceOperator', cast('Any', build_dst()).operator)
+        assert isinstance(dec_op, SQLReplaceOperator)
+        assert isinstance(dec_op.mode, modes.Replace)
+        assert dec_op.mode.reader_safe is True
+        assert dec_op.staged_validation is not None
+
+        for op in (
+            dec_op,
+            SQLReplaceOperator(
+                task_id='direct_rs_staged',
+                sql="SELECT 1 AS id, 'a' AS name",
+                output_table=dst,
+                source_conn='postgres_conn',
+                replace_mode='reader_safe',
+                checks=[
+                    StagedCheck(
+                        name='row_count',
+                        sql='SELECT COUNT(*) > 0 FROM {{ candidate }}',
+                    )
+                ],
+            ),
+        ):
+            assert isinstance(op.mode, modes.Replace)
+            assert op.mode.reader_safe is True
+
+            pg_conn = FakePGConn(query_handler=self._staged_pg_handler())
+            monkeypatch.setattr(
+                PostgresBackend,
+                '_get_hook',
+                lambda self, c=pg_conn: FakePostgresHook(self.conn_id, c),
+            )
+            res = op.execute({})
+            assert res == str(dst)
+            assert op.last_staged_result is not None
+            assert op.last_staged_result.strategy == 'in_place'
+            assert op.last_staged_result.promoted is True
+            assert len(op.last_staged_result.pre_publish_results) == 1
+            assert op.last_staged_result.pre_publish_results[0].passed is True
+
+            sqls = _sqls(pg_conn)
+            assert any(q.startswith('SELECT COUNT(*) > 0 FROM') for q in sqls)
+            assert any(q.startswith('DELETE FROM "public"."dst"') for q in sqls)
+            assert any(q.startswith('INSERT INTO "public"."dst"') for q in sqls)
+            upper = [q.upper() for q in sqls]
+            assert not any('ALTER TABLE' in q and 'RENAME' in q for q in upper)
+            assert not any('DROP TABLE "PUBLIC"."DST"' in q for q in upper)
+
+    def test_reader_safe_refuses_swap_publication_strategy(self) -> None:
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        with pytest.raises(
+            ValueError, match="publication_strategy='swap' is incompatible"
+        ):
+            SQLReplaceOperator(
+                task_id='rs_swap_op',
+                sql='SELECT 1 AS id',
+                output_table=dst,
+                source_conn='postgres_conn',
+                replace_mode='reader_safe',
+                publication_strategy='swap',
+            )
+
+        @sql.replace(
+            output_table=dst,
+            source_conn='postgres_conn',
+            method='reader_safe',
+            publication_strategy='swap',
+        )
+        def bad_swap() -> str:
+            return 'SELECT 1 AS id'
+
+        with pytest.raises(
+            ValueError, match="publication_strategy='swap' is incompatible"
+        ):
+            bad_swap()
+
+    def test_staged_reader_safe_fail_fast_lock_and_allow_empty_snapshot_false(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        _ = conn_registry
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+
+        locked_conn = FakePGConn(
+            query_handler=self._staged_pg_handler(try_lock_ok=False)
+        )
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, locked_conn),
+        )
+        lock_op = SQLReplaceOperator(
+            task_id='rs_fail_fast',
+            sql="SELECT 1 AS id, 'a' AS name",
+            output_table=dst,
+            source_conn='postgres_conn',
+            replace_mode='reader_safe',
+            replace_writer_lock='fail_fast',
+            checks=[
+                StagedCheck(
+                    name='row_count',
+                    sql='SELECT COUNT(*) > 0 FROM {{ candidate }}',
+                )
+            ],
+        )
+        with pytest.raises(modes.ConcurrentSnapshotReplaceError):
+            lock_op.execute({})
+        assert not any(
+            q.startswith('DELETE FROM "public"."dst"') for q in _sqls(locked_conn)
+        )
+
+        empty_conn = FakePGConn(
+            query_handler=self._staged_pg_handler(staged_rows=0, insert_rowcount=0)
+        )
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, empty_conn),
+        )
+        empty_op = SQLReplaceOperator(
+            task_id='rs_no_empty',
+            sql="SELECT 1 AS id, 'a' AS name WHERE false",
+            output_table=dst,
+            source_conn='postgres_conn',
+            replace_mode='reader_safe',
+            allow_empty_snapshot=False,
+            checks=[
+                StagedCheck(
+                    name='ok',
+                    sql='SELECT COUNT(*) >= 0 FROM {{ candidate }}',
+                )
+            ],
+        )
+        with pytest.raises(ValueError, match='allow_empty_snapshot=False'):
+            empty_op.execute({})
+        assert not any(
+            q.startswith('DELETE FROM "public"."dst"') for q in _sqls(empty_conn)
+        )

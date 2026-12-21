@@ -26,6 +26,13 @@ from airsql.backends import resolve_backend, resolve_update_columns
 from airsql.backends.bigquery import BigQueryBackend, _merge_sql, _qp
 from airsql.backends.postgres import PostgresBackend, _copy_df, is_session_temp
 from airsql.enums import PartitionType
+from airsql.schema import (
+    CanonicalType,
+    ColumnSpec,
+    SchemaContract,
+    SchemaContractError,
+    SchemaDiff,
+)
 from airsql.table import Table, build_asset_uri
 from tests.conftest import (
     FakeBigQueryHook,
@@ -1442,6 +1449,409 @@ class TestPostgresBackend:
 
         assert conn.executed == [(expected, None)]
 
+    def test_capture_target_snapshot_and_acquire_replace_lock(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target = Table(conn_id='postgres_conn', table_name='public.dst')
+
+        missing_conn = FakePGConn(
+            query_handler=lambda sql_text, _p: (
+                {'rows': [(False,)]}
+                if 'information_schema.tables' in sql_text
+                else {'rows': []}
+            )
+        )
+        missing_bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            missing_bk,
+            '_get_hook',
+            lambda: FakePostgresHook('postgres_conn', missing_conn),
+        )
+        assert missing_bk.capture_target_snapshot(target) == {
+            'exists': False,
+            'oid': None,
+            'relkind': None,
+        }
+
+        existing_conn = FakePGConn(
+            query_handler=lambda sql_text, _p: (
+                {'rows': [(True,)]}
+                if 'information_schema.tables' in sql_text
+                else {'rows': [(4321, 'r')]}
+                if 'FROM pg_class c' in sql_text
+                else {'rows': [(True,)]}
+                if 'pg_try_advisory_xact_lock' in sql_text
+                else {'rows': []}
+            )
+        )
+        bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', existing_conn)
+        )
+        assert bk.capture_target_snapshot(target) == {
+            'exists': True,
+            'oid': 4321,
+            'relkind': 'r',
+        }
+
+        with bk.session():
+            oid = bk.acquire_replace_lock(
+                target, modes.Replace(reader_safe=True, writer_lock='fail_fast')
+            )
+        assert oid == 4321
+        assert any(
+            'pg_try_advisory_xact_lock' in sql_text
+            for sql_text, _ in existing_conn.executed
+        )
+
+        contended_conn = FakePGConn(
+            query_handler=lambda sql_text, _p: (
+                {'rows': [(4321, 'r')]}
+                if 'FROM pg_class c' in sql_text
+                else {'rows': [(False,)]}
+                if 'pg_try_advisory_xact_lock' in sql_text
+                else {'rows': []}
+            )
+        )
+        contended_bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            contended_bk,
+            '_get_hook',
+            lambda: FakePostgresHook('postgres_conn', contended_conn),
+        )
+        with (
+            contended_bk.session(),
+            pytest.raises(modes.ConcurrentSnapshotReplaceError),
+        ):
+            contended_bk.acquire_replace_lock(
+                target, modes.Replace(reader_safe=True, writer_lock='fail_fast')
+            )
+
+    def test_materialize_staged_candidate_projection_raw_and_contract(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target = Table(conn_id='postgres_conn', table_name='public.dst')
+        cand = Table(
+            conn_id='postgres_conn',
+            table_name='_airsql_stg_dst',
+            temporary=True,
+            temporary_mode='session',
+        )
+
+        def _handler(sql_text: str, _p: Any) -> dict[str, Any]:
+            if 'information_schema.tables' in sql_text:
+                return {'rows': [(True,)]}
+            if 'information_schema.columns' in sql_text:
+                return {'rows': [('id', 'bigint'), ('name', 'text')]}
+            if sql_text.startswith('SELECT * FROM ('):
+                return {
+                    'description': [
+                        SimpleNamespace(name='name', type_code=25),
+                        SimpleNamespace(name='id', type_code=20),
+                        SimpleNamespace(name='extra', type_code=20),
+                    ]
+                }
+            if 'FROM pg_attribute a' in sql_text:
+                return {
+                    'rows': [
+                        ('id', 'bigint', False, False, None),
+                        ('name', 'text', True, False, None),
+                    ]
+                }
+            if sql_text.startswith('CREATE TEMP TABLE'):
+                return {'rowcount': 3}
+            return {'rows': []}
+
+        conn = FakePGConn(query_handler=_handler)
+        bk = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', conn)
+        )
+
+        # project_to_target=True projects matched target columns
+        rows, cols, warnings = bk.materialize_staged_candidate(
+            'SELECT name, id, extra FROM public.src',
+            cand,
+            target=target,
+            mode=modes.Replace(),
+            project_to_target=True,
+        )
+        assert rows == 3
+        assert cols == ['name', 'id']
+        assert warnings == ()
+        create_sql = next(
+            q for q, _ in conn.executed if q.startswith('CREATE TEMP TABLE')
+        )
+        assert (
+            'SELECT "name", "id" FROM (SELECT name, id, extra FROM public.src)'
+            in create_sql
+        )
+
+        # project_to_target=False with no contract materializes raw query
+        conn.executed.clear()
+        raw_rows, raw_cols, raw_warnings = bk.materialize_staged_candidate(
+            'SELECT 1 AS id, 2 AS extra',
+            cand,
+            target=target,
+            mode=modes.Replace(),
+            project_to_target=False,
+        )
+        assert raw_rows == 3
+        assert raw_cols == []
+        assert raw_warnings == ()
+        raw_create = next(
+            q for q, _ in conn.executed if q.startswith('CREATE TEMP TABLE')
+        )
+        assert raw_create.endswith('AS SELECT 1 AS id, 2 AS extra')
+
+        # schema_contract evaluates allow_target_ddl=False and rejects columns_to_add
+        conn.executed.clear()
+        with pytest.raises(SchemaContractError, match='target DDL is forbidden'):
+            bk.materialize_staged_candidate(
+                'SELECT name, id, extra FROM public.src',
+                cand,
+                target=target,
+                mode=modes.Replace(),
+                schema_contract=SchemaContract.evolve(),
+            )
+        assert not any(q.startswith('CREATE TEMP TABLE') for q, _ in conn.executed)
+
+    def test_run_staged_check_uses_savepoint_in_session_and_tightest_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        conn = FakePGConn(
+            query_handler=lambda sql_text, _p: (
+                {'description': [SimpleNamespace(name='ok')], 'rows': [(True,)]}
+                if sql_text.startswith('SELECT 1')
+                else {'rows': []}
+            )
+        )
+        bk = PostgresBackend('postgres_conn', statement_timeout='10s')
+        monkeypatch.setattr(
+            bk, '_get_hook', lambda: FakePostgresHook('postgres_conn', conn)
+        )
+
+        # Outside session: no SAVEPOINT, tightest statement_timeout applied
+        res_out = bk.run_staged_check(
+            'SELECT 1', timeout_seconds=1.5, statement_timeout='5s'
+        )
+        assert res_out == [(True,)]
+        sqls_out = [q for q, _ in conn.executed]
+        assert not any(q.startswith('SAVEPOINT') for q in sqls_out)
+        assert (
+            "SELECT set_config('statement_timeout', %s, true)",
+            ('1500',),
+        ) in conn.executed
+
+        # Inside session: SAVEPOINT + tightest timeout + ROLLBACK TO SAVEPOINT + RELEASE SAVEPOINT
+        conn.executed.clear()
+        with bk.session():
+            res_in = bk.run_staged_check(
+                'SELECT 1', timeout_seconds=20.0, statement_timeout='2s'
+            )
+        assert res_in == [(True,)]
+        sqls_in = [q for q, _ in conn.executed]
+        sp_save = next(q for q in sqls_in if q.startswith('SAVEPOINT _airsql_chk_'))
+        sp_name = sp_save.split()[1]
+        assert (
+            "SELECT set_config('statement_timeout', %s, true)",
+            ('2s',),
+        ) in conn.executed
+        assert f'ROLLBACK TO SAVEPOINT {sp_name}' in sqls_in
+        assert f'RELEASE SAVEPOINT {sp_name}' in sqls_in
+        assert (
+            sqls_in.index(sp_save)
+            < sqls_in.index('SELECT 1')
+            < sqls_in.index(f'ROLLBACK TO SAVEPOINT {sp_name}')
+            < sqls_in.index(f'RELEASE SAVEPOINT {sp_name}')
+        )
+
+    @staticmethod
+    def _promote_conn(
+        *,
+        target_exists: bool = True,
+        oid: int = 100,
+        insert_rows: int = 2,
+    ) -> FakePGConn:
+        def _h(sql_text: str, params: Any) -> dict[str, Any]:
+            res: dict[str, Any] = {'rows': [], 'rowcount': 0}
+            if 'SELECT table_schema FROM information_schema.tables' in sql_text:
+                res = {'rows': [('pg_temp_1',)]}
+            elif 'information_schema.tables' in sql_text:
+                exists = target_exists if (params and params[1] == 'dst') else True
+                res = {'rows': [(exists,)]}
+            elif 'FROM pg_class c' in sql_text:
+                res = {'rows': [(oid, 'r')]}
+            elif sql_text.startswith('INSERT INTO'):
+                res = {'rowcount': insert_rows}
+            return res
+
+        return FakePGConn(query_handler=_h)
+
+    def test_promote_staged_candidate_in_place_and_empty_guard(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target = Table(conn_id='postgres_conn', table_name='public.dst')
+        sess_cand = Table(
+            conn_id='postgres_conn',
+            table_name='_airsql_stg_dst',
+            temporary=True,
+            temporary_mode='session',
+        )
+
+        # 1. allow_empty_snapshot=False rejects 0 rows before any SQL
+        empty_conn = self._promote_conn()
+        bk_empty = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk_empty, '_get_hook', lambda: FakePostgresHook('postgres_conn', empty_conn)
+        )
+        with pytest.raises(ValueError, match='allow_empty_snapshot=False'):
+            bk_empty.promote_staged_candidate(
+                sess_cand,
+                target,
+                mode=modes.Replace(reader_safe=True, allow_empty_snapshot=False),
+                strategy='in_place',
+                cols=['id'],
+                staged_rows=0,
+            )
+        assert empty_conn.executed == []
+
+        # 2. in_place reader_safe uses DELETE + INSERT (no TRUNCATE)
+        rs_conn = self._promote_conn(oid=100, insert_rows=2)
+        bk_rs = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk_rs, '_get_hook', lambda: FakePostgresHook('postgres_conn', rs_conn)
+        )
+        loaded = bk_rs.promote_staged_candidate(
+            sess_cand,
+            target,
+            mode=modes.Replace(reader_safe=True),
+            strategy='in_place',
+            cols=['id'],
+            staged_rows=2,
+            expected_oid=100,
+        )
+        assert loaded == 2
+        rs_sqls = [q for q, _ in rs_conn.executed]
+        assert any(q.startswith('DELETE FROM "public"."dst"') for q in rs_sqls)
+        assert any(q.startswith('INSERT INTO "public"."dst"') for q in rs_sqls)
+        assert not any('TRUNCATE' in q.upper() for q in rs_sqls)
+
+        # 3. in_place truncate uses TRUNCATE + INSERT
+        trunc_conn = self._promote_conn(oid=100, insert_rows=2)
+        bk_trunc = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk_trunc, '_get_hook', lambda: FakePostgresHook('postgres_conn', trunc_conn)
+        )
+        bk_trunc.promote_staged_candidate(
+            sess_cand,
+            target,
+            mode=modes.Replace(truncate=True),
+            strategy='in_place',
+            cols=['id'],
+            staged_rows=2,
+            expected_oid=100,
+        )
+        trunc_sqls = [q for q, _ in trunc_conn.executed]
+        assert 'TRUNCATE TABLE "public"."dst" RESTART IDENTITY' in trunc_sqls
+        assert any(q.startswith('INSERT INTO "public"."dst"') for q in trunc_sqls)
+
+        # 4. expected_oid mismatch raises ConcurrentSnapshotReplaceError
+        drift_conn = self._promote_conn(oid=999)
+        bk_drift = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk_drift, '_get_hook', lambda: FakePostgresHook('postgres_conn', drift_conn)
+        )
+        with pytest.raises(modes.ConcurrentSnapshotReplaceError):
+            bk_drift.promote_staged_candidate(
+                sess_cand,
+                target,
+                mode=modes.Replace(reader_safe=True),
+                strategy='in_place',
+                cols=['id'],
+                staged_rows=2,
+                expected_oid=100,
+            )
+
+    def test_promote_staged_candidate_swap_and_create_guards(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target = Table(conn_id='postgres_conn', table_name='public.dst')
+        sess_cand = Table(
+            conn_id='postgres_conn',
+            table_name='_airsql_stg_dst',
+            temporary=True,
+            temporary_mode='session',
+        )
+        schema_cand = Table(
+            conn_id='postgres_conn', table_name='staging._airsql_stg_dst'
+        )
+        bk_guard = PostgresBackend('postgres_conn')
+
+        for bad_cand, bad_mode in (
+            (schema_cand, modes.Replace(reader_safe=True)),
+            (schema_cand, modes.Replace(truncate=True)),
+            (sess_cand, modes.Replace(truncate=False)),
+        ):
+            with pytest.raises(ValueError, match='Swap promotion requires'):
+                bk_guard.promote_staged_candidate(
+                    bad_cand,
+                    target,
+                    mode=bad_mode,
+                    strategy='swap',
+                    cols=['id'],
+                    staged_rows=2,
+                )
+
+        swap_conn = self._promote_conn(oid=100)
+        bk_swap = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk_swap, '_get_hook', lambda: FakePostgresHook('postgres_conn', swap_conn)
+        )
+        swap_loaded = bk_swap.promote_staged_candidate(
+            schema_cand,
+            target,
+            mode=modes.Replace(truncate=False),
+            strategy='swap',
+            cols=['id'],
+            staged_rows=5,
+            expected_oid=100,
+        )
+        assert swap_loaded == 5
+        swap_sqls = [q for q, _ in swap_conn.executed]
+        assert any(
+            'ALTER TABLE "staging"."_airsql_stg_dst" SET SCHEMA "public"' in q
+            for q in swap_sqls
+        )
+        assert any(
+            'ALTER TABLE "public"."dst" RENAME TO "_airsql_bak_' in q for q in swap_sqls
+        )
+        assert any(
+            'ALTER TABLE "public"."_airsql_stg_dst" RENAME TO "dst"' in q
+            for q in swap_sqls
+        )
+        drop_bak = next(
+            q for q in swap_sqls if q.startswith('DROP TABLE "public"."_airsql_bak_')
+        )
+        assert 'CASCADE' not in drop_bak.upper()
+
+        exists_conn = self._promote_conn(target_exists=True)
+        bk_exists = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            bk_exists,
+            '_get_hook',
+            lambda: FakePostgresHook('postgres_conn', exists_conn),
+        )
+        with pytest.raises(modes.ConcurrentSnapshotReplaceError):
+            bk_exists.promote_staged_candidate(
+                sess_cand,
+                target,
+                mode=modes.Replace(truncate=False),
+                strategy='create',
+                cols=['id'],
+                staged_rows=2,
+            )
+
 
 class TestBigQueryBackend:
     """Verify BigQueryBackend WriteModes, empty update_columns guard, UUID temp tables, and dry_run."""
@@ -2387,6 +2797,251 @@ class TestBigQueryBackend:
         assert by_name['prices'].array_type == 'NUMERIC'
         assert isinstance(by_name['blobs'], bq.ArrayQueryParameter)
         assert by_name['blobs'].array_type == 'BYTES'
+
+    def test_capture_target_snapshot_missing_and_existing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = FakeBQClient(project='proj')
+        bk = BigQueryBackend('bigquery_conn')
+        monkeypatch.setattr(
+            bk, '_get_hook', lambda: FakeBigQueryHook(project_id='proj', client=client)
+        )
+        target = Table(conn_id='bigquery_conn', table_name='ds.dst', project='proj')
+
+        assert bk.capture_target_snapshot(target) == {
+            'exists': False,
+            'table_id': 'proj.ds.dst',
+            'etag': None,
+            'modified': None,
+            'created': None,
+            'num_rows': None,
+        }
+
+        tbl = bq.Table('proj.ds.dst', schema=[bq.SchemaField('id', 'INT64')])
+        tbl._properties['etag'] = 'etag-v1'
+        tbl._properties['creationTime'] = '1700000000000'
+        tbl._properties['lastModifiedTime'] = '1700000060000'
+        tbl._properties['numRows'] = '42'
+        client.tables['proj.ds.dst'] = tbl
+
+        snap = bk.capture_target_snapshot(target)
+        assert snap['exists'] is True
+        assert snap['table_id'] == 'proj.ds.dst'
+        assert snap['etag'] == 'etag-v1'
+        assert snap['created'] is not None
+        assert snap['modified'] is not None
+        assert snap['num_rows'] == 42
+
+    def test_materialize_staged_candidate_forbids_target_ddl_and_add_columns(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = FakeBQClient(project='proj')
+        client.tables['proj.ds.dst'] = bq.Table(
+            'proj.ds.dst', schema=[bq.SchemaField('id', 'INT64')]
+        )
+        client.default_schema = [
+            bq.SchemaField('id', 'INT64'),
+            bq.SchemaField('extra', 'STRING'),
+        ]
+        bk = BigQueryBackend('bigquery_conn')
+        monkeypatch.setattr(
+            bk, '_get_hook', lambda: FakeBigQueryHook(project_id='proj', client=client)
+        )
+        target = Table(conn_id='bigquery_conn', table_name='ds.dst', project='proj')
+        cand = Table(conn_id='bigquery_conn', table_name='ds.cand', project='proj')
+
+        add_col_calls: list[Any] = []
+        monkeypatch.setattr(
+            'airsql.backends.bigquery._add_bq_columns',
+            lambda *a, **kw: add_col_calls.append((a, kw)),
+        )
+
+        seen_allow_ddl: list[bool] = []
+        orig_plan = bk._sql_contract_plan
+
+        def _spy_plan(
+            ctx: Any,
+            sql: str,
+            tgt: Table,
+            mode: modes.WriteMode,
+            contract: SchemaContract,
+            qp: Any,
+            *,
+            allow_target_ddl: bool = True,
+        ) -> Any:
+            seen_allow_ddl.append(allow_target_ddl)
+            return orig_plan(
+                ctx,
+                sql,
+                tgt,
+                mode,
+                contract,
+                qp,
+                allow_target_ddl=allow_target_ddl,
+            )
+
+        monkeypatch.setattr(bk, '_sql_contract_plan', _spy_plan)
+
+        with pytest.raises(SchemaContractError, match='target DDL is forbidden'):
+            bk.materialize_staged_candidate(
+                'SELECT 1 AS id, "x" AS extra',
+                cand,
+                target=target,
+                mode=modes.Replace(),
+                schema_contract=SchemaContract.evolve(),
+            )
+        assert seen_allow_ddl == [False]
+        assert add_col_calls == []
+
+        # Also verify explicit plan.add_columns guard rejects without calling _add_bq_columns
+        fake_plan = SimpleNamespace(
+            add_columns=(
+                ColumnSpec(
+                    name='extra',
+                    raw_type='STRING',
+                    canonical_type=CanonicalType.STRING,
+                    nullable=True,
+                ),
+            ),
+            diff=SchemaDiff(
+                changes=(),
+                matched_columns=('id',),
+                columns_to_add=(),
+                ignored_source_columns=(),
+                omitted_defaulted_columns=(),
+                cast_columns={},
+            ),
+            query_sql='SELECT 1 AS id',
+        )
+        monkeypatch.setattr(bk, '_sql_contract_plan', lambda *a, **kw: fake_plan)
+        with pytest.raises(SchemaContractError):
+            bk.materialize_staged_candidate(
+                'SELECT 1 AS id',
+                cand,
+                target=target,
+                mode=modes.Replace(),
+                schema_contract=SchemaContract.compatible(),
+            )
+        assert add_col_calls == []
+
+    def test_run_staged_check_applies_tightest_timeout_and_cancels_on_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = FakeBQClient(project='proj')
+        result_timeouts: list[float | None] = []
+        cancel_calls: list[str] = []
+
+        class _TimeoutJob(FakeBQJob):
+            def __init__(self, *, fail_timeout: bool = False) -> None:
+                super().__init__(rows=[(True,)])
+                self._fail_timeout = fail_timeout
+
+            def result(
+                self, timeout: float | None = None, *, max_results: int | None = None
+            ) -> Any:
+                _ = max_results
+                result_timeouts.append(timeout)
+                if self._fail_timeout:
+                    raise TimeoutError('query timed out')
+                return super().result(timeout=timeout)
+
+            def cancel(self) -> None:
+                cancel_calls.append('cancelled')
+
+        client.query_handler = lambda *_a: _TimeoutJob(fail_timeout=False)
+        bk = BigQueryBackend('bigquery_conn', job_timeout_ms=5000)
+        monkeypatch.setattr(
+            bk, '_get_hook', lambda: FakeBigQueryHook(project_id='proj', client=client)
+        )
+
+        rows = bk.run_staged_check(
+            'SELECT TRUE', timeout_seconds=1.2, job_timeout_ms=3000
+        )
+        assert rows == [(True,)]
+        assert int(client.queries[-1][1].job_timeout_ms) == 1200
+        assert result_timeouts[-1] == pytest.approx(1.2)
+
+        client.query_handler = lambda *_a: _TimeoutJob(fail_timeout=True)
+        with pytest.raises(TimeoutError, match='query timed out'):
+            bk.run_staged_check('SELECT TRUE', timeout_seconds=2.0)
+        assert cancel_calls == ['cancelled']
+
+    def test_promote_staged_candidate_detects_drift_enforces_empty_and_copies(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = FakeBQClient(project='proj')
+        bk = BigQueryBackend('bigquery_conn')
+        monkeypatch.setattr(
+            bk, '_get_hook', lambda: FakeBigQueryHook(project_id='proj', client=client)
+        )
+        target = Table(conn_id='bigquery_conn', table_name='ds.dst', project='proj')
+        cand = Table(conn_id='bigquery_conn', table_name='ds.cand', project='proj')
+
+        cand_tbl = bq.Table('proj.ds.cand', schema=[bq.SchemaField('id', 'INT64')])
+        cand_tbl._properties['numRows'] = '3'
+        client.tables['proj.ds.cand'] = cand_tbl
+
+        tgt_tbl = bq.Table('proj.ds.dst', schema=[bq.SchemaField('id', 'INT64')])
+        tgt_tbl._properties['etag'] = 'etag-1'
+        tgt_tbl._properties['creationTime'] = '1700000000000'
+        tgt_tbl._properties['lastModifiedTime'] = '1700000010000'
+        tgt_tbl._properties['numRows'] = '2'
+        client.tables['proj.ds.dst'] = tgt_tbl
+
+        snap = bk.capture_target_snapshot(target)
+
+        # allow_empty_snapshot=False rejects 0 rows before copy_table
+        with pytest.raises(ValueError, match='allow_empty_snapshot=False'):
+            bk.promote_staged_candidate(
+                cand,
+                target,
+                mode=modes.Replace(allow_empty_snapshot=False),
+                expected_snapshot=snap,
+                staged_rows=0,
+            )
+        assert client.copies == []
+
+        # Drift on etag, modified, created, and existence raises ConcurrentSnapshotReplaceError
+        for field_prop, new_val in (
+            ('etag', 'etag-2'),
+            ('lastModifiedTime', '1700000099000'),
+            ('creationTime', '1700000500000'),
+        ):
+            orig_val = tgt_tbl._properties[field_prop]
+            tgt_tbl._properties[field_prop] = new_val
+            with pytest.raises(modes.ConcurrentSnapshotReplaceError):
+                bk.promote_staged_candidate(
+                    cand,
+                    target,
+                    mode=modes.Replace(),
+                    expected_snapshot=snap,
+                    staged_rows=3,
+                )
+            tgt_tbl._properties[field_prop] = orig_val
+
+        with pytest.raises(modes.ConcurrentSnapshotReplaceError):
+            bk.promote_staged_candidate(
+                cand,
+                target,
+                mode=modes.Replace(),
+                expected_snapshot={'exists': False},
+                staged_rows=3,
+            )
+        assert client.copies == []
+
+        # Valid snapshot promotes via copy_table(..., WRITE_TRUNCATE)
+        loaded, _ = bk.promote_staged_candidate(
+            cand,
+            target,
+            mode=modes.Replace(),
+            expected_snapshot=snap,
+            staged_rows=3,
+        )
+        assert loaded == 3
+        assert len(client.copies) == 1
+        src_copied, dst_copied, copy_cfg, _ = client.copies[0]
+        assert (src_copied, dst_copied) == ('proj.ds.cand', 'proj.ds.dst')
+        assert copy_cfg.write_disposition == 'WRITE_TRUNCATE'
 
 
 class TestLineageFacets:
