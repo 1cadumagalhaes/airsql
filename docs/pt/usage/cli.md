@@ -120,7 +120,7 @@ Regras de validação desse fluxo:
 | `airsql -V` / `airsql --version` | Exibe `airsql <versão>` e sai com código `0`. |
 | `airsql validate [input]` | Valida sintaxe SQL, cobertura de schema, diagnósticos e política/guarda de dialeto cross-engine quando aplicável. |
 | `airsql explain [input]` | Gera um plano de execução cross-engine offline com resumo de linhagem, otimizações e `cost_estimation`. |
-| `airsql lineage [input]` | Extrai fontes, CTEs, colunas de saída e arestas de linhagem de coluna de forma determinística. |
+| `airsql lineage [input]` | Extrai fontes lógicas, CTEs, colunas de saída e arestas de linhagem de coluna de forma determinística (flags compartilhadas + `--staging-map`), rastreando colunas de staging e bindings de volta às fontes originais. |
 
 ### Flags Globais
 
@@ -178,6 +178,12 @@ planejador).
 | --- | --- | --- |
 | `--estimate-cost` | `false` | Habilita estimativa de custo online (opt-in) quando um hook explícito estiver configurado. |
 | `--cost-estimator <name>` | `None` | Nome do estimador online (`bigquery-dry-run` ou `postgres-explain`). Obrigatório quando nenhum hook `remote_cost_estimator` programático é passado; sempre exige `--estimate-cost`. |
+
+### Flags Exclusivas de `lineage`
+
+| Flag | Padrão | Descrição |
+| --- | --- | --- |
+| `--staging-map <path>` | `[]` | Mapeamento estático de tabelas de staging para fontes lógicas em `.json`, `.toml`, `.yaml` ou `.yml` (repetível; arquivos posteriores estendem ou sobrescrevem entradas anteriores). Rejeita arquivos `.py`, `.pyc` e `.pyo` (`python_execution_forbidden`, código de saída `2`). |
 
 ## Formatos de Entrada Estática
 
@@ -311,7 +317,7 @@ Arquivos JSON, TOML ou YAML sem o par `operation` + `provider` são tratados
 como especificações cross-engine estáticas. Aceitam `sql` ou `sql_file`
 (mutuamente exclusivos), `sources`, `destination` (ou `output`),
 `execution_engine`, `authored_dialect`, `execution_dialect`, `write_mode`,
-`endpoint_capabilities`, `staging_routes`, `federation_mappings`,
+`endpoint_capabilities`, `staging_routes`, `staging_mappings` (ou `staged_sources`), `federation_mappings`,
 `planner_policy`, `dialect_policy`, `pushdown_options`, `schemas` (ou
 `source_schemas`), `source_stats` (ou `stats`), `dry_run`, `strict_dialect`,
 `definition_digest`, `default_catalog` e `default_schema`:
@@ -388,6 +394,64 @@ como especificações cross-engine estáticas. Aceitam `sql` ou `sql_file`
 Definir `remote_facts_resolved: true` em qualquer entrada de
 `endpoint_capabilities` (ou em `execution_engine`) é rejeitado com erro
 `remote_facts_forbidden` (código `2`).
+
+### Mapas de Staging (`--staging-map`)
+
+Você pode passar um ou mais arquivos via `--staging-map <path>` para
+`airsql lineage` (ou embutir `staging_mappings` / `staged_sources` diretamente
+em uma spec cross-engine ou definição exportada) para resolver tabelas
+transitórias de staging (`_airsql_xjoin_*`, `_airsql_xstg_*`) de volta às
+fontes lógicas originais. Os arquivos devem estar em UTF-8 (JSON, TOML ou
+YAML); caminhos `.py`, `.pyc` e `.pyo` são rejeitados
+(`python_execution_forbidden`, código `2`).
+
+Dois formatos são aceitos:
+
+1. **Formato com envelope (`staging_mappings` ou `staged_sources`):**
+   - `{"staging_mappings": [...]}` aceita entradas com chaves estritas:
+     `staging_table` e `source_table` obrigatórias (string de tabela ou
+     mapeamento de `Table`), além das opcionais `binding_name`,
+     `source_dialect`, `extract_sql`, `projected_columns`, `column_mapping` e
+     `mode` (`"staged"`, `"federated"` ou `"native"`; padrão `"staged"`).
+   - `{"staged_sources": [...]}` aceita as mesmas chaves e também entradas
+     exportadas de `CrossEngineExecutionResult.to_dict()['staged_sources']`,
+     ignorando estatísticas de execução em runtime (`execution_dialect`,
+     `pushed_predicates`, `pushed_at_extract`, `selected_route`,
+     `selected_strategy`, `staging_route`, `rows_staged`, `bytes_staged`).
+   - Informar `staging_mappings` e `staged_sources` no mesmo documento falha
+     com `conflicting_staging_mappings` (código de saída `2`).
+2. **Formato de mapeamento direto:** mapeia cada chave de tabela de staging
+   diretamente para o nome da tabela lógica ou para um mapeamento com as opções
+   (mesmas chaves acima, exceto `staging_table`):
+   - Forma curta em string: `{"ds._airsql_xjoin_orders_abc": "public.orders"}`
+   - Forma em mapeamento: `{"ds._airsql_xjoin_orders_abc": {"source_table": {...}, "extract_sql": "...", "mode": "staged"}}`
+
+```json
+{
+  "staging_mappings": [
+    {
+      "staging_table": "ds._airsql_xjoin_orders_abc",
+      "source_table": {
+        "conn_id": "pg",
+        "table_name": "public.orders",
+        "db_type": "postgres"
+      },
+      "binding_name": "pg_orders",
+      "source_dialect": "postgres",
+      "projected_columns": ["id", "user_id", "amount"],
+      "mode": "staged"
+    }
+  ]
+}
+```
+
+```bash
+airsql lineage staged_query.sql \
+  --dialect bigquery \
+  --schema schemas/staging.json \
+  --staging-map staging_map.json \
+  --format json
+```
 
 ## Códigos de Saída
 
@@ -603,47 +667,95 @@ segredos.
   "command": "lineage",
   "ctes": [],
   "destination": {
-    "conn_id": "pg",
-    "engine": "postgres",
-    "table_name": "public.orders_summary"
+    "asset_uri": "airsql://database/bq/proj.ds.out",
+    "conn_id": "bq",
+    "engine": "bigquery",
+    "identifier": {
+      "catalog": "proj",
+      "name": "out",
+      "quoted_catalog": false,
+      "quoted_name": false,
+      "quoted_schema": false,
+      "schema": "ds"
+    },
+    "staged": false,
+    "via_staging_tables": []
   },
   "diagnostics": [],
-  "dialect": "postgres",
+  "dialect": "bigquery",
   "edges": [
     {
-      "binding_name": "public.orders",
+      "binding_name": "pg_orders",
       "output_column": "amount",
       "source": {
         "catalog": null,
         "name": "orders",
         "quoted_catalog": false,
-        "quoted_name": true,
-        "quoted_schema": true,
+        "quoted_name": false,
+        "quoted_schema": false,
         "schema": "public"
       },
       "source_alias": "o",
       "source_column": "amount",
+      "source_conn_id": "pg",
+      "source_uri": "airsql://database/pg/public.orders",
+      "staged": true,
       "transformation": "direct",
-      "via_ctes": []
+      "via_ctes": [],
+      "via_staging_tables": ["ds._airsql_xjoin_orders_abc"]
     }
   ],
   "error": null,
   "exit_code": 0,
+  "lineage_level": "column",
   "lineage_status": "complete",
+  "logical_sources": [
+    {
+      "asset_uri": "airsql://database/pg/public.orders",
+      "binding_name": "pg_orders",
+      "conn_id": "pg",
+      "engine": "postgres",
+      "identifier": {
+        "catalog": null,
+        "name": "orders",
+        "quoted_catalog": false,
+        "quoted_name": false,
+        "quoted_schema": false,
+        "schema": "public"
+      },
+      "staged": true,
+      "via_staging_tables": ["ds._airsql_xjoin_orders_abc"]
+    }
+  ],
   "offline": true,
   "ok": true,
   "output_columns": [
     {
-      "expression_sql": "\"o\".\"amount\" AS \"amount\"",
       "is_computed": false,
       "is_star": false,
       "lineage_complete": true,
       "lineage_status": "complete",
       "name": "amount",
-      "ordinal": 1,
-      "source_columns": []
+      "ordinal": 0,
+      "source_columns": [
+        {
+          "binding_name": "pg_orders",
+          "column": "amount",
+          "source": {
+            "catalog": null,
+            "name": "orders",
+            "quoted_catalog": false,
+            "quoted_name": false,
+            "quoted_schema": false,
+            "schema": "public"
+          },
+          "source_alias": "o"
+        }
+      ],
+      "via_staging_tables": ["ds._airsql_xjoin_orders_abc"]
     }
   ],
+  "plan_mode": "staged",
   "runtime_facts": {
     "connection_credentials": "unknown",
     "live_schema_drift": "unknown",
@@ -656,43 +768,29 @@ segredos.
     "table_existence": "unknown"
   },
   "schema_version": 1,
-  "sources": [
+  "sources": [],
+  "staging_steps": [
     {
-      "alias": "o",
-      "binding_name": "public.orders",
-      "has_explicit_alias": true,
-      "identifier": {
-        "catalog": null,
-        "name": "orders",
-        "quoted_catalog": false,
-        "quoted_name": false,
-        "quoted_schema": false,
-        "schema": "public"
-      },
-      "is_schema_known": true,
-      "name": "public.orders",
-      "raw_name": "public.orders",
-      "schema_status": "known",
-      "scope_kind": "root",
-      "scope_path": [
-        "root"
-      ],
-      "table_existence": "unknown"
+      "binding_name": "pg_orders",
+      "logical_source": "public.orders",
+      "logical_source_uri": "airsql://database/pg/public.orders",
+      "mode": "staged",
+      "resolved": true,
+      "staging_table": "ds._airsql_xjoin_orders_abc"
     }
   ],
   "status": "complete",
-  "unique_sources": [
-    {
-      "catalog": null,
-      "name": "orders",
-      "quoted_catalog": false,
-      "quoted_name": false,
-      "quoted_schema": false,
-      "schema": "public"
-    }
-  ]
+  "unique_sources": []
 }
 ```
+
+Campos e garantias da saída consciente de staging (tanto em `--format json` quanto em `--format text`):
+
+- **`lineage_level` e `plan_mode`:** `lineage_level` informa `"column"`, `"partial_column"` ou `"dataset_only"`; `plan_mode` informa `"native"`, `"staged"`, `"mixed"` ou `"unknown"`.
+- **`logical_sources` e URIs canônicas:** Lista deduplicada de datasets de origem não transitórios (`identifier`, `conn_id`, `asset_uri`, `binding_name`, `engine`, `staged`, `via_staging_tables`). Aliases vinculados (como `pg_orders` em uma spec cross-engine) e tabelas transitórias de staging mapeadas (`_airsql_xjoin_*`, `_airsql_xstg_*`) são resolvidos de volta às tabelas lógicas originais e às URIs canônicas `airsql://database/<conn_id>/<fq_table>`.
+- **`staging_steps` e `edges` enriquecidas:** `staging_steps` registra etapas resolvidas e não resolvidas (`staging_table`, `logical_source`, `logical_source_uri`, `binding_name`, `resolved`, `mode`). Cada aresta em `edges` inclui `source_uri`, `source_conn_id`, `staged` e `via_staging_tables`.
+- **Tabelas transitórias não mapeadas:** Tabelas `_airsql_xjoin_*` ou `_airsql_xstg_*` sem mapeamento nunca geram arestas fabricadas; elas emitem um aviso `partial_lineage`, degradam `lineage_status` e `lineage_level`, registram a etapa com `resolved: false` (`mode: "unmapped_transient"`) e preservam as fontes em `logical_sources` no nível de dataset.
+- **Não divulgação e redação:** Nem `staging_steps`, `logical_sources`, `output_columns` nem `edges` expõem `extract_sql`, expressões SQL brutas ou segredos; todas as saídas em JSON e texto permanecem recursivamente redatadas.
 
 ### Envelope de Erro JSON
 
