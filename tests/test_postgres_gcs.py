@@ -436,7 +436,7 @@ class TestPostgresToGCSContracts:
             bucket_name='my-bucket',
             object_name='exports/orders.csv',
         )
-        assert op.inlets == [Asset(uri='airsql://postgres/postgres_conn/public.orders')]
+        assert op.inlets == [Asset(uri='airsql://database/postgres_conn/public.orders')]
         assert op.outlets == [Asset(uri='gs://my-bucket/exports/orders.csv')]
         assert op.get_openlineage_facets_on_start() is None
         assert op.get_openlineage_facets_on_complete() is None
@@ -496,7 +496,7 @@ class TestPostgresToGCSContracts:
         lineage = cast('FakeOperatorLineage', op.get_openlineage_facets_on_start())
         assert isinstance(lineage, FakeOperatorLineage)
         assert (lineage.inputs[0].namespace, lineage.inputs[0].name) == (
-            'airsql://postgres/postgres_conn',
+            'airsql://database/postgres_conn',
             'public.orders',
         )
         assert (lineage.outputs[0].namespace, lineage.outputs[0].name) == (

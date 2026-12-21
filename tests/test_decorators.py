@@ -116,7 +116,7 @@ class TestSQLDecorators:
 
         etl_load_task = cast('Any', etl_load)
         outlets = etl_load_task.kwargs['outlets']
-        assert outlets == [Asset(uri='airsql://postgres/postgres_conn/public.dst')]
+        assert outlets == [Asset(uri='airsql://database/postgres_conn/public.dst')]
 
         op = _op(etl_load())
         res = op.execute({'ds': '2026-01-15', 'params': {}})
@@ -153,10 +153,10 @@ class TestSQLDecorators:
 
         etl_merge_task = cast('Any', etl_merge)
         assert etl_merge_task.kwargs['outlets'] == [
-            Asset(uri='airsql://bigquery/bigquery_conn/ds.dst')
+            Asset(uri='airsql://database/bigquery_conn/ds.dst')
         ]
         assert etl_merge_task.kwargs['inlets'] == [
-            Asset(uri='airsql://bigquery/bigquery_conn/ds.src')
+            Asset(uri='airsql://database/bigquery_conn/ds.src')
         ]
         op = _op(etl_merge())
         res = op.execute({'ds': '2026-01-15', 'params': {}})

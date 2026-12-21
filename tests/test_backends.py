@@ -104,19 +104,19 @@ class TestTableContract:
 
         assert isinstance(pg_asset, Asset)
         assert isinstance(bq_asset, Asset)
-        assert pg_asset.uri == 'airsql://postgres/postgres_conn/public.users'
-        assert bq_asset.uri == 'airsql://bigquery/bigquery_conn/analytics.events'
+        assert pg_asset.uri == 'airsql://database/postgres_conn/public.users'
+        assert bq_asset.uri == 'airsql://database/bigquery_conn/analytics.events'
         assert (
             build_asset_uri('bigquery', 'bq', 'ds.tbl', project='p1')
-            == 'airsql://bigquery/bq/p1.ds.tbl'
+            == 'airsql://database/bq/p1.ds.tbl'
         )
         assert (
             build_asset_uri('bigquery', 'bq', 'old.ds.tbl', project='p2')
-            == 'airsql://bigquery/bq/p2.ds.tbl'
+            == 'airsql://database/bq/p2.ds.tbl'
         )
         assert (
             build_asset_uri('postgres', 'pg', 'public.tbl', project='ignored')
-            == 'airsql://postgres/pg/public.tbl'
+            == 'airsql://database/pg/public.tbl'
         )
 
     def test_temp_schema_and_temporary_mode_names(self) -> None:

@@ -68,9 +68,9 @@ class TestBigQueryToPostgresContracts:
         )
         assert cast('Any', op).grant_table_privileges is False
         assert op.inlets == [
-            Asset(uri='airsql://bigquery/google_cloud_default/proj.ds.src')
+            Asset(uri='airsql://database/google_cloud_default/proj.ds.src')
         ]
-        assert op.outlets == [Asset(uri='airsql://postgres/postgres_conn/public.dst')]
+        assert op.outlets == [Asset(uri='airsql://database/postgres_conn/public.dst')]
 
     def test_asset_uri_parity_with_table_and_gcs_to_postgres(
         self, monkeypatch: pytest.MonkeyPatch
@@ -151,11 +151,11 @@ class TestBigQueryToPostgresContracts:
         lineage = cast('FakeOperatorLineage', bq_pg.get_openlineage_facets_on_start())
         assert isinstance(lineage, FakeOperatorLineage)
         assert (lineage.inputs[0].namespace, lineage.inputs[0].name) == (
-            'airsql://bigquery/google_cloud_default',
+            'airsql://database/google_cloud_default',
             'proj.ds.src',
         )
         assert (lineage.outputs[0].namespace, lineage.outputs[0].name) == (
-            'airsql://postgres/postgres_conn',
+            'airsql://database/postgres_conn',
             'public.users',
         )
 

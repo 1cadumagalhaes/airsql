@@ -155,10 +155,10 @@ class TestBigQueryCopyTableOperator:
             emit_asset=True,
         )
         assert [a.uri for a in op.inlets] == [
-            'airsql://bigquery/gcp_conn/p1.d1.s1',
-            'airsql://bigquery/gcp_conn/p2.d2.s2',
+            'airsql://database/gcp_conn/p1.d1.s1',
+            'airsql://database/gcp_conn/p2.d2.s2',
         ]
-        assert [a.uri for a in op.outlets] == ['airsql://bigquery/gcp_conn/p3.d3.dst']
+        assert [a.uri for a in op.outlets] == ['airsql://database/gcp_conn/p3.d3.dst']
 
         captured: list[tuple[list[str], list[str]]] = []
         monkeypatch.setattr(
@@ -236,7 +236,7 @@ class TestBigQueryCopyTableOperator:
         )
         assert op_dst.gcp_conn_id == 'bq_dst'
         assert op_dst.location == 'europe-west1'
-        assert [a.uri for a in op_dst.outlets] == ['airsql://bigquery/bq_dst/p2.d2.t2']
+        assert [a.uri for a in op_dst.outlets] == ['airsql://database/bq_dst/p2.d2.t2']
         op_dst.execute({})
         assert hook_calls[-1] == {
             'gcp_conn_id': 'bq_dst',
@@ -294,7 +294,7 @@ class TestBigQueryCopyTableOperator:
         )
         assert op_ovr.gcp_conn_id == 'bq_override'
         assert op_ovr.location == 'asia-east1'
-        assert [a.uri for a in op_ovr.outlets] == ['airsql://bigquery/bq_dst/p2.d2.t2']
+        assert [a.uri for a in op_ovr.outlets] == ['airsql://database/bq_dst/p2.d2.t2']
         op_ovr.execute({})
         assert hook_calls[-1] == {
             'gcp_conn_id': 'bq_override',
@@ -335,7 +335,7 @@ class TestBigQueryLoadRecordsOperator:
         )
         assert op.template_fields == ('destination_table_id', 'records', 'source_uris')
         assert [a.uri for a in op.outlets] == [
-            'airsql://bigquery/gcp_conn/analytics.events'
+            'airsql://database/gcp_conn/analytics.events'
         ]
         assert op.inlets == []
 
@@ -380,7 +380,7 @@ class TestBigQueryLoadRecordsOperator:
             location='EU',
         )
         assert [a.uri for a in op.inlets] == uris
-        assert [a.uri for a in op.outlets] == ['airsql://bigquery/gcp_conn/p.d.tbl']
+        assert [a.uri for a in op.outlets] == ['airsql://database/gcp_conn/p.d.tbl']
 
         result = op.execute({})
         assert result == 'p.d.tbl'
@@ -553,7 +553,7 @@ class TestBigQueryLoadRecordsOperator:
         assert op.partition_type == 'HOUR'
         assert op.cluster_fields == ['id']
         assert [a.uri for a in op.outlets] == [
-            'airsql://bigquery/bq_team/analytics.events'
+            'airsql://database/bq_team/analytics.events'
         ]
 
         op.execute({})
@@ -587,7 +587,7 @@ class TestBigQueryLoadRecordsOperator:
         assert op_ovr.partition_type == 'DAY'
         assert op_ovr.cluster_fields is None
         assert [a.uri for a in op_ovr.outlets] == [
-            'airsql://bigquery/bq_team/analytics.events'
+            'airsql://database/bq_team/analytics.events'
         ]
         op_ovr.execute({})
         assert hook_calls[-1] == {
