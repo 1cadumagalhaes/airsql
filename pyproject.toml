@@ -1,6 +1,6 @@
 [project]
 name = "airsql"
-version = "0.25.0"
+version = "0.26.0"
 description = "A decorator-based SQL execution framework for Airflow"
 readme = "README.md"
 license = "MIT"
