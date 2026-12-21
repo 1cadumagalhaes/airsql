@@ -124,10 +124,22 @@ def parquet_file_pipeline():
 parquet_file_pipeline()
 ```
 
+## SQLMesh Compiled Models
+
+[`examples/sqlmesh_compiled_models_dag.py`](https://github.com/1cadumagalhaes/airsql/blob/main/examples/sqlmesh_compiled_models_dag.py) demonstrates consuming a versioned `airsql_sqlmesh_contract_v1` artifact (`tests/fixtures/sqlmesh_project/exported/sqlmesh_contract.json`) in Apache Airflow 3 with zero `sqlmesh`, `sqlglot`, or database I/O at DAG-parse time:
+
+- Maps the SQLMesh `postgres_analytics` gateway to Airflow connection `pg_analytics` via `gateway_connections`.
+- Uses `build_sqlmesh_tasks` and `SQLMeshBuildOptions(operator_kwargs={'retries': 2})` inside a `TaskGroup` to instantiate native `SQLMeshModelOperator` (`SQLReplaceOperator`) tasks for `analytics.stg_orders` and `analytics.daily_customer_revenue`.
+- Exposes SQLMesh-managed `analytics.customer_segments` strictly as a read-only input relation and wires canonical AirSQL `Asset` URIs (`airsql://database/<conn_id>/<fq_table>`).
+
+See the [SQLMesh Guide](../usage/sqlmesh.md) for the CI export and Airflow 3 DAG workflow, and the [SQLMesh Interoperability Contract](../architecture/sqlmesh-interop.md) for schema, ownership, and parity rules.
+
 ## More Resources
 
 - [Getting Started](../getting-started.md) for installation and first tasks
 - [Query Guide](../usage/query/index.md) for all `@sql.*` decorators
 - [Sensors Guide](../usage/sensors/index.md) for PostgreSQL and BigQuery sensors
 - [Transfers Guide](../usage/transfers/index.md) for GCS-staged and multi-transfer pipelines
+- [SQLMesh Guide](../usage/sqlmesh.md) for isolated CI contract export and Airflow 3 DAG integration
+- [SQLMesh Interoperability Contract](../architecture/sqlmesh-interop.md) for schema, ownership boundaries, and fail-closed parity rules
 - [API Reference](../reference/index.md) for detailed class and method signatures

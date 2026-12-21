@@ -1,0 +1,117 @@
+{
+  "interval": {
+    "data_interval_start": "2026-01-15T00:00:00Z",
+    "data_interval_end": "2026-01-16T00:00:00Z"
+  },
+  "expected_execution_order": [
+    "analytics.stg_orders",
+    "analytics.daily_customer_revenue"
+  ],
+  "seed_tables": {
+    "raw.orders": [
+      {
+        "order_id": 100,
+        "customer_id": 1,
+        "status": "paid",
+        "order_date": "2026-01-14",
+        "created_at": "2026-01-14T23:59:59Z",
+        "amount_cents": 5000
+      },
+      {
+        "order_id": 101,
+        "customer_id": 1,
+        "status": "paid",
+        "order_date": "2026-01-15",
+        "created_at": "2026-01-15T00:00:00Z",
+        "amount_cents": 12000
+      },
+      {
+        "order_id": 102,
+        "customer_id": 2,
+        "status": "paid",
+        "order_date": "2026-01-15",
+        "created_at": "2026-01-15T12:30:00Z",
+        "amount_cents": 8500
+      },
+      {
+        "order_id": 103,
+        "customer_id": 1,
+        "status": "cancelled",
+        "order_date": "2026-01-15",
+        "created_at": "2026-01-15T15:00:00Z",
+        "amount_cents": 9999
+      },
+      {
+        "order_id": 104,
+        "customer_id": 3,
+        "status": "paid",
+        "order_date": "2026-01-15",
+        "created_at": "2026-01-15T23:59:59Z",
+        "amount_cents": 4000
+      },
+      {
+        "order_id": 105,
+        "customer_id": 2,
+        "status": "paid",
+        "order_date": "2026-01-16",
+        "created_at": "2026-01-16T00:00:00Z",
+        "amount_cents": 7000
+      }
+    ],
+    "analytics.customer_segments": [
+      {
+        "customer_id": 1,
+        "segment": "enterprise"
+      },
+      {
+        "customer_id": 2,
+        "segment": "smb"
+      },
+      {
+        "customer_id": 3,
+        "segment": "enterprise"
+      }
+    ]
+  },
+  "expected_outputs": {
+    "analytics.stg_orders": [
+      {
+        "order_id": 101,
+        "customer_id": 1,
+        "order_date": "2026-01-15",
+        "created_at": "2026-01-15T00:00:00Z",
+        "amount_cents": 12000
+      },
+      {
+        "order_id": 102,
+        "customer_id": 2,
+        "order_date": "2026-01-15",
+        "created_at": "2026-01-15T12:30:00Z",
+        "amount_cents": 8500
+      },
+      {
+        "order_id": 104,
+        "customer_id": 3,
+        "order_date": "2026-01-15",
+        "created_at": "2026-01-15T23:59:59Z",
+        "amount_cents": 4000
+      }
+    ],
+    "analytics.daily_customer_revenue": [
+      {
+        "metric_date": "2026-01-15",
+        "interval_end_date": "2026-01-15",
+        "segment": "enterprise",
+        "order_count": 2,
+        "gross_revenue_cents": 16000
+      },
+      {
+        "metric_date": "2026-01-15",
+        "interval_end_date": "2026-01-15",
+        "segment": "smb",
+        "order_count": 1,
+        "gross_revenue_cents": 8500
+      }
+    ]
+  }
+}
