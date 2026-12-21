@@ -1114,3 +1114,7 @@ Raw SQL predicates (`where`, `delete_where`, `update_where`) are trusted DAG-aut
 ### Cross-Database Memory Considerations
 
 Cross-database `@sql.*` decorators (such as `@sql.extract_and_load` and `@sql.extract_and_merge`) materialize intermediate query results as pandas DataFrames in worker memory. For large datasets, prefer GCS-staged transfer operators (`BigQueryToPostgresOperator` and `PostgresToBigQueryOperator`).
+
+### Bounded Async Metadata I/O
+
+For independent, short-lived metadata lookups (schema introspection, table existence checks, and schema catalog resolution), `airsql.async_metadata` overlaps I/O using per-connection concurrency caps (`max_concurrency_per_conn`, default `4`) plus an optional global cap (`max_total_concurrency`) acquired in strict `conn_sem` → `global_sem` order to avoid head-of-line starvation. Synchronous hooks are offloaded onto a bounded `ThreadPoolExecutor` so the event loop never blocks, and error messages pass through `redact_secret_text()`. This layer never replaces Airflow deferrable triggers (`BigQueryInsertJobTrigger`, `PostgresSqlSensorTrigger`, or watcher triggers) for long-running remote jobs. See [Bounded Async Metadata I/O](architecture/async-metadata.md).

@@ -22,7 +22,11 @@ from airsql.analysis._adapter import (
 from airsql.analysis._binder import bind_and_analyze_scopes
 from airsql.analysis._lineage import extract_output_and_lineage
 from airsql.analysis._rewriter import rewrite_sql_tables
-from airsql.analysis._schema import NormalizedSchemaCatalog
+from airsql.analysis._schema import (
+    NormalizedSchemaCatalog,
+    NormalizedTableSchema,
+    SchemaCatalogLookupResult,
+)
 from airsql.analysis._staging_lineage import (
     LogicalColumnLineageEdge,
     LogicalDatasetRef,
@@ -68,6 +72,11 @@ from airsql.analysis.types import (
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from airsql.async_metadata import (
+        BackendResolver,
+        BoundedAsyncConfig,
+        TableSchemaFetcher,
+    )
     from airsql.table import Table
 
 
@@ -302,6 +311,50 @@ def analyze_sql(
     )
 
 
+async def resolve_schema_catalog_async(
+    tables: Sequence[Table],
+    *,
+    dialect: AnalysisDialect,
+    fetcher: TableSchemaFetcher | None = None,
+    backend_resolver: BackendResolver | None = None,
+    default_catalog: str | None = None,
+    default_schema: str | None = None,
+    config: BoundedAsyncConfig | None = None,
+) -> SchemaCatalogLookupResult:
+    """Resolve a normalized schema catalog concurrently from table references."""
+    return await NormalizedSchemaCatalog.from_tables_async(
+        tables,
+        dialect=dialect,
+        fetcher=fetcher,
+        backend_resolver=backend_resolver,
+        default_catalog=default_catalog,
+        default_schema=default_schema,
+        config=config,
+    )
+
+
+def resolve_schema_catalog(
+    tables: Sequence[Table],
+    *,
+    dialect: AnalysisDialect,
+    fetcher: TableSchemaFetcher | None = None,
+    backend_resolver: BackendResolver | None = None,
+    default_catalog: str | None = None,
+    default_schema: str | None = None,
+    config: BoundedAsyncConfig | None = None,
+) -> SchemaCatalogLookupResult:
+    """Resolve a normalized schema catalog synchronously from table references."""
+    return NormalizedSchemaCatalog.from_tables(
+        tables,
+        dialect=dialect,
+        fetcher=fetcher,
+        backend_resolver=backend_resolver,
+        default_catalog=default_catalog,
+        default_schema=default_schema,
+        config=config,
+    )
+
+
 __all__ = [
     'SUPPORTED_DIALECTS',
     'AmbiguousColumnError',
@@ -316,6 +369,8 @@ __all__ = [
     'LogicalColumnLineageEdge',
     'LogicalDatasetRef',
     'MultiStatementSQLError',
+    'NormalizedSchemaCatalog',
+    'NormalizedTableSchema',
     'OutputColumn',
     'ParameterStyle',
     'RewriteResult',
@@ -324,6 +379,7 @@ __all__ = [
     'SQLParameter',
     'SQLParseError',
     'SchemaCatalogInput',
+    'SchemaCatalogLookupResult',
     'ScopeKind',
     'StagedColumnLineageResult',
     'StagingSourceMapping',
@@ -341,6 +397,8 @@ __all__ = [
     'bind_sql_sources',
     'extract_column_lineage',
     'is_transient_staging_table',
+    'resolve_schema_catalog',
+    'resolve_schema_catalog_async',
     'rewrite_sql_tables',
     'trace_plan_column_lineage',
     'trace_staged_column_lineage',
