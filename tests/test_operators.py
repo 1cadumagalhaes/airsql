@@ -22,6 +22,7 @@ from airsql import modes
 from airsql.backends.bigquery import BigQueryBackend
 from airsql.backends.postgres import PostgresBackend
 from airsql.bundles import ActiveBundle, BundleResolutionError, PairedBundleArtifact
+from airsql.cursors import CursorOwnership, CursorSpec, InMemoryCursorStore
 from airsql.decorators import SQLDecorators
 from airsql.definition import SQLFileSource
 from airsql.file import File
@@ -2190,3 +2191,132 @@ class TestStagedValidationAndCheckTimeouts:
         ])
         assert len(public_methods) == 17
         assert public_methods == expected
+
+
+class TestDurableCursorOperatorWiring:
+    """Verify durable cursor option validation, template isolation, and decorator wiring."""
+
+    def test_cursor_store_requires_cursor_and_rejects_execute_ddl(self) -> None:
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        store = InMemoryCursorStore()
+        spec = CursorSpec(
+            name='wiring_cursor',
+            column='updated_at',
+            owner=CursorOwnership.for_task(dag_id='d', task_id='t'),
+        )
+
+        with pytest.raises(ValueError, match='cursor_store requires cursor'):
+            SQLAppendOperator(
+                task_id='store_only',
+                sql='SELECT 1',
+                output_table=dst,
+                source_conn='postgres_conn',
+                cursor_store=store,
+            )
+
+        with pytest.raises(ValueError, match='ExecuteDDL'):
+            SQLToTableOperator(
+                task_id='ddl_cursor',
+                sql='CREATE TABLE public.x (id INT)',
+                source_conn='postgres_conn',
+                mode=modes.ExecuteDDL(),
+                cursor=spec,
+                cursor_store=store,
+            )
+
+    def test_cursor_fields_excluded_from_operator_template_fields(self) -> None:
+        assert 'cursor' not in SQLToTableOperator.template_fields
+        assert 'cursor_store' not in SQLToTableOperator.template_fields
+
+    def test_all_8_write_decorators_accept_cursor_without_leaking_template_vars(
+        self,
+    ) -> None:
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        store = InMemoryCursorStore()
+        spec = CursorSpec(
+            name='dec_wiring',
+            column='updated_at',
+            owner=CursorOwnership.for_task(dag_id='d', task_id='t'),
+        )
+        sql_dec = SQLDecorators()
+
+        builders = [
+            lambda: sql_dec.query(
+                output_table=dst,
+                source_conn='postgres_conn',
+                cursor=spec,
+                cursor_store=store,
+            ),
+            lambda: sql_dec.append(
+                output_table=dst,
+                source_conn='postgres_conn',
+                cursor=spec,
+                cursor_store=store,
+            ),
+            lambda: sql_dec.replace(
+                output_table=dst,
+                source_conn='postgres_conn',
+                cursor=spec,
+                cursor_store=store,
+            ),
+            lambda: sql_dec.truncate(
+                output_table=dst,
+                source_conn='postgres_conn',
+                cursor=spec,
+                cursor_store=store,
+            ),
+            lambda: sql_dec.merge(
+                output_table=dst,
+                conflict_columns=['id'],
+                source_conn='postgres_conn',
+                cursor=spec,
+                cursor_store=store,
+            ),
+            lambda: sql_dec.delete_insert(
+                output_table=dst,
+                delete_where='1 = 1',
+                source_conn='postgres_conn',
+                cursor=spec,
+                cursor_store=store,
+            ),
+            lambda: sql_dec.extract_and_merge(
+                output_table=dst,
+                conflict_columns=['id'],
+                source_conn='postgres_conn',
+                cursor=spec,
+                cursor_store=store,
+            ),
+            lambda: sql_dec.extract_and_load(
+                output_table=dst,
+                source_conn='postgres_conn',
+                cursor=spec,
+                cursor_store=store,
+            ),
+        ]
+
+        assert len(builders) == 8
+        with DAG(
+            'cursor_wiring_dag',
+            start_date=datetime(2026, 1, 1, tzinfo=UTC),
+            schedule=None,
+        ):
+            for idx, make_dec in enumerate(builders):
+                dec = make_dec()
+
+                def _fn() -> str:
+                    return 'SELECT 1'
+
+                _fn.__name__ = f'write_task_{idx}'
+                op = cast('Any', dec(_fn)()).operator
+                assert op.cursor is not None
+                assert op.cursor.spec == spec
+                assert op.cursor.store is store
+                assert 'cursor' not in op.template_vars
+                assert 'cursor_store' not in op.template_vars
+
+        public_methods = [
+            name
+            for name in vars(SQLDecorators)
+            if not name.startswith('_') and callable(getattr(SQLDecorators, name))
+        ]
+        assert len(public_methods) == 17
