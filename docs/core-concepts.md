@@ -644,6 +644,46 @@ assert dry.dry_run is True
 print(dry.validation_errors, dry.validation_warnings)
 ```
 
+## Staged Validation Before Publishing
+
+Staged validation lets `Replace` operations materialize new data into an attempt-isolated candidate relation, validate it before live consumers see it, optionally verify an execution approval token, and promote to the live target only after every gate passes. It adds no new `@sql.*` decorator (the decorator inventory remains at 17); existing `@sql.check` definitions and `SQLCheckOperator` instances are reused directly.
+
+### Virtual-to-Physical Relation Binding
+
+During `pre_publish`, AirSQL binds references to the destination table onto the candidate relation so checks validate the staged snapshot rather than the live table:
+
+- **Template and callable bindings:** `{{ table }}`, `{{ target }}`, `{{ target_table }}`, and `{{ source_table }}` (when not overridden) resolve to the candidate in `pre_publish` and to the live target in `post_publish`. `pre_publish` also exposes `{{ candidate }}` and `{{ candidate_table }}`. `Table` values nested in `template_vars`, `source_table`, or `File.variables` are rebound automatically.
+- **SQL rewriting (`sqlglot` + core-safe fallback):** When `sqlglot` is available, `bind_check_sql_to_candidate()` uses AST-scoped rewriting (`rewrite_sql_tables`), passing explicit `pg_temp` for PostgreSQL session-temp candidates and avoiding a forced `'public'` default for unqualified or non-`public` targets. Without `sqlglot`, a core-safe lexer fallback rewrites matching target references while preserving CTE names, string literals, dollar-quoted strings, comments (including nested PostgreSQL block comments), and implicit aliases.
+
+### Explicit `pre_publish` vs Opt-In `post_publish_checks`
+
+Validation phases are strictly separated and never conflated:
+
+- `checks=` runs in `pre_publish` against the candidate relation before promotion.
+- `post_publish_checks=` is strictly opt-in and runs against the live target only after promotion succeeds.
+- Passing a `post_publish_check(...)` in `checks=`, a `pre_publish_check(...)` in `post_publish_checks=`, or overriding `phase` to the opposite value raises `ValueError`.
+- A post-publish failure (`StagedCheckFailedError`), timeout (`StagedCheckTimeoutError`), or unexpected error (wrapped in `StagedValidationError`) never rolls back the already-committed live target. The exception carries `promoted=True` and `publish_result` (also recorded on `op.last_staged_result`), and auto-outlets remain suppressed.
+
+### Attempt Isolation, Identifier Bounds, and Cleanup
+
+Each execution computes an `AttemptStagingIdentity` from `(dag_id, run_id, task_id, map_index, try_number)` plus a random nonce, hashed into a 16-character token:
+
+- **PostgreSQL:** Candidate tables use `_airsql_stg_<slug>_<token>` with the slug capped at 28 characters (keeping identifiers at most 57 bytes, strictly `<= 63` bytes). Swap backups use `_airsql_bak_<12-hex>` (24 bytes, strictly `<= 63` bytes).
+- **BigQuery:** Candidate tables use `_airsql_stg_<slug>_<token>` with the slug capped at 48 characters in `staging_dataset` or the target dataset.
+- **Guaranteed cleanup & redaction:** Candidates are dropped on success and on failure (unless `cleanup_on_failure=False`), while uncommitted PostgreSQL session-temp candidates are removed on transaction rollback. Cleanup failures log warnings without masking the primary error, and error messages, check results, and logs pass through `redact_secret_text()`.
+
+### Engine-Specific Promotion Guarantees
+
+- **PostgreSQL stable relation identity:** With `'auto'`, `'in_place'`, or `reader_safe`, existing targets keep their relation identity—preserving table OID, dependent views, foreign keys, grants, and indexes—by promoting under an advisory writer lock (`pg_advisory_xact_lock`) without table renames. Target OID drift or contention under `writer_lock='fail_fast'` raises `ConcurrentSnapshotReplaceError`. Opt-in `publication_strategy='swap'` (only for `Replace(truncate=False, reader_safe=False)`) materializes the candidate with `project_to_target=False`, renames under lock, and drops the backup table without `CASCADE`.
+- **BigQuery atomic promotion:** Candidate materialization evaluates any `SchemaContract` with `allow_target_ddl=False`, rejecting additive columns with `SchemaContractError` before touching the live target. Before promoting, AirSQL re-checks the target snapshot's `exists`, `etag`, `modified`, and `created` fields and raises `ConcurrentSnapshotReplaceError` on concurrent drift. Promotion runs an atomic `WRITE_TRUNCATE` copy job (`cl.copy_table`).
+
+### Approval Gate (`#86`) and Zero-False-Update Assets
+
+- **`ApprovalToken` / `ExecutionPlanFingerprint`:** When `approval_token` is configured, `verify_staged_approval()` checks the token (and optional HMAC `approval_secret_key`) against the plan fingerprint after `pre_publish` checks pass and before touching the live target. Invalid or stale approvals raise `StaleApprovalError`, clean up the candidate, and leave the target untouched.
+- **Logical `Asset` contract:** Candidate relations are never emitted as Airflow assets. AirSQL suppresses auto-outlets before staging and on every failure (including post-publish failure), emitting the logical asset `airsql://database/<conn_id>/<fq_table>` and write metrics only after the entire staged execution succeeds.
+
+See [Replace Usage Guide](usage/query/replace.md#staged-validation-before-publishing), [Check Usage Guide](usage/query/check.md#reusing-sqlcheck-in-staged-replacements), and [Operators API Reference](reference/operators.md#staged-validation-before-publishing-airsqlstaging).
+
 ## Files and Templates
 
 AirSQL uses `File` objects for managing SQL files with Jinja templating support.

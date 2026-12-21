@@ -45,6 +45,15 @@ replace_task.execute(context)
 | `schema_contract` | `SchemaContract \| None` | No | Schema contract for validation or additive evolution (keyword-only) |
 | `estimated_rows` | `int \| None` | No | Estimated source row count for routing decisions (keyword-only) |
 | `estimated_bytes` | `int \| None` | No | Estimated source size in bytes for routing decisions (keyword-only) |
+| `checks` | `CheckInput \| Sequence[CheckInput] \| None` | No | Pre-publish validation checks run against the isolated candidate before promotion (keyword-only) |
+| `post_publish_checks` | `CheckInput \| Sequence[CheckInput] \| None` | No | Explicit opt-in post-publish checks run strictly after promotion against the live target (keyword-only) |
+| `publication_strategy` | `Literal['auto', 'in_place', 'swap']` | No | Staged promotion strategy (keyword-only; default `'auto'`). `'swap'` is opt-in for PostgreSQL `Replace(truncate=False, reader_safe=False)` only |
+| `staging_schema` | `str \| None` | No | Optional PostgreSQL schema for staged candidate tables (keyword-only; no dot) |
+| `staging_dataset` | `str \| None` | No | Optional BigQuery dataset (`dataset` or `project.dataset`) for staged candidate tables (keyword-only) |
+| `validation_timeout` | `float \| None` | No | Positive finite overall deadline in seconds across staged checks (keyword-only) |
+| `approval_token` | `ApprovalTokenInput` | No | Optional `#86` `ApprovalToken`, mapping, or 1-arg/2-arg callable resolver verified before promotion (keyword-only) |
+| `approval_secret_key` | `bytes \| None` | No | Optional non-empty HMAC secret key for verifying `approval_token` (keyword-only) |
+| `staged_validation` | `StagedValidationConfig \| None` | No | Full staged validation configuration object; cannot be combined with individual staged kwargs (keyword-only) |
 | `dry_run_flag` | `bool` | No | If True, simulate without writing |
 | `dynamic_params` | `dict` | No | Parameters for dynamic task mapping |
 
@@ -200,6 +209,134 @@ replace_task = SQLReplaceOperator(
 
 **BigQuery**: `reader_safe` is fail-closed. Both same-connection and cross-connection writes targeting BigQuery raise `ValueError` (`reader_safe replace is not supported for BigQuery targets`), and automatic routing refuses to select a strategy for `reader_safe` toward BigQuery. It is never silently downgraded to a destructive replace.
 
+## Staged Validation Before Publishing
+
+`@sql.replace` and `SQLReplaceOperator` support staged candidate validation so you can materialize a replacement into an isolated candidate table, run data-quality checks against that candidate, optionally verify an execution approval token, and promote to the live target only when every gate passes. No new `@sql.*` decorator is added; reuse your existing [`@sql.check`](check.md) definitions uncalled or wrap checks with `pre_publish_check`, `post_publish_check`, and `StagedValidationConfig` from `airsql.staging`.
+
+```python
+from airsql import Table, sql
+from airsql.staging import (
+    StagedValidationConfig,
+    post_publish_check,
+    pre_publish_check,
+)
+
+target = Table(conn_id='postgres_conn', table_name='reports.daily_summary')
+
+
+@sql.check(conn_id='postgres_conn', timeout_seconds=30.0)
+def check_non_empty():
+    return 'SELECT COUNT(*) > 0 FROM reports.daily_summary'
+
+
+@sql.check(conn_id='postgres_conn', timeout_seconds=15.0)
+def check_live_row_count():
+    return 'SELECT COUNT(*) > 0 FROM {{ table }}'
+
+
+@sql.replace(
+    output_table=target,
+    source_conn='postgres_conn',
+    checks=[check_non_empty],
+    post_publish_checks=[check_live_row_count],
+    validation_timeout=60.0,
+)
+def refresh_daily_summary():
+    return """
+    SELECT DATE(created_at) AS date, COUNT(*) AS total
+    FROM orders
+    GROUP BY 1
+    """
+```
+
+For full control (such as `cleanup_on_failure`, `approval_now`, `plan_fingerprint`, `require_approval_run_binding`, `allow_empty_snapshot`, or `writer_lock`), pass a single `StagedValidationConfig` instance instead of individual staged keyword arguments:
+
+```python
+config = StagedValidationConfig(
+    pre_publish_checks=(pre_publish_check(check_non_empty),),
+    post_publish_checks=(
+        post_publish_check(
+            name='live_not_empty',
+            sql='SELECT COUNT(*) > 0 FROM {{ table }}',
+        ),
+    ),
+    publication_strategy='auto',
+    staging_schema='staging',
+    validation_timeout=60.0,
+    cleanup_on_failure=True,
+)
+
+
+@sql.replace(
+    output_table=target,
+    source_conn='postgres_conn',
+    staged_validation=config,
+)
+def refresh_daily_summary_with_config():
+    return 'SELECT DATE(created_at) AS date, COUNT(*) AS total FROM orders GROUP BY 1'
+```
+
+You can pass an uncalled `@sql.check` task decorator, a `SQLCheckOperator` instance, a `StagedCheck`, or a plain callable returning a SQL `str` or `airsql.File` (and `sql_file` checks are supported as well). Checks must target the same connection as `output_table`.
+
+### Virtual-to-Physical Relation Mapping
+
+During the `pre_publish` phase, AirSQL binds references to the destination table onto the attempt-isolated candidate relation:
+
+- **Template & callable bindings**: `{{ table }}`, `{{ target }}`, `{{ target_table }}`, and `{{ source_table }}` (when not overridden) resolve to the candidate table in `pre_publish` and to the live target in `post_publish`. In `pre_publish`, `{{ candidate }}` and `{{ candidate_table }}` also point to the candidate table. `Table` values nested in `template_vars`, `source_table`, or `File.variables` are rebound automatically, and both `File` objects and `sql_file` paths are supported.
+- **SQL rewriting (`sqlglot` + core-safe fallback)**: When `sqlglot` is installed, AirSQL performs AST-scoped table rewriting via `rewrite_sql_tables`, passing explicit `pg_temp` for PostgreSQL session-temp candidates and avoiding a forced `'public'` default for unqualified or non-`public` targets. Without `sqlglot`, a core-safe lexer fallback rewrites matching target references while preserving CTE names, string literals, dollar-quoted strings, comments (including nested PostgreSQL block comments), and implicit aliases.
+
+### Explicit `post_publish_checks` Separation
+
+`post_publish_checks` is an explicit opt-in phase that executes strictly after candidate promotion against the live target table:
+
+- **No silent phase mixing**: Passing a `post_publish_check(...)` into `checks=` or a `pre_publish_check(...)` into `post_publish_checks=` raises `ValueError`. Attempting to override a check's phase via `pre_publish_check(..., phase='post_publish')` or vice versa also raises `ValueError`.
+- **Failure semantics after promotion**: A post-publish failure (`StagedCheckFailedError`), timeout (`StagedCheckTimeoutError`), or unexpected exception (wrapped in `StagedValidationError`) never rolls back the already-committed live target. Instead, the exception preserves `promoted=True`, attaches `publish_result` (also recorded on `op.last_staged_result`), and suppresses auto-outlets so downstream assets are not marked updated.
+
+### Attempt Isolation & Cleanup
+
+Each execution derives an `AttemptStagingIdentity` from `(dag_id, run_id, task_id, map_index, try_number)` combined with a fresh random nonce, hashed into a 16-character token:
+
+- **Bounded names**: PostgreSQL candidate tables use `_airsql_stg_<slug>_<token>` (slug capped at 28 characters, keeping the identifier at most 57 bytes, strictly `<= 63` bytes). Swap backups use `_airsql_bak_<12-hex>` (24 bytes, strictly `<= 63` bytes). BigQuery candidates use `_airsql_stg_<slug>_<token>` (slug capped at 48 characters) in `staging_dataset` or the target dataset.
+- **Guaranteed cleanup**: Candidate tables are cleaned up on success, check failure (`StagedCheckFailedError`), timeout (`StagedCheckTimeoutError`), stale approval (`StaleApprovalError`), or concurrent conflict (`ConcurrentSnapshotReplaceError`). Uncommitted PostgreSQL session-temp candidates are dropped automatically on rollback. Cleanup failures warn without masking the primary error, and all error messages, check results, and logs pass through secret redaction.
+
+### PostgreSQL Stable Relation Identity
+
+- **`'auto'`, `'in_place'`, and `method='reader_safe'`**: When the target exists (or `method='reader_safe'` / `method='truncate'`), AirSQL keeps the target's relation identity—preserving table OID, dependent views, foreign keys, grants, and indexes—by promoting inside a transaction under the advisory writer lock without imposing `ALTER TABLE RENAME` swaps. For `method='truncate'` (with `reader_safe=False`), it executes `TRUNCATE TABLE ... RESTART IDENTITY` followed by `INSERT ... SELECT`; otherwise it performs snapshot `DELETE` + `INSERT ... SELECT`. Concurrent writer contention with `writer_lock='fail_fast'` or target OID drift raises `ConcurrentSnapshotReplaceError`.
+- **Opt-in `publication_strategy='swap'`**: Available only for `Replace(truncate=False, reader_safe=False)` (rejected with `ValueError` for `reader_safe=True` or `truncate=True`). Swap materializes the candidate with the full new schema (`project_to_target=False`), verifies the target OID under lock, swaps via rename, and drops the backup table without `CASCADE` so dependent objects cannot be silently destroyed.
+
+### BigQuery Staged Replace
+
+- **Candidate materialization**: Materializes into an attempt-isolated BigQuery candidate table while preserving `partition_by`, `partition_type`, `cluster_by`, `location`, and `schema_fields`.
+- **Strict schema contract**: Evaluates `SchemaContract` with `allow_target_ddl=False`, rejecting additive columns (`SchemaContractError`) and incompatible diffs before touching the live target.
+- **Optimistic concurrency & atomic promotion**: Captures target `exists`, `etag`, `modified`, and `created` before validation and re-checks them right before promotion, raising `ConcurrentSnapshotReplaceError` on concurrent drift. Promotion uses an atomic `WRITE_TRUNCATE` copy job (`cl.copy_table`).
+- **Timeout cancellation**: Timed-out BigQuery check jobs are cancelled best-effort (`job.cancel()`) before raising `StagedCheckTimeoutError`.
+
+### Optional Approval Gate (`#86`)
+
+You can gate promotion on an `#86` `ApprovalToken` verified against the execution's `ExecutionPlanFingerprint` after `pre_publish` checks pass and before touching the live target:
+
+- Pass `approval_token` as an `ApprovalToken`, mapping, or callable resolver accepting either 1 argument (`plan`) or 2 arguments (`plan, context`).
+- Pass `approval_secret_key` as non-empty `bytes` when verifying HMAC-signed tokens.
+- Verification failures raise `StaleApprovalError` before promotion, clean up the candidate, and suppress auto-outlets.
+
+### Logical `Asset` Preservation & Zero-False-Update Guarantees
+
+- AirSQL emits the logical asset `airsql://database/<conn_id>/<fq_table>` and records write metrics strictly **after** validation and promotion succeed (and after `post_publish_checks` pass, if configured).
+- Attempt-isolated candidate relations are never emitted as Airflow assets.
+- On any failure, contract rejection, timeout, stale approval, concurrent conflict, or post-publish failure, auto-outlets remain suppressed so downstream asset-aware DAGs are never falsely triggered.
+
+### Fail-Closed Guards
+
+Staged validation fails closed on unsupported configurations:
+
+- `deferrable=True` raises `ValueError` with staged validation.
+- Cross-engine `sources=...` execution raises `ValueError` with staged validation.
+- Non-`Replace` write modes (`Append`, `Merge`, `DeleteInsert`, `FailIfExists`, `ExecuteDDL`) raise `ValueError`.
+- Unsupported dialects (such as Trino or DuckDB) raise `ValueError` (only `postgres` and `bigquery` are supported).
+- Combining `staged_validation=` with any individual staged keyword argument (`checks`, `post_publish_checks`, `publication_strategy`, `staging_schema`, `staging_dataset`, `validation_timeout`, `approval_token`, `approval_secret_key`) raises `ValueError`.
+- `publication_strategy='swap'` with `reader_safe=True` or `truncate=True` raises `ValueError`.
+- `dry_run=True` / `dry_run_flag=True` stays on the dry-run path without creating staging candidates or running staged checks.
+
 ## Replace vs Truncate
 
 | Operation | Behavior | Use Case |
@@ -233,6 +370,7 @@ The `replace` operation:
 
 ## Related Operations
 
+- [`@sql.check`](check.md) - Data quality checks (reusable inside staged replacements)
 - [`@sql.truncate`](truncate.md) - Truncate while preserving structure
 - [`@sql.query`](query.md) - Append mode with optional pre-truncate
 - [`@sql.append`](append.md) - Add to existing data

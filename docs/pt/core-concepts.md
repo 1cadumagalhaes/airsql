@@ -747,6 +747,50 @@ except SchemaContractError as exc:
     print(exc.diff.errors)
 ```
 
+## Validação em Staging Antes da Publicação
+
+Em operações de substituição (`SQLReplaceOperator`, `SQLToTableOperator` com `modes.Replace` e `@sql.replace`), você pode habilitar a validação em staging para materializar o novo snapshot em uma tabela candidata isolada por tentativa, executar portões de qualidade antes de tocar a tabela viva e promover somente se tudo passar.
+
+### Mapeamento Virtual-para-Físico
+
+Checks de pré-publicação que referenciam a tabela lógica de destino têm suas referências redirecionadas automaticamente para a tabela candidata antes da execução:
+
+- **Reescrita AST com `sqlglot` (primária):** quando `sqlglot` está disponível, `bind_check_sql_to_candidate` reescreve as referências via AST preservando aliases implícitos, usando `pg_temp` explícito para tabelas temporárias de sessão no PostgreSQL e sem forçar `'public'` quando o alvo não é qualificado ou pertence a outro schema.
+- **Fallback lexer *core-safe*:** quando `sqlglot` não está presente, um tokenizador consciente da sintaxe SQL reescreve referências em `FROM`/`JOIN` preservando CTEs (`WITH`), literais de string, *dollar-quoting* (`$$...$$` / `$tag$...$tag$`), comentários (`--`, `/* ... */`, `#` no BigQuery) e aliases implícitos.
+- **Variáveis e arquivos SQL:** em `render_staged_check_sql`, as variáveis `{{ table }}`, `{{ source_table }}`, `{{ candidate }}`, `{{ candidate_table }}`, `{{ target }}` e `{{ target_table }}` (além de variáveis `Table` em `File`, `sql_file` e `template_vars`) são vinculadas à candidata na fase `pre_publish` e ao destino vivo na fase `post_publish`.
+
+### Separação Explícita entre `pre_publish` e `post_publish_checks`
+
+- As fases `pre_publish` (`checks`) e `post_publish` (`post_publish_checks`, *opt-in*) são estritamente separadas; passar um check marcado com `post_publish_check` em `checks` ou `pre_publish_check` em `post_publish_checks` falha imediatamente com `ValueError`.
+- `post_publish_checks` executam somente após a promoção, diretamente sobre a tabela viva de destino.
+- Se um check pós-publicação falhar (`StagedCheckFailedError`), estourar o prazo (`StagedCheckTimeoutError`) ou levantar qualquer erro (`StagedValidationError`), a exceção preserva `promoted=True` e anexa o `publish_result` completo (também gravado em `op.last_staged_result`), mantendo auto-outlets suprimidos para não sinalizar sucesso a consumidores downstream.
+
+### Isolamento por Tentativa e Limpeza Garantida
+
+- Cada execução gera um `AttemptStagingIdentity` a partir de `(dag_id, run_id, task_id, map_index, try_number)` somado a um nonce aleatório, produzindo um token SHA-256 de 16 caracteres.
+- `build_candidate_table` nomeia a candidata como `_airsql_stg_<slug>_<token>`, respeitando o limite de `<= 63` bytes para identificadores no PostgreSQL (`_PG_SLUG_MAX = 28`).
+- A limpeza da tabela candidata ocorre em bloco `finally` tanto no sucesso quanto em erro, timeout, aprovação obsoleta ou conflito concorrente (com `cleanup_on_failure=True` por padrão), e todas as mensagens de erro, resultados serializados e logs de limpeza passam por `redact_secret_text` para redatar segredos.
+
+### Identidade Estável no PostgreSQL vs. Promoção Atômica no BigQuery
+
+| Aspecto | PostgreSQL | BigQuery |
+|---|---|---|
+| Estratégia padrão (`'auto'` / `'in_place'` / `reader_safe`) | Preserva OID, views dependentes, *foreign keys*, grants e índices com `DELETE`/`TRUNCATE` + `INSERT` transacional sob advisory lock; mutação concorrente ou mudança de OID lança `ConcurrentSnapshotReplaceError`. | Materializa a candidata em `staging_dataset` (ou no dataset de destino) preservando `partition_by`, `partition_type`, `cluster_by`, `location` e `schema_fields`. |
+| Estratégia `'swap'` (*opt-in*) | Permitida apenas para `Replace(truncate=False, reader_safe=False)` (rejeita `reader_safe=True` ou `truncate=True` com `ValueError`); materializa o schema completo (`project_to_target=False`) e descarta o backup via `DROP TABLE` sem `CASCADE`. | Não aplicável como swap de rename; o BigQuery utiliza `bigquery_atomic` por cópia. |
+| Contrato de schema e promoção | Valida o contrato antes de promover (com projeção alinhada no caminho `in_place`). | Avalia `SchemaContract` com `allow_target_ddl=False`, captura `exists`, `etag`, `modified` e `created` antes da validação, verifica conflitos na promoção (`ConcurrentSnapshotReplaceError`) e promove atomicamente por cópia com `WRITE_TRUNCATE`. |
+
+### Integração `#86` com `ApprovalToken` e `ExecutionPlanFingerprint`
+
+Quando `approval_token` (e opcionalmente `approval_secret_key`) é configurado, `verify_staged_approval` verifica a assinatura HMAC e a atualidade do token em relação ao `ExecutionPlanFingerprint` (`#86`) **após** a conclusão dos checks pré-publicação e **antes** de modificar o alvo ativo. Qualquer divergência de plano ou expiração levanta `StaleApprovalError` sem tocar na tabela de destino.
+
+### Contrato de `Asset` Lógico e Zero Falso Update
+
+O `Asset` lógico canônico (`airsql://database/<conn_id>/<fq_table>`) e as métricas de `outlet_events` obedecem à regra de zero falso update:
+
+- Tabelas candidatas de staging (`_airsql_stg_*`) **nunca** são emitidas como `Asset`s.
+- Auto-outlets são suprimidos antes de iniciar o staging e permanecem suprimidos em falhas de check, timeout, erro de contrato, aprovação obsoleta, conflito concorrente ou falha em `post_publish_checks`.
+- Apenas a conclusão integral com sucesso (materialização + `pre_publish` + aprovação + promoção + `post_publish_checks`) publica o evento do `Asset` lógico de destino.
+
 ## Arquivos e Templates
 
 O AirSQL usa objetos `File` para gerenciar arquivos SQL com suporte a templates Jinja.
