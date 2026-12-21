@@ -73,13 +73,7 @@ _FORBIDDEN_DDL_DML_RE = re.compile(
     re.IGNORECASE,
 )
 _SQLMESH_REF_RE = re.compile(r'(?:\bsqlmesh\s*\.|\bsqlmesh__)', re.IGNORECASE)
-_SQLMESH_MACRO_RE = re.compile(
-    r'@(def|each|if|with|resolve_template|generate_surrogate_key|star'
-    r'|this_model|gateway|runtime_stage|start_ds|end_ds|start_dt|end_dt'
-    r'|start_ts|end_ts|start_date|end_date|start_epoch|end_epoch'
-    r'|execution_ds|execution_dt|execution_ts|execution_epoch|var)\b',
-    re.IGNORECASE,
-)
+_SQLMESH_MACRO_RE = re.compile(r'(?<![A-Za-z0-9_])@[A-Za-z_][A-Za-z0-9_]*\b')
 _JINJA_EXPR_RE = re.compile(r'\{\{(.*?)\}\}', re.DOTALL)
 _DBT_MACRO_RE = re.compile(r'^(ref|source|config|var|this)\s*\(', re.IGNORECASE)
 _SIMPLE_IDENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')

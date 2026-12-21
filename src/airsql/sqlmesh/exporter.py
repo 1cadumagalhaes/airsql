@@ -10,6 +10,7 @@ import re
 import sys
 import uuid
 from collections.abc import Iterable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from importlib.metadata import PackageNotFoundError
@@ -316,6 +317,37 @@ def _select_models(
     return pairs, selected_names
 
 
+def _coerce_readonly_managed_relation(
+    entry: str | SQLMeshRelationRef,
+    opts: SQLMeshExportOptions,
+    ctx_meta: _ContextMetadata,
+) -> SQLMeshRelationRef:
+    if isinstance(entry, SQLMeshRelationRef):
+        if entry.access != 'read_only':
+            raise SQLMeshContractError(
+                f"Read-only managed relation '{entry.name}' must have access='read_only'."
+            )
+        return (
+            entry
+            if entry.ownership == 'sqlmesh_managed'
+            else replace(entry, ownership='sqlmesh_managed')
+        )
+    clean_name = str(entry).strip()
+    if not clean_name:
+        raise SQLMeshContractError(
+            'readonly_managed_relations entries must be non-empty strings.'
+        )
+    return SQLMeshRelationRef(
+        name=clean_name,
+        physical_name=clean_name,
+        ownership='sqlmesh_managed',
+        access='read_only',
+        gateway=ctx_meta.gateway,
+        dialect=ctx_meta.dialect,
+        managed_by_environment=opts.environment,
+    )
+
+
 def _build_readonly_managed_index(
     opts: SQLMeshExportOptions,
     ctx_meta: _ContextMetadata,
@@ -323,34 +355,26 @@ def _build_readonly_managed_index(
     by_key: dict[str, SQLMeshRelationRef] = {}
     relations_by_name: dict[str, SQLMeshRelationRef] = {}
     for entry in opts.readonly_managed_relations:
-        if isinstance(entry, SQLMeshRelationRef):
-            if entry.access != 'read_only':
-                raise SQLMeshContractError(
-                    f"Read-only managed relation '{entry.name}' must have access='read_only'."
-                )
-            rel = (
-                entry
-                if entry.ownership == 'sqlmesh_managed'
-                else replace(entry, ownership='sqlmesh_managed')
+        rel = _coerce_readonly_managed_relation(entry, opts, ctx_meta)
+        if rel.name in relations_by_name:
+            raise SQLMeshContractError(
+                f"Duplicate readonly_managed_relations entry for '{rel.name}'."
             )
-        else:
-            clean_name = str(entry).strip()
-            if not clean_name:
+        for alias in dict.fromkeys((
+            normalize_physical_table_name(rel.name),
+            normalize_physical_table_name(rel.physical_name),
+        )):
+            if not alias:
                 raise SQLMeshContractError(
-                    'readonly_managed_relations entries must be non-empty strings.'
+                    f"Read-only managed relation '{rel.name}' has an empty normalized alias."
                 )
-            rel = SQLMeshRelationRef(
-                name=clean_name,
-                physical_name=clean_name,
-                ownership='sqlmesh_managed',
-                access='read_only',
-                gateway=ctx_meta.gateway,
-                dialect=ctx_meta.dialect,
-                managed_by_environment=opts.environment,
-            )
+            if alias in by_key:
+                raise SQLMeshContractError(
+                    f"Conflicting readonly_managed_relations alias '{alias}' "
+                    f"between '{by_key[alias].name}' and '{rel.name}'."
+                )
+            by_key[alias] = rel
         relations_by_name[rel.name] = rel
-        by_key[normalize_physical_table_name(rel.name)] = rel
-        by_key[normalize_physical_table_name(rel.physical_name)] = rel
     return by_key, relations_by_name
 
 
@@ -520,17 +544,21 @@ def _partition_dependencies(
             relations_by_name.setdefault(managed_ref.name, managed_ref)
             continue
         sources.append(dep)
-        relations_by_name.setdefault(
-            dep,
-            SQLMeshRelationRef(
+        existing = relations_by_name.get(dep)
+        if existing is not None and existing.ownership != 'external_source':
+            raise SQLMeshContractError(
+                f"Dependency '{dep}' conflicts with existing relation "
+                f"ownership '{existing.ownership}'."
+            )
+        if existing is None:
+            relations_by_name[dep] = SQLMeshRelationRef(
                 name=dep,
                 physical_name=dep,
                 ownership='external_source',
                 access='read_only',
                 gateway=gateway,
                 dialect=dialect,
-            ),
-        )
+            )
     return tuple(internal_deps), tuple(dict.fromkeys(sources))
 
 
@@ -609,6 +637,51 @@ def _build_model_payload(
     return _ModelPayload(spec=spec, rendered_sql=rendered_sql)
 
 
+def _ensure_dir_tracked(directory: Path, created_dirs: list[Path]) -> None:
+    missing: list[Path] = []
+    current = directory
+    while not current.exists():
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    for path in reversed(missing):
+        try:
+            path.mkdir(exist_ok=False)
+        except FileExistsError:
+            if not path.is_dir():
+                raise
+        else:
+            created_dirs.append(path)
+
+
+def _cleanup_staged_files(
+    staged_files: Sequence[tuple[Path, Path]],
+    created_dirs: Sequence[Path],
+) -> None:
+    for tmp_path, _ in staged_files:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+    for dir_path in reversed(created_dirs):
+        with suppress(OSError):
+            dir_path.rmdir()
+
+
+def _stage_export_files(
+    write_items: Sequence[tuple[Path, str]],
+    created_dirs: list[Path],
+    staged_files: list[tuple[Path, Path]],
+) -> None:
+    for target_path, content in write_items:
+        _ensure_dir_tracked(target_path.parent, created_dirs)
+        tmp_path = target_path.with_name(
+            f'{target_path.name}.airsql-tmp-{uuid.uuid4().hex}'
+        )
+        staged_files.append((tmp_path, target_path))
+        tmp_path.write_text(content, encoding='utf-8')
+
+
 def _write_exported_files(
     artifact: SQLMeshContractArtifact,
     payloads: list[_ModelPayload],
@@ -637,13 +710,23 @@ def _write_exported_files(
             sql_targets.append((payload.spec.name, target_path, payload.rendered_sql))
 
     contract_text = artifact.to_json() + '\n'
-    resolved_output.mkdir(parents=True, exist_ok=True)
-    sql_paths: dict[str, Path] = {}
-    for model_name, target_path, sql_text in sql_targets:
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(sql_text, encoding='utf-8')
-        sql_paths[model_name] = target_path
-    resolved_contract.write_text(contract_text, encoding='utf-8')
+    write_items: list[tuple[Path, str]] = [
+        (target_path, sql_text) for _, target_path, sql_text in sql_targets
+    ]
+    write_items.append((resolved_contract, contract_text))
+
+    created_dirs: list[Path] = []
+    staged_files: list[tuple[Path, Path]] = []
+    try:
+        _ensure_dir_tracked(resolved_output, created_dirs)
+        _stage_export_files(write_items, created_dirs, staged_files)
+        for tmp_path, target_path in staged_files:
+            tmp_path.replace(target_path)
+    except BaseException:
+        _cleanup_staged_files(staged_files, created_dirs)
+        raise
+
+    sql_paths = {model_name: target_path for model_name, target_path, _ in sql_targets}
     return resolved_contract, sql_paths, sha256_text(contract_text)
 
 

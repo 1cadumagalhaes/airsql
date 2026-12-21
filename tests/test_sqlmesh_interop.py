@@ -39,6 +39,7 @@ from airsql.sqlmesh import (
     SQLMeshLoadOptions,
     SQLMeshModelOperator,
     SQLMeshOwnershipViolationError,
+    SQLMeshRelationRef,
     SQLMeshStaleArtifactError,
     SQLMeshUnsupportedFeatureError,
     build_sqlmesh_tasks,
@@ -49,6 +50,7 @@ from airsql.sqlmesh import (
     load_sqlmesh_contract,
     parse_sqlmesh_contract,
     sha256_text,
+    validate_rendered_sql_safety,
 )
 from airsql.sqlmesh.exporter import (
     SENTINEL_END_DS,
@@ -713,6 +715,47 @@ class TestGraphMappingAssetsAndSerialization:
         with pytest.raises(SQLMeshContractError, match='postgres_analytics'):
             build_sqlmesh_tasks(_FIXTURE_CONTRACT)
 
+    def test_multi_model_dag_none_outside_context_raises_contract_error(self) -> None:
+        with pytest.raises(SQLMeshContractError, match='active Airflow DAG'):
+            build_sqlmesh_tasks(
+                _FIXTURE_CONTRACT,
+                gateway_connections={'postgres_analytics': 'pg_analytics'},
+                dag=None,
+            )
+
+    def test_single_model_dag_none_outside_context_succeeds(self) -> None:
+        raw = _make_inline_contract_dict()
+        raw['models'] = [raw['models'][0]]
+        artifact = parse_sqlmesh_contract(raw)
+        graph = build_sqlmesh_tasks(
+            artifact,
+            gateway_connections={'postgres_analytics': 'pg_analytics'},
+            dag=None,
+        )
+        assert graph.task_order == ('analytics.stg_orders',)
+        assert not graph.tasks['analytics.stg_orders'].has_dag()
+
+    def test_multi_model_ambient_dag_context_succeeds_and_wires_dependencies(
+        self,
+    ) -> None:
+        with DAG(
+            dag_id='sqlmesh_ambient_dag_test',
+            start_date=datetime(2026, 1, 1, tzinfo=UTC),
+            schedule='@daily',
+        ):
+            graph = build_sqlmesh_tasks(
+                _FIXTURE_CONTRACT,
+                gateway_connections={'postgres_analytics': 'pg_analytics'},
+            )
+        stg = graph.tasks['analytics.stg_orders']
+        rev = graph.tasks['analytics.daily_customer_revenue']
+        assert graph.task_order == (
+            'analytics.stg_orders',
+            'analytics.daily_customer_revenue',
+        )
+        assert rev.upstream_task_ids == {stg.task_id}
+        assert stg.downstream_task_ids == {rev.task_id}
+
     def test_dag_serialization_roundtrip(self) -> None:
         with DAG(
             dag_id='sqlmesh_ser_test',
@@ -1341,6 +1384,42 @@ class TestUnsupportedFeatureMatrix:
                 artifact, gateway_connections={'postgres_analytics': 'pg_analytics'}
             )
 
+    @pytest.mark.parametrize(
+        'macro_sql',
+        [
+            'SELECT @my_custom_macro FROM raw.orders',
+            'SELECT @my_custom_macro(a, b) FROM raw.orders',
+            'SELECT * FROM raw.orders WHERE flag = @unknown',
+        ],
+        ids=['custom_macro', 'custom_macro_with_args', 'unknown_macro'],
+    )
+    def test_arbitrary_unrendered_sqlmesh_macros_fail_closed(
+        self, macro_sql: str
+    ) -> None:
+        with pytest.raises(SQLMeshUnsupportedFeatureError) as exc_info:
+            validate_rendered_sql_safety(macro_sql, model_name='analytics.stg_orders')
+        assert exc_info.value.feature_code == 'unsupported_macro'
+
+    @pytest.mark.parametrize(
+        'safe_sql',
+        [
+            "SELECT 'user@example.com' AS email FROM raw.orders",
+            'SELECT payload @> \'{"ok": true}\'::jsonb FROM raw.orders',
+            'SELECT payload <@ \'{"ok": true}\'::jsonb FROM raw.orders',
+            "SELECT search_vec @@ to_tsquery('paid') FROM raw.orders",
+        ],
+        ids=[
+            'email_literal',
+            'pg_contains_op',
+            'pg_contained_by_op',
+            'pg_textsearch_match_op',
+        ],
+    )
+    def test_email_literal_and_postgres_at_operators_pass_safety_check(
+        self, safe_sql: str
+    ) -> None:
+        validate_rendered_sql_safety(safe_sql, model_name='analytics.stg_orders')
+
 
 class TestLazyExporter:
     """Validate fake SQLMesh context export round-trip and fail-closed writes."""
@@ -1379,6 +1458,150 @@ class TestLazyExporter:
             'analytics.daily_customer_revenue',
         )
         assert 'analytics.customer_segments' in graph.managed_readonly_tables
+        assert list((tmp_path / 'out').rglob('*.airsql-tmp-*')) == []
+
+    @pytest.mark.parametrize(
+        'readonly_relations',
+        [
+            ('analytics.seg', 'ANALYTICS.SEG'),
+            (
+                SQLMeshRelationRef(
+                    name='analytics.seg_a',
+                    physical_name='analytics.seg',
+                    ownership='sqlmesh_managed',
+                    access='read_only',
+                    gateway='postgres_analytics',
+                    dialect='postgres',
+                ),
+                SQLMeshRelationRef(
+                    name='analytics.seg_b',
+                    physical_name='"ANALYTICS"."SEG"',
+                    ownership='sqlmesh_managed',
+                    access='read_only',
+                    gateway='postgres_analytics',
+                    dialect='postgres',
+                ),
+            ),
+        ],
+        ids=['duplicate_normalized_strings', 'colliding_relation_ref_physical_names'],
+    )
+    def test_export_rejects_duplicate_or_colliding_readonly_aliases(
+        self,
+        tmp_path: Path,
+        readonly_relations: tuple[str | SQLMeshRelationRef, ...],
+    ) -> None:
+        ctx = _build_fake_export_context()
+        out_dir = tmp_path / 'out'
+        with pytest.raises(SQLMeshContractError):
+            export_sqlmesh_context(
+                ctx,
+                out_dir,
+                options=SQLMeshExportOptions(
+                    airflow_conn_id='pg_analytics',
+                    readonly_managed_relations=readonly_relations,
+                    generated_at=_BASE_NOW,
+                ),
+            )
+        assert not out_dir.exists()
+
+    def test_export_atomic_staged_write_cleans_up_fresh_dir_on_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ctx = _build_fake_export_context()
+        out_dir = tmp_path / 'fresh_out'
+        real_write_text = Path.write_text
+        write_calls = 0
+
+        def _fail_second_write(
+            self: Path,
+            data: str,
+            encoding: str | None = None,
+            errors: str | None = None,
+            newline: str | None = None,
+        ) -> int:
+            nonlocal write_calls
+            write_calls += 1
+            if write_calls == 2:
+                raise OSError('disk full')
+            return real_write_text(
+                self, data, encoding=encoding, errors=errors, newline=newline
+            )
+
+        monkeypatch.setattr(Path, 'write_text', _fail_second_write)
+        with pytest.raises(OSError, match='disk full'):
+            export_sqlmesh_context(
+                ctx,
+                out_dir,
+                options=SQLMeshExportOptions(
+                    airflow_conn_id='pg_analytics',
+                    readonly_managed_relations=('analytics.customer_segments',),
+                    generated_at=_BASE_NOW,
+                ),
+            )
+        assert write_calls == 2
+        if out_dir.exists():
+            assert [p for p in out_dir.rglob('*') if p.is_file()] == []
+            assert list(out_dir.rglob('*.airsql-tmp-*')) == []
+
+    def test_export_atomic_staged_write_preserves_existing_files_on_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ctx = _build_fake_export_context()
+        out_dir = tmp_path / 'existing_out'
+        export_sqlmesh_context(
+            ctx,
+            out_dir,
+            options=SQLMeshExportOptions(
+                airflow_conn_id='pg_analytics',
+                readonly_managed_relations=('analytics.customer_segments',),
+                generated_at=_BASE_NOW,
+            ),
+        )
+        assert list(out_dir.rglob('*.airsql-tmp-*')) == []
+        before_files = {
+            p.relative_to(out_dir): p.read_bytes()
+            for p in out_dir.rglob('*')
+            if p.is_file()
+        }
+        assert before_files
+
+        real_write_text = Path.write_text
+        write_calls = 0
+
+        def _fail_second_write(
+            self: Path,
+            data: str,
+            encoding: str | None = None,
+            errors: str | None = None,
+            newline: str | None = None,
+        ) -> int:
+            nonlocal write_calls
+            write_calls += 1
+            if write_calls == 2:
+                raise OSError('disk full')
+            return real_write_text(
+                self, data, encoding=encoding, errors=errors, newline=newline
+            )
+
+        monkeypatch.setattr(Path, 'write_text', _fail_second_write)
+        with pytest.raises(OSError, match='disk full'):
+            export_sqlmesh_context(
+                ctx,
+                out_dir,
+                options=SQLMeshExportOptions(
+                    airflow_conn_id='pg_analytics',
+                    readonly_managed_relations=('analytics.customer_segments',),
+                    generated_at=_BASE_NOW + timedelta(minutes=5),
+                ),
+            )
+        assert write_calls == 2
+        assert list(out_dir.rglob('*.airsql-tmp-*')) == []
+        after_files = {
+            p.relative_to(out_dir): p.read_bytes()
+            for p in out_dir.rglob('*')
+            if p.is_file()
+        }
+        assert after_files == before_files
 
     @pytest.mark.parametrize(
         ('model_kwargs', 'error_cls'),
@@ -1446,6 +1669,9 @@ class TestExampleDAG:
     """Validate offline parse and serialization of examples/sqlmesh_compiled_models_dag.py."""
 
     def test_example_dag_offline_parse_wiring_assets_and_serialization(self) -> None:
+        sqlglot_before = any(
+            name == 'sqlglot' or name.startswith('sqlglot.') for name in sys.modules
+        )
         module = _load_example_dag_module()
         dag = module.dag
         assert isinstance(dag, DAG)
@@ -1470,8 +1696,10 @@ class TestExampleDAG:
         restored = DagSerialization.from_dict(serialized)
         assert restored.dag_id == 'sqlmesh_compiled_models_example'
         assert {task.task_id for task in restored.tasks} == {stg_id, rev_id}
-        for forbidden in ('sqlmesh', 'sqlglot'):
+        assert not any(
+            name == 'sqlmesh' or name.startswith('sqlmesh.') for name in sys.modules
+        )
+        if not sqlglot_before:
             assert not any(
-                name == forbidden or name.startswith(forbidden + '.')
-                for name in sys.modules
+                name == 'sqlglot' or name.startswith('sqlglot.') for name in sys.modules
             )

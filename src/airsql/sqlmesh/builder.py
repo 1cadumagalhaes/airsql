@@ -808,6 +808,12 @@ def build_sqlmesh_tasks(
         )
         tasks[model.name] = operator
         for upstream in dict.fromkeys(model.depends_on):
+            if not tasks[upstream].has_dag() or not operator.has_dag():
+                raise SQLMeshContractError(
+                    f"Cannot wire dependency '{upstream}' -> '{model.name}' without an "
+                    'active Airflow DAG. Pass dag=<DAG> or call build_sqlmesh_tasks inside '
+                    'a `with DAG(...):` context.'
+                )
             tasks[upstream] >> operator
             edges.append((upstream, model.name))
     return SQLMeshTaskGraph(
