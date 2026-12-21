@@ -57,6 +57,7 @@ TRACKED_PACKAGES: tuple[str, ...] = (
     'sqlglot',
     'duckdb',
     'datafusion',
+    'polars',
 )
 
 DOCUMENTED_INCOMPATIBILITIES: tuple[dict[str, str], ...] = (
@@ -176,6 +177,7 @@ PROFILES: tuple[str, ...] = (
     'trino',
     'duckdb',
     'datafusion',
+    'polars',
 )
 
 _CORE_REQUIRED: tuple[str, ...] = (
@@ -270,6 +272,15 @@ _PROFILE_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'openlineage_facets',
         ),
     ),
+    'polars': (
+        _CORE_REQUIRED,
+        (
+            'upstream_kwargs_postgres',
+            'upstream_kwargs_google',
+            'xcom_serde_dataframe',
+            'openlineage_facets',
+        ),
+    ),
 }
 
 _EXTRAS_MODULES: dict[str, str] = {
@@ -286,6 +297,7 @@ _EXTRAS_MODULES: dict[str, str] = {
     'trino_client': 'trino',
     'duckdb': 'duckdb',
     'datafusion': 'datafusion',
+    'polars': 'polars',
 }
 _ALL_EXTRAS_PRESENT: tuple[str, ...] = tuple(_EXTRAS_MODULES)
 _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -302,7 +314,14 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'google',
             'bigquery_client',
         ),
-        ('openlineage', 'trino', 'trino_client', 'duckdb', 'datafusion'),
+        (
+            'openlineage',
+            'trino',
+            'trino_client',
+            'duckdb',
+            'datafusion',
+            'polars',
+        ),
     ),
     'core': ((), _ALL_EXTRAS_PRESENT),
     'postgres': (
@@ -319,6 +338,7 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'trino_client',
             'duckdb',
             'datafusion',
+            'polars',
         ),
     ),
     'bigquery': (
@@ -332,6 +352,7 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'trino_client',
             'duckdb',
             'datafusion',
+            'polars',
         ),
     ),
     'dataframe': (
@@ -348,6 +369,7 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'trino_client',
             'duckdb',
             'datafusion',
+            'polars',
         ),
     ),
     'openlineage': (
@@ -365,6 +387,7 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'trino_client',
             'duckdb',
             'datafusion',
+            'polars',
         ),
     ),
     'analysis': (
@@ -382,6 +405,7 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'trino_client',
             'duckdb',
             'datafusion',
+            'polars',
         ),
     ),
     'trino': (
@@ -397,6 +421,7 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'sqlglot',
             'duckdb',
             'datafusion',
+            'polars',
         ),
     ),
     'duckdb': (
@@ -414,6 +439,7 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'trino',
             'trino_client',
             'datafusion',
+            'polars',
         ),
     ),
     'datafusion': (
@@ -430,6 +456,25 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'trino',
             'trino_client',
             'duckdb',
+            'polars',
+        ),
+    ),
+    'polars': (
+        ('polars',),
+        (
+            'psycopg',
+            'pandas',
+            'pyarrow',
+            'db_dtypes',
+            'postgres',
+            'google',
+            'bigquery_client',
+            'openlineage',
+            'sqlglot',
+            'trino',
+            'trino_client',
+            'duckdb',
+            'datafusion',
         ),
     ),
 }
@@ -2223,13 +2268,34 @@ def _check_openlineage_facets() -> str:
     return 'OperatorLineage + SchemaDatasetFacet emission validated'
 
 
+def _verify_missing_extra_error_contract(
+    *, package: str, extra: str, feature: str
+) -> None:
+    from airsql._extras import MissingExtraError  # noqa: PLC0415
+
+    error = MissingExtraError(package=package, extra=extra, feature=feature)
+    _assert_condition(
+        isinstance(error, ImportError)
+        and error.package == package
+        and error.extra == extra,
+        f'MissingExtraError attributes changed for {extra} extra',
+    )
+    for token in (
+        f'airsql[{extra}]',
+        f'uv add "airsql[{extra}]"',
+        f'pip install "airsql[{extra}]"',
+    ):
+        _assert_condition(
+            token in str(error), f'MissingExtraError guidance missing {token!r}'
+        )
+
+
 def _verify_extras_contract() -> None:
     from airsql._extras import (  # noqa: PLC0415
         CANONICAL_EXTRAS,
         CORE_DEPENDENCIES,
         EXTRA_ALIASES,
         OPTIONAL_EXTRAS,
-        MissingExtraError,
     )
 
     _assert_condition(
@@ -2243,6 +2309,7 @@ def _verify_extras_contract() -> None:
             'trino',
             'duckdb',
             'datafusion',
+            'polars',
         },
         f'CANONICAL_EXTRAS keys changed: {sorted(CANONICAL_EXTRAS)}',
     )
@@ -2268,6 +2335,10 @@ def _verify_extras_contract() -> None:
         f'datafusion floor changed: {CANONICAL_EXTRAS["datafusion"]}',
     )
     _assert_condition(
+        CANONICAL_EXTRAS['polars'] == ('polars>=1.26.0',),
+        f'polars floor changed: {CANONICAL_EXTRAS["polars"]}',
+    )
+    _assert_condition(
         EXTRA_ALIASES == {'google': 'bigquery', 'pandas': 'dataframe'},
         f'EXTRA_ALIASES changed: {EXTRA_ALIASES}',
     )
@@ -2284,6 +2355,7 @@ def _verify_extras_contract() -> None:
             'trino',
             'duckdb',
             'datafusion',
+            'polars',
             'all',
         },
         f'OPTIONAL_EXTRAS keys changed: {sorted(OPTIONAL_EXTRAS)}',
@@ -2299,101 +2371,30 @@ def _verify_extras_contract() -> None:
         any('common-sql' in req for req in CORE_DEPENDENCIES),
         f'CORE_DEPENDENCIES missing common-sql: {CORE_DEPENDENCIES}',
     )
-    error = MissingExtraError(
+    _verify_missing_extra_error_contract(
         package='pandas', extra='dataframe', feature='compatibility check'
     )
-    _assert_condition(
-        isinstance(error, ImportError)
-        and error.package == 'pandas'
-        and error.extra == 'dataframe',
-        'MissingExtraError attributes changed',
-    )
-    for token in (
-        'airsql[dataframe]',
-        'uv add "airsql[dataframe]"',
-        'pip install "airsql[dataframe]"',
-    ):
-        _assert_condition(
-            token in str(error), f'MissingExtraError guidance missing {token!r}'
-        )
-    analysis_error = MissingExtraError(
+    _verify_missing_extra_error_contract(
         package='sqlglot', extra='analysis', feature='SQL analysis'
     )
-    _assert_condition(
-        isinstance(analysis_error, ImportError)
-        and analysis_error.package == 'sqlglot'
-        and analysis_error.extra == 'analysis',
-        'MissingExtraError attributes changed for analysis extra',
-    )
-    for token in (
-        'airsql[analysis]',
-        'uv add "airsql[analysis]"',
-        'pip install "airsql[analysis]"',
-    ):
-        _assert_condition(
-            token in str(analysis_error),
-            f'MissingExtraError guidance missing {token!r}',
-        )
-    trino_error = MissingExtraError(
+    _verify_missing_extra_error_contract(
         package='apache-airflow-providers-trino',
         extra='trino',
         feature='Trino backend',
     )
-    _assert_condition(
-        isinstance(trino_error, ImportError)
-        and trino_error.package == 'apache-airflow-providers-trino'
-        and trino_error.extra == 'trino',
-        'MissingExtraError attributes changed for trino extra',
+    _verify_missing_extra_error_contract(
+        package='duckdb', extra='duckdb', feature='DuckDB backend'
     )
-    for token in (
-        'airsql[trino]',
-        'uv add "airsql[trino]"',
-        'pip install "airsql[trino]"',
-    ):
-        _assert_condition(
-            token in str(trino_error),
-            f'MissingExtraError guidance missing {token!r}',
-        )
-    duckdb_error = MissingExtraError(
-        package='duckdb',
-        extra='duckdb',
-        feature='DuckDB backend',
-    )
-    _assert_condition(
-        isinstance(duckdb_error, ImportError)
-        and duckdb_error.package == 'duckdb'
-        and duckdb_error.extra == 'duckdb',
-        'MissingExtraError attributes changed for duckdb extra',
-    )
-    for token in (
-        'airsql[duckdb]',
-        'uv add "airsql[duckdb]"',
-        'pip install "airsql[duckdb]"',
-    ):
-        _assert_condition(
-            token in str(duckdb_error),
-            f'MissingExtraError guidance missing {token!r}',
-        )
-    datafusion_error = MissingExtraError(
+    _verify_missing_extra_error_contract(
         package='datafusion',
         extra='datafusion',
         feature='File @sql.check DataFusion execution',
     )
-    _assert_condition(
-        isinstance(datafusion_error, ImportError)
-        and datafusion_error.package == 'datafusion'
-        and datafusion_error.extra == 'datafusion',
-        'MissingExtraError attributes changed for datafusion extra',
+    _verify_missing_extra_error_contract(
+        package='polars',
+        extra='polars',
+        feature='Polars DataFrame execution',
     )
-    for token in (
-        'airsql[datafusion]',
-        'uv add "airsql[datafusion]"',
-        'pip install "airsql[datafusion]"',
-    ):
-        _assert_condition(
-            token in str(datafusion_error),
-            f'MissingExtraError guidance missing {token!r}',
-        )
 
 
 def _verify_missing_extra_guidance(profile: str) -> None:
@@ -2586,6 +2587,45 @@ def _verify_absent_extra_entrypoints(profile: str) -> None:
                 'datafusion',
                 f'{profile}: SQLCheckOperator file check',
             )
+    if 'polars' in absent:
+        _verify_polars_absent_entrypoint(profile)
+
+
+def _verify_polars_absent_entrypoint(profile: str) -> None:
+    from airsql._dataframe import read_backend_dataframe  # noqa: PLC0415
+    from airsql.operators import SQLDataFrameOperator  # noqa: PLC0415
+
+    op = SQLDataFrameOperator(
+        task_id='compat_missing_polars',
+        sql='SELECT 1',
+        source_conn='pg',
+        df_type='polars',
+    )
+    _assert_condition(
+        op.df_type == 'polars' and 'polars' not in sys.modules,
+        f'{profile}: SQLDataFrameOperator(df_type="polars") imported polars',
+    )
+
+    class _StubPolarsBackend:
+        dialect = 'postgres'
+
+        def read_dataframe(
+            self,
+            sql: str,
+            *,
+            params: Mapping[str, Any] | None = None,
+            df_type: str = 'pandas',
+        ) -> object:
+            del sql, params, df_type
+            raise AssertionError('stub backend should not execute without polars')
+
+    _expect_missing_extra(
+        lambda: read_backend_dataframe(
+            _StubPolarsBackend(), 'SELECT 1', df_type='polars'
+        ),
+        'polars',
+        f'{profile}: read_backend_dataframe (polars)',
+    )
 
 
 def _assert_no_sqlglot_types(value: object) -> None:
@@ -2643,8 +2683,9 @@ def _verify_optional_engines_lazy_import() -> None:
         'import airsql.backends.trino, airsql.backends.duckdb\n'
         'import airsql.planner.trino_catalog, airsql.planner.local_duckdb\n'
         'import airsql._file_checks, airsql.checks, airsql.operators, airsql.decorators\n'
+        'import airsql._dataframe\n'
         # Airflow 3's providers_discovery loads get_provider_info while the hook and client modules stay lazy.
-        "for mod in ('trino', 'airflow.providers.trino.hooks', 'airflow.providers.trino.hooks.trino', 'duckdb', 'datafusion', 'airflow.providers.common.sql.datafusion', 'airflow.providers.common.sql.datafusion.engine'):\n"
+        "for mod in ('trino', 'airflow.providers.trino.hooks', 'airflow.providers.trino.hooks.trino', 'duckdb', 'datafusion', 'polars', 'airflow.providers.common.sql.datafusion', 'airflow.providers.common.sql.datafusion.engine'):\n"
         "    assert mod not in sys.modules, f'eagerly imported {mod}'\n"
         "sys.stdout.write('OPTIONAL_ENGINES_LAZY_OK')\n"
     )
@@ -3127,6 +3168,128 @@ def _verify_default_sqlglot_boundary() -> None:
         _verify_planner_smoke()
 
 
+def _verify_polars_smoke() -> None:
+    from decimal import Decimal  # noqa: PLC0415
+
+    from airsql import sql  # noqa: PLC0415
+    from airsql._dataframe import (  # noqa: PLC0415
+        guard_polars_xcom_handoff,
+        polars_from_rows,
+        read_backend_dataframe,
+    )
+    from airsql.operators import SQLDataFrameOperator  # noqa: PLC0415
+
+    lazy_script = (
+        'import sys, airsql, airsql._dataframe, airsql.operators, airsql.decorators\n'
+        "assert 'polars' not in sys.modules, 'polars imported eagerly'\n"
+        "sys.stdout.write('POLARS_LAZY_OK')\n"
+    )
+    lazy = subprocess.run(  # noqa: S603
+        [sys.executable, '-c', lazy_script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    _assert_condition(
+        lazy.returncode == 0 and 'POLARS_LAZY_OK' in lazy.stdout,
+        f'importing AirSQL modules eagerly loaded polars: {lazy.stderr[-1000:]}',
+    )
+
+    @sql.dataframe(source_conn='compat_pg', df_type='polars')
+    def _compat_polars_df() -> str:
+        return 'SELECT 1'
+
+    _assert_condition(callable(_compat_polars_df), 'polars decorator invalid')
+    op = SQLDataFrameOperator(
+        task_id='compat_polars_op',
+        sql='SELECT 1',
+        source_conn='compat_pg',
+        df_type='polars',
+    )
+    _assert_condition(op.df_type == 'polars', 'SQLDataFrameOperator.df_type mismatch')
+    try:
+        SQLDataFrameOperator(
+            task_id='compat_polars_bad',
+            sql='SELECT 1',
+            source_conn='compat_pg',
+            df_type='invalid',  # ty: ignore[invalid-argument-type]
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('SQLDataFrameOperator did not reject df_type="invalid"')
+
+    _verify_polars_rows_and_guards(
+        Decimal, polars_from_rows, read_backend_dataframe, guard_polars_xcom_handoff
+    )
+
+
+def _verify_polars_rows_and_guards(
+    decimal_cls: type,
+    polars_from_rows: Callable[..., Any],
+    read_backend_dataframe: Callable[..., Any],
+    guard_polars_xcom_handoff: Callable[..., None],
+) -> None:
+    import polars as pl  # noqa: PLC0415  # ty: ignore[import-not-found]
+
+    naive_dt = datetime(2026, 1, 2, 3, 4, 5)  # noqa: DTZ001
+    utc_dt = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    rows = [
+        (1, decimal_cls('12.34'), naive_dt, utc_dt),
+        (None, None, None, None),
+    ]
+    frame = polars_from_rows(
+        rows,
+        ['id', 'amount', 'naive_ts', 'utc_ts'],
+        feature='compatibility check',
+    )
+    _assert_condition(
+        isinstance(frame, pl.DataFrame) and frame.height == len(rows),
+        f'polars_from_rows returned unexpected frame: {frame!r}',
+    )
+    _assert_condition(
+        frame['id'].to_list() == [1, None]
+        and frame['amount'].to_list() == [decimal_cls('12.34'), None]
+        and frame['naive_ts'].to_list() == [naive_dt, None]
+        and frame['utc_ts'].to_list() == [utc_dt, None],
+        f'polars_from_rows lost null/decimal/datetime fidelity: {frame.to_dict(as_series=False)!r}',
+    )
+
+    class _LegacyBackend:
+        dialect = 'custom'
+
+        def read_dataframe(
+            self, sql: str, *, params: Mapping[str, Any] | None = None
+        ) -> object:
+            del sql, params
+            return None
+
+    try:
+        read_backend_dataframe(_LegacyBackend(), 'SELECT 1', df_type='polars')
+    except TypeError as exc:
+        _assert_condition(
+            'postgres, bigquery, trino, duckdb' in str(exc),
+            f'unsupported backend TypeError missing supported list: {exc}',
+        )
+    else:
+        raise AssertionError('read_backend_dataframe accepted backend without df_type')
+
+    guard_polars_xcom_handoff(frame, do_xcom_push=False, context={'ti': object()})
+    try:
+        guard_polars_xcom_handoff(frame, do_xcom_push=True, context={'ti': object()})
+    except TypeError as exc:
+        for token in ('polars', 'Parquet', 'do_xcom_push=False', "df_type='pandas'"):
+            _assert_condition(
+                token in str(exc),
+                f'guard_polars_xcom_handoff TypeError missing {token!r}: {exc}',
+            )
+    else:
+        raise AssertionError(
+            'guard_polars_xcom_handoff did not reject unsupported XCom push'
+        )
+
+
 def _check_optional_extras_boundaries(profile: str) -> str:
     _verify_extras_contract()
     _verify_missing_extra_guidance(profile)
@@ -3151,6 +3314,8 @@ def _check_optional_extras_boundaries(profile: str) -> str:
         'all',
     }:
         _verify_datafusion_smoke()
+    if 'polars' in present and profile in {'polars', 'minimum', 'current', 'all'}:
+        _verify_polars_smoke()
     return (
         f'{profile}: {len(present)} module(s) present, '
         f'{len(absent)} module(s) absent; extras contract valid'

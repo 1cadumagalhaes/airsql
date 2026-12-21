@@ -32,6 +32,12 @@ from airsql._assets import (
     suppress_auto_outlets,
     validate_asset_partition_key_spec,
 )
+from airsql._dataframe import (
+    DataFrameType,
+    guard_polars_xcom_handoff,
+    read_backend_dataframe,
+    validate_df_type,
+)
 from airsql._extras import require_module
 from airsql._file_checks import (
     FileCheckExecutionStats,
@@ -1057,6 +1063,7 @@ def _submit_or_defer_bq_read(
     operation: Literal['dataframe', 'records', 'scalar'],
     context: Mapping[str, Any],
     finalize_fn: Callable[[Any, 'BigQueryJobHandle', Any], Any],
+    df_type: DataFrameType = 'pandas',
 ) -> Any:  # noqa: ANN401
     if not op.source_conn:
         raise ValueError(f'source_conn is required for {type(op).__name__}.')
@@ -1076,7 +1083,12 @@ def _submit_or_defer_bq_read(
         params=op.query_params,
         location=op._effective_location(),
     )
-    handle, job = bk.submit_read_query(op.sql, operation=operation, options=opts)
+    if df_type == 'polars':
+        handle, job = bk.submit_read_query(
+            op.sql, operation=operation, options=opts, df_type=df_type
+        )
+    else:
+        handle, job = bk.submit_read_query(op.sql, operation=operation, options=opts)
     if handle.state == 'active':
         _defer_bq_job(
             op,
@@ -3774,11 +3786,41 @@ class SQLToTableOperator(BaseSQLOperator):
 
 
 class SQLDataFrameOperator(BaseSQLOperator):
-    """Operator executing SQL and returning a pandas DataFrame."""
+    """Operator executing SQL and returning a pandas or Polars DataFrame.
+
+    Args:
+        df_type: Target DataFrame engine (``'pandas'`` or ``'polars'``).
+            Selecting ``'polars'`` lazily requires the optional
+            ``airsql[polars]`` extra and is supported on ``postgres``,
+            ``bigquery``, ``trino``, and ``duckdb`` backends. When
+            ``do_xcom_push=True`` inside an Airflow task context, a fast
+            XCom/serde probe guards against unserializable Polars payloads.
+    """
 
     _operation_kind: ClassVar[OperationKind] = 'dataframe'
 
-    def execute(self, context: 'Context') -> 'pd.DataFrame':
+    def __init__(
+        self,
+        sql: 'str | File | Any | None' = None,  # noqa: ANN401
+        source_conn: str | None = None,
+        *,
+        df_type: DataFrameType = 'pandas',
+        source_table: Table | Sequence[Table] | None = None,
+        template_vars: dict[str, Any] | None = None,
+        dynamic_params: dict[str, Any] | None = None,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> None:
+        self.df_type: DataFrameType = validate_df_type(df_type)
+        super().__init__(
+            sql=sql,
+            source_conn=source_conn,
+            source_table=source_table,
+            template_vars=template_vars,
+            dynamic_params=dynamic_params,
+            **kwargs,
+        )
+
+    def execute(self, context: 'Context') -> Any:  # noqa: ANN401
         _resolve_exec_sql(self, context)
         if not self.source_conn:
             raise ValueError(f'source_conn is required for {self.__class__.__name__}.')
@@ -3790,12 +3832,34 @@ class SQLDataFrameOperator(BaseSQLOperator):
                     'deferrable=True is only supported for BigQuery connections '
                     f'(got {bk.dialect}).'
                 )
-            df = _submit_or_defer_bq_read(
-                self,
+            if self.df_type == 'polars':
+                df = _submit_or_defer_bq_read(
+                    self,
+                    bk,
+                    operation='dataframe',
+                    context=context,
+                    df_type='polars',
+                    finalize_fn=lambda b, h, j: b.finalize_read_dataframe(
+                        h, job=j, df_type='polars'
+                    ),
+                )
+            else:
+                df = _submit_or_defer_bq_read(
+                    self,
+                    bk,
+                    operation='dataframe',
+                    context=context,
+                    finalize_fn=lambda b, h, j: b.finalize_read_dataframe(h, job=j),
+                )
+        elif self.df_type == 'polars':
+            df = read_backend_dataframe(
                 bk,
-                operation='dataframe',
+                self.sql,
+                params=self.query_params,
+                df_type='polars',
                 context=context,
-                finalize_fn=lambda b, h, j: b.finalize_read_dataframe(h, job=j),
+                durable=self.durable,
+                is_bigquery=_is_bigquery_backend(bk),
             )
         elif _is_bigquery_backend(bk):
             df = cast('Any', bk).read_dataframe(
@@ -3806,9 +3870,14 @@ class SQLDataFrameOperator(BaseSQLOperator):
             )
         else:
             df = bk.read_dataframe(self.sql, params=self.query_params)
+        if self.df_type == 'polars':
+            guard_polars_xcom_handoff(
+                df, do_xcom_push=self.do_xcom_push, context=context
+            )
         dur = time.monotonic() - t0
+        fmt = 'polars' if self.df_type == 'polars' else 'dataframe'
         s = modes.OperationSummary(
-            'dataframe', len(df), duration_seconds=dur, format_used='dataframe'
+            'dataframe', len(df), duration_seconds=dur, format_used=fmt
         )
         self.log.info(s.to_log_summary())
         return df
@@ -3819,19 +3888,34 @@ class SQLDataFrameOperator(BaseSQLOperator):
         event: dict[str, Any] | None = None,
         *,
         deferred_state: dict[str, Any] | None = None,
-    ) -> 'pd.DataFrame':
+    ) -> Any:  # noqa: ANN401
         """Finalize a deferred BigQuery DataFrame read on a fresh worker."""
         t0 = time.monotonic()
-        df = _resolve_read_complete(
-            self,
-            context,
-            event,
-            deferred_state=deferred_state,
-            finalize_fn=lambda b, h, t: b.finalize_read_dataframe(h, timeout=t),
-        )
+        if self.df_type == 'polars':
+            df = _resolve_read_complete(
+                self,
+                context,
+                event,
+                deferred_state=deferred_state,
+                finalize_fn=lambda b, h, t: b.finalize_read_dataframe(
+                    h, timeout=t, df_type='polars'
+                ),
+            )
+            guard_polars_xcom_handoff(
+                df, do_xcom_push=self.do_xcom_push, context=context
+            )
+        else:
+            df = _resolve_read_complete(
+                self,
+                context,
+                event,
+                deferred_state=deferred_state,
+                finalize_fn=lambda b, h, t: b.finalize_read_dataframe(h, timeout=t),
+            )
         dur = time.monotonic() - t0
+        fmt = 'polars' if self.df_type == 'polars' else 'dataframe'
         s = modes.OperationSummary(
-            'dataframe', len(df), duration_seconds=dur, format_used='dataframe'
+            'dataframe', len(df), duration_seconds=dur, format_used=fmt
         )
         self.log.info(s.to_log_summary())
         return df

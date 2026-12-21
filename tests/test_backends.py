@@ -3379,3 +3379,37 @@ class TestLineageFacets:
             'airsql://bigquery/bq_conn',
             'proj.ds.dst',
         )
+
+
+class TestDataFrameEngineValidation:
+    """Verify default df_type='pandas' and invalid df_type rejection on backends."""
+
+    def test_backends_reject_invalid_df_type(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        _ = conn_registry
+        pg = PostgresBackend('postgres_conn')
+        bq = BigQueryBackend('bigquery_conn')
+        with pytest.raises(ValueError, match='Unsupported df_type'):
+            pg.read_dataframe('SELECT 1', df_type='spark')  # ty: ignore[no-matching-overload]
+        with pytest.raises(ValueError, match='Unsupported df_type'):
+            bq.read_dataframe('SELECT 1', df_type='spark')  # ty: ignore[no-matching-overload]
+
+    def test_postgres_default_read_dataframe_preserves_pandas(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        _ = conn_registry
+        pg_conn = FakePGConn(
+            query_handler=lambda sql_q, p: {
+                'description': [SimpleNamespace(name='id')],
+                'rows': [(1,)],
+            }
+        )
+        pg = PostgresBackend('postgres_conn')
+        monkeypatch.setattr(
+            pg, '_get_hook', lambda: FakePostgresHook(pg.conn_id, pg_conn)
+        )
+        frame = pg.read_dataframe('SELECT 1 AS id')
+        assert isinstance(frame, pd.DataFrame)
+        assert list(frame.columns) == ['id']
+        assert frame['id'].tolist() == [1]

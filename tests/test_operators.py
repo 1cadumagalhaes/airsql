@@ -1524,6 +1524,56 @@ class TestOperatorDefinitionWiring:
         assert with_both.definition.output == out
         assert with_both.definition.input_tables == ()
 
+    def test_dataframe_operator_df_type_default_polars_and_validation(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        _ = conn_registry
+        default_op = SQLDataFrameOperator(
+            task_id='df_default', sql='SELECT 1', source_conn='postgres_conn'
+        )
+        assert default_op.df_type == 'pandas'
+
+        polars_op = SQLDataFrameOperator(
+            task_id='df_polars',
+            sql='SELECT 1',
+            source_conn='postgres_conn',
+            df_type='polars',
+        )
+        assert polars_op.df_type == 'polars'
+
+        with pytest.raises(ValueError, match='Unsupported df_type'):
+            SQLDataFrameOperator(
+                task_id='df_bad',
+                sql='SELECT 1',
+                source_conn='postgres_conn',
+                df_type='spark',  # ty: ignore[invalid-argument-type]
+            )
+
+        calls: list[dict[str, object]] = []
+
+        class _ForwardBackend:
+            dialect = 'postgres'
+
+            def read_dataframe(self, sql, *, params=None, df_type='pandas'):
+                calls.append({'sql': sql, 'params': params, 'df_type': df_type})
+                return [(1,)]
+
+        def _fake_require_polars(*, feature: str) -> object:
+            del feature
+            return object()
+
+        monkeypatch.setattr(
+            polars_op, '_resolve_conn_backend', lambda _: _ForwardBackend()
+        )
+        monkeypatch.setattr(
+            'airsql.operators.guard_polars_xcom_handoff',
+            lambda *args, **kwargs: None,
+        )
+        monkeypatch.setattr('airsql._dataframe.require_polars', _fake_require_polars)
+        result = polars_op.execute({})
+        assert result == [(1,)]
+        assert calls == [{'sql': 'SELECT 1', 'params': None, 'df_type': 'polars'}]
+
     def test_direct_operator_sql_file_and_file_parity(self, tmp_path: Path) -> None:
         dst = Table(
             conn_id='postgres_conn', table_name='public.dst', db_type='postgres'

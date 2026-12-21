@@ -25,6 +25,7 @@ Dois conjuntos importam:
 | `apache-airflow-providers-trino` | `>= 6.4.0` | `6.4.0` | `7.0.1` |
 | `apache-airflow-providers-openlineage` | `>= 2.10.0` | `2.10.0` | `2.21.2` |
 | `pandas` | `>= 3.0.1` | `3.0.1` | `3.1.2` |
+| `polars` | `>= 1.26.0` | `1.26.0` | `2.2.0` |
 | `pyarrow` | `>= 23.0.1` | `23.0.1` | `26.0.1` |
 | `pydantic` | `>= 2.12.5` | `2.12.5` | `2.14.4` |
 | `minijinja` | `>= 3.1.0` | `3.1.0` | `3.1.0` |
@@ -52,8 +53,9 @@ O AirSQL separa as integrações de provedores, DataFrames e linhagem em extras.
 | `trino` | `apache-airflow-providers-trino>=6.4.0` | Instala `pandas` transitivamente sem `pyarrow`, enquanto PostgreSQL, Google/BigQuery, `pyarrow`, OpenLineage, `sqlglot`, `duckdb` e `datafusion` continuam ausentes; imports de hook e cliente `trino` permanecem lazy. |
 | `duckdb` | `duckdb>=1.4.4` | Zero dependências transitivas; PostgreSQL, Google/BigQuery, `pandas`/`pyarrow`, OpenLineage, `sqlglot`, Trino e `datafusion` continuam ausentes; imports permanecem lazy. |
 | `datafusion` | `datafusion>=50.0.0` | Instala `pyarrow` transitivamente sem `pandas`; PostgreSQL, Google/BigQuery, `pandas`, OpenLineage, `sqlglot`, Trino e `duckdb` continuam ausentes; imports permanecem lazy. |
-| `default` (período de compatibilidade do `airsql` sem extras na `0.20.x`) | Core + `postgres` + `bigquery` + `dataframe` | Omite `openlineage`, `analysis`, `trino`, `duckdb` e `datafusion`, então `build_openlineage_facets` retorna `None` e chamar `airsql.analysis`, backends/planejadores opcionais ausentes ou checks de arquivo DataFusion levanta `MissingExtraError`. |
-| `all` | União sem duplicatas de `postgres`, `bigquery`, `dataframe`, `openlineage`, `analysis`, `trino`, `duckdb` e `datafusion` | — |
+| `polars` | `polars>=1.26.0` | Zero dependências transitivas (`postgres`, `bigquery`, `pandas`, `pyarrow`, `openlineage`, `sqlglot`, `trino`, `duckdb` e `datafusion` continuam ausentes; imports permanecem lazy). |
+| `default` (período de compatibilidade do `airsql` sem extras na `0.20.x`) | Core + `postgres` + `bigquery` + `dataframe` | Omite `openlineage`, `analysis`, `trino`, `duckdb`, `datafusion` e `polars`, então `build_openlineage_facets` retorna `None` e chamar `airsql.analysis`, backends/planejadores opcionais ausentes, checks de arquivo DataFusion ou `df_type='polars'` levanta `MissingExtraError`. |
+| `all` | União sem duplicatas de `postgres`, `bigquery`, `dataframe`, `openlineage`, `analysis`, `trino`, `duckdb`, `datafusion` e `polars` | — |
 
 Veja os [Primeiros Passos](getting-started.md) para os comandos de instalação e o caminho de migração de `0.20.x` para `1.0.0`.
 
@@ -113,11 +115,11 @@ Para os detalhes de XCom com DataFrame — backends suportados, fidelidade do pa
 
 O workflow [`Compatibility Matrix`](https://github.com/1cadumagalhaes/airsql/blob/main/.github/workflows/compatibility.yml) roda a cada `push` na `main`, a cada `pull_request` para a `main`, semanalmente (`0 6 * * 1` UTC, segundas-feiras) e em `workflow_dispatch`. Ele usa `fail-fast: false` para que uma célula quebrada não esconda as outras.
 
-Ele constrói o wheel do AirSQL e o instala em um ambiente virtual limpo e isolado (`/tmp/compat-venv`), com **zero dependências de desenvolvimento**, em 14 células da matriz:
+Ele constrói o wheel do AirSQL e o instala em um ambiente virtual limpo e isolado (`/tmp/compat-venv`), com **zero dependências de desenvolvimento**, em 15 células da matriz:
 
 - `minimum-py312`, `minimum-py313` — pins exatos dos limites inferiores da tabela acima.
 - `current-all-py312`, `current-all-py313` — versões mais recentes resolvidas com o extra `[all]`.
-- `extra-core-py312`, `extra-postgres-py312`, `extra-bigquery-py312`, `extra-dataframe-py312`, `extra-openlineage-py312`, `extra-analysis-py312`, `extra-trino-py312`, `extra-duckdb-py312`, `extra-datafusion-py312`, `extra-default-py312` — uma célula por perfil de extras modulares.
+- `extra-core-py312`, `extra-postgres-py312`, `extra-bigquery-py312`, `extra-dataframe-py312`, `extra-openlineage-py312`, `extra-analysis-py312`, `extra-trino-py312`, `extra-duckdb-py312`, `extra-datafusion-py312`, `extra-polars-py312`, `extra-default-py312` — uma célula por perfil de extras modulares.
 
 O runner é o `scripts/check_compatibility.py` — autônomo, sem dependências de desenvolvimento — e verifica:
 
@@ -146,7 +148,7 @@ uv pip install --python /tmp/compat-venv/bin/python "${WHEEL}[all]" "apache-airf
 /tmp/compat-venv/bin/python scripts/check_compatibility.py --profile current --label local-current
 ```
 
-Troque o perfil (`minimum`, `current`, `all`, `core`, `postgres`, `bigquery`, `dataframe`, `openlineage`, `analysis`, `trino`, `duckdb`, `datafusion`, `default`) para exercitar outra célula.
+Troque o perfil (`minimum`, `current`, `all`, `core`, `postgres`, `bigquery`, `dataframe`, `openlineage`, `analysis`, `trino`, `duckdb`, `datafusion`, `polars`, `default`) para exercitar outra célula.
 
 ## Próximos Passos
 

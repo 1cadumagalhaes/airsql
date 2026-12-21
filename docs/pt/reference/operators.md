@@ -446,6 +446,8 @@ Quando `sources={...}` é informado em um `SQLToTableOperator` (por exemplo `SQL
       show_source: false
       members: false
 
+- **Suporte opcional a Polars (`df_type='polars'`):** `SQLDataFrameOperator` usa `df_type='pandas'` por padrão e exige de forma *lazy* o extra `airsql[polars]` (`polars>=1.26.0`) quando `df_type='polars'` é selecionado. Suportado em `postgres`, `bigquery` (incluindo execução síncrona, checkpoints duráveis e `deferrable=True` via `RowIterator.to_arrow()` → `polars.from_arrow()` nativo), `trino` e `duckdb`; backends não suportados levantam `TypeError`. Quando `do_xcom_push=True` dentro de um contexto de task do Airflow, `guard_polars_xcom_handoff` falha rápido com um `TypeError` acionável se a pilha ativa de XCom/serde não conseguir serializar e desserializar `polars.DataFrame`. Veja [Retornar DataFrame](../usage/query/dataframe.md) para o comportamento de cada backend e o handoff por referência de arquivo Parquet.
+
 ## SQLReplaceOperator
 
 ::: airsql.operators.SQLReplaceOperator

@@ -1,10 +1,10 @@
 ---
-description: "@sql.dataframe runs a query and hands a pandas DataFrame to the next task in the DAG."
+description: "@sql.dataframe runs a query and hands a pandas DataFrame (or opt-in Polars DataFrame) to the next task or consumer."
 ---
 
 # Return DataFrame
 
-The `@sql.dataframe` decorator and `SQLDataFrameOperator` execute SQL queries and return the results as a pandas DataFrame.
+The `@sql.dataframe` decorator and `SQLDataFrameOperator` execute SQL queries and return the results as a pandas DataFrame by default, with opt-in Polars support (`df_type='polars'` via `airsql[polars]`).
 
 ## Operator Usage
 
@@ -30,6 +30,7 @@ The decorator and direct operator share the same logical definition (`op.definit
 | `sql` | `str \| File` | No | SQL query to execute or `File` reference read lazily at runtime (required unless `sql_file` is provided) |
 | `sql_file` | `str \| Path` | No | Path to a SQL file read lazily at runtime (alternative to `sql`) |
 | `source_conn` | `str` | Yes | Connection ID for the source database |
+| `df_type` | `Literal['pandas', 'polars']` | No | Target DataFrame engine (default `'pandas'`). Selecting `'polars'` lazily requires `airsql[polars]` |
 | `location` | `str` | No | BigQuery job location (resolved: `location` → matching input `Table.location` → connection `extra.location` → `'us-central1'`) |
 | `query_params` | `Mapping[str, Any]` | No | Bind parameters passed to the query |
 | `dynamic_params` | `dict` | No | Parameters for dynamic task mapping |
@@ -56,6 +57,7 @@ Calling the decorated function returns an Airflow `XComArg` wrapping a `SQLDataF
 |-----------|------|----------|-------------|
 | `source_conn` | `str` | No | Connection ID for simple queries |
 | `sql_file` | `str` | No | Path to SQL file read lazily at runtime |
+| `df_type` | `Literal['pandas', 'polars']` | No | Target DataFrame engine (default `'pandas'`, keyword-only). Selecting `'polars'` lazily requires `airsql[polars]` |
 | `location` | `str` | No | BigQuery job location (resolved: `location` → matching input `Table.location` → connection `extra.location` → `'us-central1'`) |
 | `query_params` | `Mapping[str, Any]` | No | Bind parameters passed to the query |
 | `**template_vars` | `Any` | No | Variables passed to Jinja template |
@@ -168,7 +170,99 @@ result = compare_databases(
 
 ## Returns
 
-`@sql.dataframe` returns an Airflow `XComArg` wrapping `SQLDataFrameOperator`, which produces a `pandas.DataFrame` containing the query results at runtime.
+`@sql.dataframe` returns an Airflow `XComArg` wrapping `SQLDataFrameOperator`, which produces a `pandas.DataFrame` by default or a `polars.DataFrame` when `df_type='polars'` at runtime.
+
+## Optional Polars Support (`df_type='polars'`)
+
+AirSQL keeps `pandas` as the default DataFrame engine and provides strictly optional Polars support (`polars>=1.26.0`). There are zero eager top-level `polars` imports:
+
+```bash
+uv add "airsql[polars]"
+# or: pip install "airsql[polars]"
+```
+
+- Passing `df_type='polars'` when `polars` is not installed raises `MissingExtraError` naming `airsql[polars]`.
+- Passing any `df_type` other than `'pandas'` or `'polars'` raises `ValueError`.
+
+### Operator and Decorator Examples
+
+```python
+from airsql import sql
+from airsql.operators import SQLDataFrameOperator
+
+# Direct operator usage (in-process consumption without XCom push)
+df_task = SQLDataFrameOperator(
+    task_id='get_active_users_polars',
+    sql='SELECT id, email FROM users WHERE active = true',
+    source_conn='postgres_conn',
+    df_type='polars',
+    do_xcom_push=False,
+)
+pl_df = df_task.execute(context)
+
+
+# TaskFlow decorator usage (requires a Polars-capable XCom backend if pushed to XCom)
+@sql.dataframe(source_conn='postgres_conn', df_type='polars')
+def get_active_users_polars():
+    return 'SELECT id, email FROM users WHERE active = true'
+```
+
+### Supported Backends & Hooks
+
+| Backend | Execution & Hook Path | Notes |
+|---------|-----------------------|-------|
+| `postgres` (`PostgresBackend`) | Common SQL `PostgresHook.get_df(..., df_type='polars')` (`DbApiHook.get_df`, compatible with `apache-airflow-providers-common-sql>=1.31.0`) for unparameterized standalone queries; direct `psycopg` cursor → `polars.DataFrame` when `query_params`, `backend.session()`, `lock_timeout`, or `statement_timeout` are active | Zero hidden pandas conversion |
+| `bigquery` (`BigQueryBackend`) | Native `google-cloud-bigquery` `RowIterator.to_arrow()` → `polars.from_arrow()` | Supports sync, durable checkpoints, and `deferrable=True`; avoids `BigQueryHook._get_polars_df`'s hidden `pandas_gbq` → `pl.from_pandas` conversion; requires `pyarrow` (already installed by `airsql[bigquery]`) |
+| `trino` (`TrinoBackend`) | Common SQL `TrinoHook.get_df(..., df_type='polars')` with native cursor-to-Polars fallback | Zero hidden pandas conversion |
+| `duckdb` (`DuckDBBackend`) | Bounded streaming `read_arrow()` → `polars.from_arrow()` when `pyarrow` is installed, or bounded cursor-to-Polars fallback when `pyarrow` is absent | Zero hidden pandas conversion; preserves `DuckDBExecutionPolicy` limits and spill cleanup |
+| Unsupported / custom backends | Any backend whose `read_dataframe` lacks an explicit `df_type` parameter | Raises an actionable `TypeError` listing supported backends (`postgres`, `bigquery`, `trino`, `duckdb`) |
+
+### Polars TaskFlow XCom Handoff & Parquet File References
+
+Empirical verification on Apache Airflow `3.3.1`–`3.4.1` confirms that Airflow's built-in `airflow.sdk.serde` does not include a Polars serializer: `polars.DataFrame.serialize()` returns raw Arrow IPC `bytes`, which fails JSON encoding in `BaseXCom` / `XComObjectStorageBackend` and is rejected by `allowed_deserialization_classes`.
+
+AirSQL does **not** mutate private Airflow serde registries or global deserialization allowlists. Instead, when `df_type='polars'` and `do_xcom_push=True` inside an Airflow task context (`ti` / `task_instance` present in `context`), `SQLDataFrameOperator` runs a fast runtime serialization check (`guard_polars_xcom_handoff`) and raises an actionable `TypeError` before Airflow crashes with an opaque `SetXCom` / `bytes` serialization error.
+
+Choose one of the three supported patterns:
+
+1. **In-process / non-XCom consumption:** set `do_xcom_push=False` when the task consumes the `polars.DataFrame` in-process, or invoke `op.execute(context)` directly.
+2. **Parquet file references (recommended for cross-task Polars pipelines):** stream SQL results to Parquet with [`@sql.export`](extract-and-load.md#file-based-pipelines-sqlexport-and-sqlload), pass the compact JSON-native reference dict over XCom, and read or lazily scan the Parquet file(s) in a downstream `@task`:
+
+    ```python
+    import polars as pl
+    from airflow.sdk import ObjectStoragePath, dag, task
+    from airsql import sql
+
+
+    @dag(schedule='@daily')
+    def polars_parquet_pipeline():
+        @sql.export(
+            path=ObjectStoragePath('file:///var/data/staging/users_{{ ds }}.parquet'),
+            source_conn='postgres_conn',
+        )
+        def export_users():
+            return "SELECT id, region, active FROM users WHERE created_at >= '{{ ds }}'"
+
+        @task
+        def summarize_users(export_ref: dict):
+            # Works for both single-file exports and sharded glob paths ('*').
+            lf = pl.scan_parquet(export_ref['path'])
+            return lf.filter(pl.col('active')).group_by('region').len().collect().to_dicts()
+
+        summarize_users(export_users())
+    ```
+
+    For remote object storage (`s3://`, `gs://`, `abfs://`), configure storage credentials for Polars or resolve the `ObjectStoragePath` via Airflow's `storage_conn_id` before reading.
+
+3. **Default `df_type='pandas'` or a custom Polars XCom backend:** use the default `df_type='pandas'` (natively supported by Airflow `>= 3.3.1` XCom serde) or configure a custom Polars-capable XCom backend / Airflow serializer plugin (automatically allowed by AirSQL's runtime probe).
+
+#### When to Use Parquet File References Instead of In-Memory DataFrames / XCom
+
+Use `@sql.export` with Parquet file references instead of returning in-memory DataFrames over XCom whenever:
+
+- Results are larger than small lookup tables or summary frames (for example, multi-MB datasets or hundreds of thousands of rows).
+- Downstream Polars tasks span separate Airflow task boundaries and run in different worker processes.
+- You want `polars.scan_parquet` predicate and projection pushdown instead of loading every column and row into worker RAM.
 
 ## XCom Serialization & Compatibility
 
