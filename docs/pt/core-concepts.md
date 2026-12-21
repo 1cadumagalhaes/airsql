@@ -781,7 +781,7 @@ Checks de pré-publicação que referenciam a tabela lógica de destino têm sua
 
 ### Integração `#86` com `ApprovalToken` e `ExecutionPlanFingerprint`
 
-Quando `approval_token` (e opcionalmente `approval_secret_key`) é configurado, `verify_staged_approval` verifica a assinatura HMAC e a atualidade do token em relação ao `ExecutionPlanFingerprint` (`#86`) **após** a conclusão dos checks pré-publicação e **antes** de modificar o alvo ativo. Qualquer divergência de plano ou expiração levanta `StaleApprovalError` sem tocar na tabela de destino.
+Quando `approval_token` é configurado, `verify_staged_approval` verifica a integridade do token (checksum sem chave por padrão, ou assinatura HMAC-SHA256 opcional quando `approval_secret_key` é fornecido), a validade/vínculo de execução e a correspondência com o `ExecutionPlanFingerprint` (`#86`) **após** a conclusão dos checks pré-publicação e **antes** de modificar o alvo ativo. Qualquer falha de verificação, divergência de plano ou expiração levanta `StaleApprovalError` sem tocar na tabela de destino.
 
 ### Contrato de `Asset` Lógico e Zero Falso Update
 
