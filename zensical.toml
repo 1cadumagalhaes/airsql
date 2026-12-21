@@ -22,6 +22,9 @@ nav = [
     { "Getting Started" = "getting-started.md" },
     { "Core Concepts" = "core-concepts.md" },
     { "Compatibility Matrix" = "compatibility.md" },
+    { "Architecture" = [
+      { "Local Execution Engines" = "architecture/local-engines.md" }
+    ]},
     { "Release Notes" = "changelog.md" }
   ]},
   { Usage = [
@@ -205,6 +208,9 @@ markdown_description = "AirSQL is a decorator-based SQL execution and transfer f
   { "getting-started.md" = "Install airsql for Airflow 3, define Table, and run a first @sql.dataframe DAG" },
   { "core-concepts.md" = "Table metadata, Airflow conn_id resolution, dynamic_params, and execution model" },
   { "compatibility.md" = "Supported Python, Apache Airflow, Task SDK, provider, pandas, and modular extra compatibility matrix and documented incompatibilities" },
+]
+"Architecture" = [
+  { "architecture/local-engines.md" = "Evidence-based DuckDB 2.0.1 vs DataFusion 56.0.0 local execution engine comparison, security isolation, spill behavior, and planner policy rules (#87, #64, #49)" },
 ]
 "Offline CLI" = [
   { "usage/cli.md" = "Offline CI CLI for validating SQL, explaining cross-engine plans, and inspecting column lineage without running a DAG" },
