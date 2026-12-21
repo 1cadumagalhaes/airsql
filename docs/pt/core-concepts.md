@@ -791,6 +791,117 @@ O `Asset` lógico canônico (`airsql://database/<conn_id>/<fq_table>`) e as mét
 - Auto-outlets são suprimidos antes de iniciar o staging e permanecem suprimidos em falhas de check, timeout, erro de contrato, aprovação obsoleta, conflito concorrente ou falha em `post_publish_checks`.
 - Apenas a conclusão integral com sucesso (materialização + `pre_publish` + aprovação + promoção + `post_publish_checks`) publica o evento do `Asset` lógico de destino.
 
+## Cursores Incrementais Duráveis e Lookback
+
+O AirSQL oferece cursores incrementais duráveis com *fencing* em `airsql.cursors` ao lado de helpers de predicados *stateless* em `lookback_where` (`airsql.transfers`). Ambos integram-se diretamente ao `SQLToTableOperator` e aos 8 decorators de escrita `@sql.*` sem adicionar nenhum decorator novo (o inventário de `@sql.*` permanece em **17**).
+
+### 1. Regra *Stateless-First*
+
+Prefira `lookback_where` baseado em intervalos sem estado sempre que os dados de origem estiverem alinhados aos intervalos do Airflow e não houver necessidade de manter estado de watermark entre execuções:
+
+```python
+from airsql.transfers import lookback_where
+
+where_sql = lookback_where(
+    'updated_at',
+    start_date='{{ data_interval_start }}',
+    end_date='{{ data_interval_end }}',
+    dialect='postgres',
+)
+# Ou janela deslizante: lookback_where('event_date', lookback_days=3, dialect='bigquery')
+```
+
+Use `CursorSpec` / `IncrementalCursor` duráveis somente quando as execuções precisarem lembrar o último watermark confirmado entre execuções (por exemplo, IDs monotonicamente crescentes, cadências de chegada irregulares, critérios compostos de desempate ou tabelas *append-only* sem intervalos de agendamento confiáveis).
+
+!!! note "Por que XCom e `task_state_store` não são cursores incrementais compartilhados"
+    Os XComs do Airflow e o `task_state_store` do Airflow 3 (`airsql._recovery.TaskStateCheckpointStore`) têm escopo restrito a uma única instância de task / `DagRun` `(dag_id, run_id, task_id, map_index)` para repasse intra-execução e recuperação de jobs externos. Nenhum dos dois fornece um watermark compartilhado entre `DagRun`s sequenciais, com escopo de proprietário e proteção monotônica por *fencing*.
+
+### 2. Propriedade Explícita e Contrato de Schema
+
+- **`CursorOwnership` e `CursorSpec`:** todo `CursorSpec(name=..., column=..., owner=...)` vincula o cursor a um proprietário explícito (`str` ou `CursorOwnership(dag_id=..., task_id=..., target=..., owner_id=...)`, também construído via `CursorOwnership.for_task(...)` ou `CursorOwnership.from_context(...)`). `CursorOwnership.canonical()` gera uma string JSON canônica determinística (`json.dumps(..., sort_keys=True, separators=(',', ':'))`) para que DAGs, tasks ou destinos distintos não compartilhem nem sobrescrevam um cursor silenciosamente; divergências de propriedade levantam `CursorOwnershipError`.
+- **Contrato de tipo de valor (`value_type`):** cursores suportam `'timestamp'` (normalizado para strings ISO-8601 em UTC), `'date'` (`YYYY-MM-DD`), `'int'` (inteiros não booleanos) e `'string'` (strings seguras não vazias; `lookback` e `max_lateness` não são suportados para `'string'`).
+- **Inicialização (`initial_value`):** quando ainda não existe valor persistido, `initial_value` define um limite inferior inclusivo (`>=`) na primeira execução.
+- **Rejeição de drift de schema:** registros persistidos `CursorRecord` armazenam `(column, value_type)`. Qualquer incompatibilidade em relação ao `CursorSpec` levanta `CursorConfigurationError` em vez de ler ou avançar sob um schema incompatível.
+
+### 3. Sobreposição de Lookback, Tratamento de Empates e Políticas de Chegada Tardia
+
+| Política / Campo | Comportamento |
+|------------------|---------------|
+| **`lookback`** | Sobreposição opcional subtraída do watermark armazenado (`timedelta` para `'timestamp'`, `timedelta` não negativo de dias inteiros ou `int` em dias para `'date'`, `int` não negativo para `'int'`). Limites inferiores são fixados no mínimo em `initial_value`, e watermarks persistidos avançam monotonicamente sem regredir. |
+| **`tie_policy='inclusive'`** | Padrão (`>=`). Relê empates na fronteira com segurança quando combinado a modos idempotentes (`Merge`, `DeleteInsert` ou `Replace`). (Combinar `lookback` não nulo ou `'inclusive'` com `Append` registra um aviso.) |
+| **`tie_policy='strict'`** | Usa `>` estrito em `column`. Rejeita `lookback` diferente de zero com `CursorConfigurationError`. |
+| **`tie_policy='composite'`** | Exige `tie_column` (distinta de `column`) e emite `(col > v OR (col = v AND tie_col > tv))` para PostgreSQL e BigQuery. Aplicada **somente** a execuções progressivas em regime contínuo quando `previous_tie_value` está presente — nunca vaza para janelas `is_backfill`, `lookback_applied`, `is_initial` ou `is_duplicate_retry`. |
+| **`late_arrival_policy` + `max_lateness`** | Avalia `observation.min_value` contra `current_value - max_lateness` (com `max_lateness` usando `lookback` por padrão): `'reprocess_window'` (padrão) e `'warn'` registram um aviso; `'ignore'` é silenciosa; `'fail'` aborta o lease sem avançar e levanta `LateArrivalError`. |
+| **`advance_on_empty`** | O padrão é `False`, mantendo o watermark armazenado e `last_run_id`/`last_window_*` inalterados quando uma execução carrega 0 linhas ou não observa `max_value`. Definir `advance_on_empty=True` avança para `window.upper_bound` apenas quando um `upper_bound` explícito é informado. |
+
+### 4. Avanço Somente Após Publicação Confirmada, Proteção Contra Concorrência e Fencing CAS
+
+- **Somente após publicação confirmada:** cursores progressivos avançam **apenas** após o sucesso da escrita (ou após `execute_complete()` finalizar um job BigQuery deferrable). Cursores nunca avançam em `dry_run=True`, falhas de escrita, falhas de validação em staging (inclusive em `post_publish_checks`) ou `AirflowSkipException` — em vez disso, leases ativos são abortados de forma limpa.
+- **Leases e tokens de fencing:** `CursorManager.begin_run()` adquire um `CursorLease` com prazo limitado (`lease_ttl`, padrão de 1 hora) e incrementa tanto `version` quanto um `fencing_token` monotônico. Execuções concorrentes enquanto um lease não expirado estiver retido levantam `CursorConcurrencyError`; divergências de versão ou *fencing* em *compare-and-swap* (CAS) levantam `CursorConflictError` (impedindo que escritores zumbis confirmem após perda de lease ou reset). Um retry do **mesmo** `run_id` e proprietário com `try_number` maior pode retomar o lease da tentativa anterior após uma queda de worker.
+- **Stores (`CursorStore`):** `InMemoryCursorStore` oferece um store em memória *thread-safe* para testes e execuções em processo único. `AirflowVariableCursorStore` persiste registros JSON canônicos em Airflow Variables usando um lock local de processo e verificação de leitura após escrita (*read-after-write*). Como o RPC de `Variable` do Airflow 3 Task SDK não expõe *compare-and-swap* atômico no servidor entre processos de worker independentes, `AirflowVariableCursorStore` fornece **CAS *best-effort***; configure `max_active_runs=1` na DAG ou forneça um `CursorStore` respaldado por banco de dados quando linearizabilidade distribuída entre múltiplos escritores for exigida.
+- **Políticas de retry duplicado (`duplicate_retry_policy`):** quando `record.last_run_id` corresponde ao `run_id` de entrada: `'replay_window'` (padrão) adquire um lease e reprocessa `last_window_lower..last_window_upper`; `'noop'` ignora a escrita duplicada, suprime auto-outlets do AirSQL e conclui sem avançar; `'fail'` levanta `DuplicateCursorRunError`.
+
+```python
+from datetime import timedelta
+
+from airflow.sdk import DAG
+
+from airsql import Table, sql
+from airsql.cursors import CursorOwnership, CursorSpec, IncrementalCursor
+
+orders_spec = CursorSpec(
+    name='orders_pg_to_bq',
+    column='updated_at',
+    owner=CursorOwnership.for_task(
+        dag_id='orders_sync',
+        task_id='merge_orders',
+        target='analytics.orders',
+    ),
+    value_type='timestamp',
+    initial_value='2026-01-01T00:00:00Z',
+    lookback=timedelta(minutes=15),
+    tie_policy='composite',
+    tie_column='order_id',
+)
+
+orders_cursor = IncrementalCursor(
+    spec=orders_spec,
+    upper_bound='{{ data_interval_end }}',
+)
+
+
+@sql.merge(
+    output_table=Table(conn_id='postgres_conn', table_name='analytics.orders'),
+    conflict_columns=['order_id'],
+    source_conn='postgres_conn',
+    cursor=orders_cursor,
+)
+def merge_orders():
+    return """
+    SELECT order_id, updated_at, total_amount
+    FROM raw.orders
+    WHERE {{ cursor_where }}
+    """
+```
+
+### 5. Backfills Isolados e Reset Explícito
+
+- **Isolamento de backfill (`BackfillRange` e `detect_backfill_range`):** passar `IncrementalCursor(..., backfill=BackfillRange(...))` ou executar um backfill do Airflow (`run_type == 'backfill'` ou `run_id` começando com `'backfill__'` quando `detect_airflow_backfill=True`) resolve uma `CursorWindow(is_backfill=True)` isolada sem adquirir lease progressivo (`fencing_token=0`), sem conflitar com execuções progressivas ativas e sem modificar o watermark progressivo armazenado. `detect_backfill_range()` falha de forma fechada com `CursorConfigurationError` se `data_interval_start` ou `data_interval_end` estiver ausente ou se `value_type` for `'int'` ou `'string'` (passe um `BackfillRange` explícito nesses casos).
+- **Reset explícito (`reset_cursor` / `CursorManager.reset`):** retroceder ou limpar um cursor exige um `reason` não vazio, verifica a propriedade e garante que nenhum lease não expirado esteja ativo (a menos que `force=True`), limpa `last_run_id` / `last_window_*` / `active_lease`, incrementa `reset_count` e eleva tanto `version` quanto `fencing_token` para *fencing* anti-ABA contra zumbis.
+
+### 6. Guia de Recuperação para Destinos Não Atômicos
+
+Como escritas no warehouse e confirmações no `CursorStore` vivem em sistemas separados sem commit em duas fases (2PC), duas janelas de falha podem ocorrer:
+
+1. **Queda antes do commit do cursor (escrita parcial ou total no destino, cursor não avançado):** o lease permanece ativo até `lease_ttl` expirar (ou é retomado pelo próximo `try_number` do mesmo `run_id`). No retry, o cursor reprocessa a janela não avançada — seguro e *at-least-once* com `Merge`, `DeleteInsert` ou `Replace`. Para `Append` não idempotente, deduplicar no destino ou excluir a janela parcial antes de reexecutar.
+2. **Queda após o commit do cursor (escrita no destino e commit do cursor bem-sucedidos, worker morreu antes de o Airflow marcar a task como `SUCCESS`):** detectada porque `record.last_run_id == run_id`. Escolha `duplicate_retry_policy` de acordo com o destino: `'replay_window'` para `Merge`/`DeleteInsert`/`Replace` idempotentes, `'noop'` para ignorar a escrita duplicada em `Append` (suprimindo auto-outlets duplicados) ou `'fail'` (`DuplicateCursorRunError`) para exigir reconciliação manual.
+
+**Checklist de reconciliação para operadores:**
+
+1. Inspecione o estado persistido via `record = store.get(cursor_name)` (`value`, `last_run_id`, `last_window_lower`, `last_window_upper`, `last_rows_loaded`, `active_lease`, `version`, `fencing_token`).
+2. Compare `last_window_lower`..`last_window_upper` com a tabela de destino (deduplique ou exclua linhas duplicadas/parciais em destinos `Append`).
+3. Execute um `BackfillRange(start=..., end=...)` isolado para reparar fatias históricas ausentes sem tocar no cursor progressivo, ou chame `reset_cursor(spec, store=store, to_value=..., reason='...')` para mover o watermark progressivo explicitamente (aguarde `active_lease.expires_at` ou passe `force=True` somente após confirmar que o worker anterior encerrou).
+
 ## Arquivos e Templates
 
 O AirSQL usa objetos `File` para gerenciar arquivos SQL com suporte a templates Jinja.
@@ -1101,7 +1212,7 @@ Conforme o `DecoratedOperator` do Airflow, parâmetros com nomes de chaves de co
 
 ### Limite de Confiança SQL
 
-Predicados SQL brutos (`where`, `delete_where`, `update_where`) são fragmentos SQL confiáveis definidos pelo autor da DAG, não entradas de usuário final. Em contrapartida, `lookback_where` restringe macros de data e timestamp em templates a uma lista explícita de permissão (`ds`, `prev_ds`, `next_ds`, `yesterday_ds`, `tomorrow_ds`, `ds_nodash`, `prev_ds_nodash`, `next_ds_nodash`, `ts`, `ts_nodash`, `logical_date`, `data_interval_start`, `data_interval_end` e `macros.ds_add(ds, <offset>)`).
+Predicados SQL brutos (`where`, `delete_where`, `update_where`) são fragmentos SQL confiáveis definidos pelo autor da DAG, não entradas de usuário final. Em contrapartida, `lookback_where` restringe macros de data e timestamp em templates a uma lista explícita de permissão (`ds`, `prev_ds`, `next_ds`, `yesterday_ds`, `tomorrow_ds`, `ds_nodash`, `prev_ds_nodash`, `next_ds_nodash`, `ts`, `ts_nodash`, `logical_date`, `data_interval_start`, `data_interval_end` e `macros.ds_add(ds, <offset>)`), e `lookback_where` com suporte a cursor aplica a mesma validação estrita de identificadores de coluna enquanto rejeita sintaxe de injeção SQL (`'`, `"`, `` ` ``, `;`, `--`, `/*`) e caracteres de controle em literais de cursor do tipo string.
 
 ### Uso de Memória Entre Bancos de Dados
 

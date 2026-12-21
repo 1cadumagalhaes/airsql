@@ -82,6 +82,199 @@ Garantias e guardas *fail-closed*:
 
 Para exemplos práticos e detalhes de uso, consulte [`usage/query/replace.md`](../usage/query/replace.md) e [`usage/query/check.md`](../usage/query/check.md).
 
+## Cursores Incrementais Duráveis (`airsql.cursors`)
+
+`SQLToTableOperator` (herdado por `SQLQueryOperator`, `SQLAppendOperator`, `SQLReplaceOperator`, `SQLTruncateOperator`, `SQLMergeOperator`, `SQLDeleteInsertOperator` e pelos 8 decorators de escrita `@sql.*` — `@sql.query`, `@sql.append`, `@sql.replace`, `@sql.truncate`, `@sql.merge`, `@sql.delete_insert`, `@sql.extract_and_load` e `@sql.extract_and_merge`; contagem total de `@sql.*` mantida em **17**) aceita configuração de cursor *keyword-only*:
+
+- `cursor: CursorSpec | IncrementalCursor | None = None` — especificação declarativa de cursor ou vinculação completa de execução (`IncrementalCursor`).
+- `cursor_store: CursorStore | None = None` — override opcional do backend de persistência (assume `AirflowVariableCursorStore()` quando omitido).
+
+Variáveis de template em tempo de execução e atributos de inspeção:
+
+- **Variáveis de template injetadas:** `cursor_where`, `cursor_lower`, `cursor_upper`, `cursor_start`, `cursor_end`, `cursor_value`, `cursor_tie_value` e `cursor_window`.
+- **Atributos de inspeção:** `last_cursor_window: CursorWindow | None` e `last_cursor_result: CursorRunResult | None`.
+- **Estratégias de watermark (`IncrementalCursor.watermark_strategy`):** `'auto'` (usa `upper_bound` se resolvido; caso contrário consulta o máximo no destino), `'upper_bound'`, `'target_max'`, `'sql'` (executa `watermark_sql` contra `watermark_conn='source' | 'target'`) e `'extractor'` (invoca `watermark_extractor(CursorCommitContext)`).
+- **Handoff deferrable no BigQuery:** `execute()` serializa `cursor_session` (`to_deferred_dict()`) e `cursor_watermark_sql` para o estado diferido; `execute_complete()` reconstrói `CursorSession.from_deferred_dict(...)`, verifica a propriedade e confirma o cursor somente após a finalização do job (ou aborta o lease em caso de falha). `deferrable=True` rejeita `watermark_extractor` callable com `ValueError`.
+- **Guardas *fail-closed*:** rejeita o modo `ExecuteDDL` (`ValueError`) e `cursor_store` sem `cursor` (`ValueError`); nunca adiciona `cursor`, `cursor_store` ou `watermark_extractor` a `template_fields`; e executa zero I/O de `CursorStore` no parse time da DAG ou dentro de `render_template_fields()`.
+
+Consulte [Conceitos Fundamentais](../core-concepts.md#cursores-incrementais-duraveis-e-lookback) para detalhes de propriedade, lookback, tratamento de empates, fencing, backfill e recuperação.
+
+### CursorOwnership
+
+::: airsql.cursors.CursorOwnership
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### BackfillRange
+
+::: airsql.cursors.BackfillRange
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### CursorSpec
+
+::: airsql.cursors.CursorSpec
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### IncrementalCursor
+
+::: airsql.cursors.IncrementalCursor
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### CursorRecord
+
+::: airsql.cursors.CursorRecord
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### CursorWindow
+
+::: airsql.cursors.CursorWindow
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### WatermarkObservation
+
+::: airsql.cursors.WatermarkObservation
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### CursorRunResult
+
+::: airsql.cursors.CursorRunResult
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### CursorStore
+
+::: airsql.cursors.CursorStore
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### InMemoryCursorStore
+
+::: airsql.cursors.InMemoryCursorStore
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### AirflowVariableCursorStore
+
+::: airsql.cursors.AirflowVariableCursorStore
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### CursorManager
+
+::: airsql.cursors.CursorManager
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### reset_cursor
+
+::: airsql.cursors.reset_cursor
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### resolve_cursor_window
+
+::: airsql.cursors.resolve_cursor_window
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### detect_backfill_range
+
+::: airsql.cursors.detect_backfill_range
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### CursorError
+
+::: airsql.cursors.CursorError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### CursorConfigurationError
+
+::: airsql.cursors.CursorConfigurationError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### CursorOwnershipError
+
+::: airsql.cursors.CursorOwnershipError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### CursorConcurrencyError
+
+::: airsql.cursors.CursorConcurrencyError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### CursorConflictError
+
+::: airsql.cursors.CursorConflictError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### LateArrivalError
+
+::: airsql.cursors.LateArrivalError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### DuplicateCursorRunError
+
+::: airsql.cursors.DuplicateCursorRunError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
 ## BaseSQLOperator
 
 ::: airsql.operators.BaseSQLOperator
