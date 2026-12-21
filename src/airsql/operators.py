@@ -5111,6 +5111,11 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         )
         return backend, params, eff_loc
 
+    def _record_check_results(self, records: tuple[Any, ...] | None) -> None:
+        builder = getattr(self, '_build_check_results', None)
+        if callable(builder):
+            self.check_results = builder(records)
+
     def _fail_check(
         self,
         message: str,
@@ -5121,7 +5126,7 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         clear_results: bool = False,
     ) -> NoReturn:
         if clear_results:
-            self.check_results = self._build_check_results(None)
+            self._record_check_results(None)
         if backend is not None and handle is not None:
             backend.mark_checkpoint_phase(
                 handle, context=context, durable=self.durable, phase='failed'
@@ -5149,7 +5154,7 @@ class SQLCheckOperator(BaseSQLCheckOperator):
                 clear_results=True,
             )
         records = rows[0] if rows else None
-        self.check_results = self._build_check_results(records)
+        self._record_check_results(records)
         if not records:
             self._fail_check(
                 f'The following query returned zero rows: {sql_label}',
@@ -5167,9 +5172,8 @@ class SQLCheckOperator(BaseSQLCheckOperator):
                 clear_results=True,
             )
         if not all(is_truthy_check_value(v) for v in records):
-            clear = bool(
-                self.check_results and all(r.success for r in self.check_results)
-            )
+            results = getattr(self, 'check_results', None)
+            clear = bool(results and all(r.success for r in results))
             self._fail_check(
                 f'Test failed.\nQuery:\n{sql_label}\nResults:\n{records!s}',
                 backend=backend,

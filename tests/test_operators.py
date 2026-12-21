@@ -2354,3 +2354,41 @@ class TestDurableCursorOperatorWiring:
         )
         assert file_op.conn_id is None
         assert 'orders' in file_op.file_sources
+
+    def test_sql_check_operator_without_build_check_results(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+    ) -> None:
+        _ = conn_registry
+        monkeypatch.delattr(BaseSQLCheckOperator, '_build_check_results', raising=False)
+        op = SQLCheckOperator(
+            task_id='compat_check',
+            sql='SELECT 1',
+            source_conn='postgres_conn',
+        )
+        monkeypatch.delattr(op, 'check_results', raising=False)
+        assert not hasattr(op, 'check_results')
+
+        op._evaluate_check_rows([(True,)], sql_label='SELECT 1')
+
+        with pytest.raises(AirflowException, match='zero rows'):
+            op._evaluate_check_rows([], sql_label='SELECT 1')
+
+        for falsy_val in (False, float('nan')):
+            with pytest.raises(AirflowException, match='Test failed'):
+                op._evaluate_check_rows([(falsy_val,)], sql_label='SELECT 1')
+
+        with pytest.raises(AirflowException, match='Ambiguous'):
+            op._evaluate_check_rows(
+                [(True,), (True,)],
+                sql_label='SELECT 1',
+                reject_multiple_rows=True,
+            )
+
+        with pytest.raises(AirflowException, match='Ambiguous'):
+            op._evaluate_check_rows(
+                [(True, True)],
+                sql_label='SELECT 1',
+                strict_single_column=True,
+            )
