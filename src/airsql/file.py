@@ -7,6 +7,15 @@ from typing import Any
 
 from minijinja import Environment
 
+from airsql.bundles import (
+    BundleLookupOptions,
+    PairedBundleArtifact,
+    derive_bundle_caller_dir,
+    resolve_active_bundle,
+    resolve_bundle_path,
+    resolve_paired_bundle_artifacts,
+)
+
 _DEFAULT_SQL_DIRS: tuple[str, ...] = ('dags/git_sql', 'sql', 'dags/sql')
 MINIJINJA_ENV = Environment(undefined_behavior='strict')
 
@@ -31,8 +40,23 @@ def resolve_sql_path(
     base_path: Path | None = None,
     caller_dir: Path | None = None,
     extra_search_dirs: Sequence[Path | str] = (),
+    context: Mapping[str, Any] | None = None,
+    bundle: Any | None = None,  # noqa: ANN401
 ) -> Path:
-    """Resolve a SQL file path across absolute, base, caller, and default dirs."""
+    """Resolve a SQL file path across bundle, absolute, base, caller, and default dirs."""
+    if context is not None or bundle is not None:
+        active = resolve_active_bundle(context, bundle=bundle)
+        if active is not None:
+            effective_caller_dir = derive_bundle_caller_dir(active, caller_dir, context)
+            return resolve_bundle_path(
+                file_path,
+                active,
+                base_path=base_path,
+                caller_dir=effective_caller_dir,
+                extra_search_dirs=extra_search_dirs,
+                allow_external_absolute=True,
+            )
+
     target = Path(file_path)
     if target.is_absolute():
         if target.exists():
@@ -76,12 +100,22 @@ class File:
         file_path: str | Path,
         variables: Mapping[str, Any] | None = None,
         base_path: str | Path | None = None,
+        *,
+        manifest_path: str | Path | None = None,
+        require_manifest_version: bool = False,
+        prefer_compiled: bool = False,
     ) -> None:
         self.file_path: str | Path = file_path
         self.variables: dict[str, Any] = dict(variables) if variables else {}
         self.base_path: Path | None = Path(base_path) if base_path is not None else None
+        self.manifest_path: Path | None = (
+            Path(manifest_path) if manifest_path is not None else None
+        )
+        self.require_manifest_version: bool = require_manifest_version
+        self.prefer_compiled: bool = prefer_compiled
         self._caller_dir: Path | None = _detect_caller_dir()
         self._content: str | None = None
+        self._last_bundle_artifact: PairedBundleArtifact | None = None
 
     @property
     def full_path(self) -> Path:
@@ -95,8 +129,47 @@ class File:
             return self._caller_dir / target
         return Path('sql') / target
 
-    def read_content(self) -> str:
-        """Read and cache the raw SQL file content."""
+    def resolve_bundle_artifact(
+        self,
+        context: Mapping[str, Any] | None = None,
+        *,
+        bundle: Any | None = None,  # noqa: ANN401
+    ) -> PairedBundleArtifact:
+        """Resolve and verify this SQL file paired with its bundle manifest."""
+        paired = resolve_paired_bundle_artifacts(
+            self.file_path,
+            context=context,
+            bundle=bundle,
+            manifest_path=self.manifest_path,
+            options=BundleLookupOptions(
+                base_path=self.base_path,
+                caller_dir=self._caller_dir,
+                require_manifest_version=self.require_manifest_version,
+                prefer_compiled=self.prefer_compiled,
+            ),
+        )
+        self._last_bundle_artifact = paired
+        return paired
+
+    def read_content(
+        self,
+        context: Mapping[str, Any] | None = None,
+        *,
+        bundle: Any | None = None,  # noqa: ANN401
+    ) -> str:
+        """Read raw SQL content, bypassing cache for bundle or manifest lookups."""
+        if self.manifest_path is not None:
+            paired = self.resolve_bundle_artifact(context=context, bundle=bundle)
+            return paired.select_sql(prefer_compiled=self.prefer_compiled)
+        if context is not None or bundle is not None:
+            resolved = resolve_sql_path(
+                self.file_path,
+                base_path=self.base_path,
+                caller_dir=self._caller_dir,
+                context=context,
+                bundle=bundle,
+            )
+            return resolved.read_text(encoding='utf-8')
         if self._content is None:
             resolved = resolve_sql_path(
                 self.file_path,
@@ -106,9 +179,14 @@ class File:
             self._content = resolved.read_text(encoding='utf-8')
         return self._content
 
-    def render(self, context: Mapping[str, Any] | None = None) -> str:
+    def render(
+        self,
+        context: Mapping[str, Any] | None = None,
+        *,
+        bundle: Any | None = None,  # noqa: ANN401
+    ) -> str:
         """Render the SQL file with merged init variables and runtime context."""
-        content = self.read_content()
+        content = self.read_content(context=context, bundle=bundle)
         merged_vars = {**self.variables, **(context or {})}
         return render_sql_template(content, merged_vars)
 
