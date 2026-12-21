@@ -196,3 +196,125 @@ description: "API reference for the core classes: Table, connection handling and
       show_root_heading: false
       show_source: false
       members: false
+
+## DAG Bundle Resolution
+
+### ActiveBundle
+
+::: airsql.bundles.ActiveBundle
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### BundleManifest
+
+::: airsql.bundles.BundleManifest
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### PairedBundleArtifact
+
+::: airsql.bundles.PairedBundleArtifact
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### BundleLookupOptions
+
+::: airsql.bundles.BundleLookupOptions
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### resolve_active_bundle
+
+::: airsql.bundles.resolve_active_bundle
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### derive_bundle_caller_dir
+
+::: airsql.bundles.derive_bundle_caller_dir
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### resolve_bundle_path
+
+::: airsql.bundles.resolve_bundle_path
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### load_bundle_manifest
+
+::: airsql.bundles.load_bundle_manifest
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### resolve_paired_bundle_artifacts
+
+::: airsql.bundles.resolve_paired_bundle_artifacts
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### render_bundle_template
+
+::: airsql.bundles.render_bundle_template
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### BundleResolutionError
+
+::: airsql.bundles.BundleResolutionError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### BundleVersionMismatchError
+
+::: airsql.bundles.BundleVersionMismatchError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### BundleArtifactMismatchError
+
+::: airsql.bundles.BundleArtifactMismatchError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### BundlePathTraversalError
+
+::: airsql.bundles.BundlePathTraversalError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### BundleResourceNotFoundError
+
+::: airsql.bundles.BundleResourceNotFoundError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false

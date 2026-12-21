@@ -783,6 +783,120 @@ def daily_report(date_param):  # Disponível no template como {{ date_param }}
     pass
 ```
 
+### Resolução por Versão de DAG Bundle
+
+No Airflow 3, o AirSQL resolve arquivos SQL, templates Jinja, manifestos JSON e artefatos compilados em relação à raiz e à `bundle_version` do `DagRun` ativo, preservando o isolamento entre deploys sem exigir imports diretos de provedores específicos:
+
+- **Superfície Task SDK nos workers:** `resolve_active_bundle()` extrai o objeto de bundle do argumento explícito `bundle` ou do contexto de execução na ordem `context['bundle']`, `context['bundle_instance']`, `context['ti'].bundle_instance` (ou `context['task_instance'].bundle_instance`) e `context['dag_run'].bundle_instance`.
+- **Superfície servidor/manager:** quando nenhuma instância está anexada diretamente ao contexto, `dag.bundle_name` (ou `dag_run.bundle_name` / `context['bundle_name']`) e `dag_run.bundle_version` (ou `context['bundle_version']` / `dag.bundle_version`) são resolvidos de forma *lazy* via `DagBundlesManager.get_bundle(name=..., version=...)`.
+- **Inferência por `dag.fileloc` / `dag.relative_fileloc`:** usada apenas como fallback quando o bundle não está configurado no `DagBundlesManager` (`ValueError`) e nenhuma versão foi fixada — **nunca** quando `bundle_version` está fixada.
+
+#### Bundles Git versionados vs. backends não versionados
+
+O pacote `airflow.providers.git` é opcional: o AirSQL interage exclusivamente com o contrato público `BaseDagBundle` / `BundleVersion` / `DagBundlesManager` do Airflow 3 (suportando qualquer subclasse compatível de `BaseDagBundle`).
+
+| Aspecto | `GitDagBundle` / `BaseDagBundle` versionado | `LocalDagBundle` / backend não versionado |
+|---|---|---|
+| `supports_versioning` | `True` | `False` |
+| Fixação de versão (`dag_run.bundle_version`) | Fixada e validada contra `declared_version`, `current_version` e manifesto | Rejeitada com `BundleVersionMismatchError` |
+| Isolamento `Run A -> deploy B -> retomada de A` | Cada `DagRun` resolve na raiz da sua própria `bundle_version`, isolada de deploys posteriores | Lê sempre a raiz atual sem versionamento |
+| Arquivos ausentes (sem manifesto) | `resolve_sql_path` falha fechado com `BundleResourceNotFoundError`, sem vazar para `CWD` ou `caller_dir` externo | `resolve_sql_path` faz fallback limpo para `caller_dir`, `extra_search_dirs` absolutos e diretórios padrão (`dags/git_sql`, `sql`, `dags/sql`) |
+| Versão fixada solicitada | Deve coincidir com a versão ativa e o manifesto | Rejeita imediatamente com `BundleVersionMismatchError` |
+
+#### Preservação de caminhos explícitos e confinamento
+
+- `resolve_sql_path(..., context=..., bundle=...)` chama `resolve_bundle_path(..., allow_external_absolute=True)` para preservar `file_path` absoluto explícito e `base_path` absoluto explícito fornecidos por você, mantendo buscas relativas sem `base_path` isoladas dentro de bundles versionados.
+- `resolve_bundle_path()` e `ActiveBundle.resolve_path()` usam `allow_external_absolute=False` por padrão, impondo confinamento estrito dentro de `bundle.root` tanto para o recurso alvo quanto para `base_path`.
+- Escapes por symlink e traversal `..` em arquivos SQL, `manifest_path` ou `compiled_path` sempre levantam `BundlePathTraversalError`.
+
+#### Pareamento e validação de SQL + manifestos/artefatos compilados
+
+Os operadores SQL (`BaseSQLOperator` e subclasses, `SQLCheckOperator`, `_SQLExportOperator`) e os decorators `@sql.*` SQL aceitam `bundle_manifest`, `require_manifest_version` e `prefer_compiled_sql` (mantendo o total de 17 decorators `@sql.*`), enquanto `File` aceita `manifest_path`, `require_manifest_version` e `prefer_compiled`.
+
+O manifesto é um arquivo JSON UTF-8 no mesmo bundle, com cabeçalho opcional (`bundle_name`, `bundle_version`, `metadata`) e um mapa `artifacts` indexado pelo caminho POSIX relativo à raiz do bundle:
+
+```json
+{
+  "bundle_name": "analytics",
+  "bundle_version": "2026.01.15+abc123",
+  "artifacts": {
+    "sql/daily_orders.sql": {
+      "sha256": "<64 hex chars>",
+      "compiled_path": "compiled/daily_orders.sql",
+      "compiled_sha256": "<64 hex chars>",
+      "metadata": { "dialect": "postgres" }
+    }
+  }
+}
+```
+
+A validação aplica regras estritas:
+
+- `sha256` e `compiled_sha256` devem ser digests hexadecimais de 64 caracteres (valores vazios, malformados ou divergentes levantam `BundleArtifactMismatchError`).
+- `compiled_sha256` órfão sem `compiled_path` é rejeitado com `BundleArtifactMismatchError`.
+- Campos `metadata` nas entradas de `artifacts` que não sejam um objeto JSON são rejeitados com `BundleArtifactMismatchError`.
+- Metadados `version_data` conflitantes (entre `get_current_version()` e `version_data`, ou em desacordo com `bundle_version` / `bundle_name`) são rejeitados antes do merge (`BundleVersionMismatchError` / `BundleArtifactMismatchError`).
+- Passar `File.manifest_path` e `bundle_manifest` com valores diferentes após normalização via `Path` levanta `ValueError`.
+
+| Exceção | Herança | Quando é levantada |
+|---|---|---|
+| `BundleResolutionError` | `RuntimeError` | Erro base quando o bundle não pode ser resolvido ou o objeto de bundle não é suportado. |
+| `BundleVersionMismatchError` | `BundleResolutionError`, `ValueError` | Conflito entre versões ativa, fixada, declarada ou do manifesto, ou versão fixada em backend não versionado. |
+| `BundleArtifactMismatchError` | `BundleResolutionError`, `ValueError` | JSON inválido, conflito de `bundle_name`, entrada ausente exigida, `metadata` inválido ou digest SHA-256 inválido/divergente. |
+| `BundlePathTraversalError` | `BundleResolutionError`, `ValueError` | Traversal `..` ou symlink que escapa da raiz do bundle (ou `base_path` permitido). |
+| `BundleResourceNotFoundError` | `BundleResolutionError`, `FileNotFoundError` | Raiz do bundle, arquivo SQL, manifesto ou artefato compilado inexistente. |
+
+#### Zero consultas a bancos/warehouses e zero I/O em parse time
+
+- `BaseHook.get_connection()`, hooks de warehouse e `DagBundlesManager` nunca são chamados durante o parsing da DAG; arquivos SQL, manifestos e artefatos compilados são lidos de forma *lazy* apenas em tempo de renderização/execução da task.
+- `last_active_bundle` e `last_bundle_artifact` permanecem `None` no parse time e são limpos (`None`) ao alternar para SQL inline (em SQL inline com `bundle_manifest`, `last_active_bundle` registra o bundle validado e `last_bundle_artifact` permanece `None`).
+- `SQLTransformationDefinition.to_dict()` omite `manifest_path` quando `None`, preservando serialização byte-idêntica para definições sem manifesto.
+
+#### Exemplos
+
+```python
+from airsql import File, Table, sql
+from airsql.bundles import BundleLookupOptions, render_bundle_template
+
+orders_out = Table(conn_id='postgres_conn', table_name='reports.daily_orders')
+
+
+@sql.query(
+    output_table=orders_out,
+    source_conn='postgres_conn',
+    sql_file='sql/daily_orders.sql',
+    bundle_manifest='manifest.json',
+    require_manifest_version=True,
+    prefer_compiled_sql=True,
+)
+def daily_orders(ds: str):
+    pass
+
+
+@sql.query(output_table=orders_out, source_conn='postgres_conn')
+def daily_orders_file():
+    return File(
+        'sql/daily_orders.sql',
+        variables={'region': 'br'},
+        manifest_path='manifest.json',
+        require_manifest_version=True,
+        prefer_compiled=True,
+    )
+
+
+def render_in_custom_task(context):
+    return render_bundle_template(
+        'sql/daily_orders.sql',
+        variables={'ds': '2026-01-15'},
+        context=context,
+        manifest_path='manifest.json',
+        options=BundleLookupOptions(
+            require_manifest_version=True,
+            prefer_compiled=True,
+        ),
+    )
+```
+
 ## Conexões
 
 O AirSQL aproveita o sistema de gerenciamento de conexões do Airflow. Defina conexões na interface do Airflow ou nos arquivos de configuração.
