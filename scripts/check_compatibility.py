@@ -2450,6 +2450,30 @@ def _verify_absent_extra_entrypoints(profile: str) -> None:
             f'{profile}: analyze_sql',
         )
         _verify_planner_missing_extra(profile)
+    if 'trino' in absent:
+        from airsql.backends.trino import TrinoBackend  # noqa: PLC0415
+
+        _expect_missing_extra(
+            lambda: TrinoBackend('trino').read_records('SELECT 1'),
+            'trino',
+            f'{profile}: TrinoBackend.read_records',
+        )
+    if 'duckdb' in absent:
+        from airsql.backends.duckdb import (  # noqa: PLC0415
+            DuckDBBackend,
+            DuckDBExecutionPolicy,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = DuckDBExecutionPolicy(
+                allowed_directories=(Path(tmp),),
+                available_os_memory_mb=1024,
+            )
+            _expect_missing_extra(
+                lambda: DuckDBBackend('duckdb', policy=policy).read_records('SELECT 1'),
+                'duckdb',
+                f'{profile}: DuckDBBackend.read_records',
+            )
 
 
 def _assert_no_sqlglot_types(value: object) -> None:
@@ -2499,6 +2523,154 @@ def _verify_sqlglot_lazy_import() -> None:
         'importing airsql or airsql.analysis eagerly loaded sqlglot: '
         f'rc={result.returncode} stderr={result.stderr[-1000:]}',
     )
+
+
+def _verify_optional_engines_lazy_import() -> None:
+    script = (
+        'import sys\n'
+        'import airsql.backends.trino, airsql.backends.duckdb\n'
+        'import airsql.planner.trino_catalog, airsql.planner.local_duckdb\n'
+        # Airflow 3's providers_discovery loads get_provider_info while the hook and client modules stay lazy.
+        "for mod in ('trino', 'airflow.providers.trino.hooks', 'airflow.providers.trino.hooks.trino', 'duckdb'):\n"
+        "    assert mod not in sys.modules, f'eagerly imported {mod}'\n"
+        "sys.stdout.write('OPTIONAL_ENGINES_LAZY_OK')\n"
+    )
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, '-c', script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    _assert_condition(
+        result.returncode == 0 and 'OPTIONAL_ENGINES_LAZY_OK' in result.stdout,
+        'importing Trino/DuckDB modules eagerly loaded optional deps: '
+        f'rc={result.returncode} stderr={result.stderr[-1000:]}',
+    )
+
+
+def _verify_trino_smoke() -> None:
+    from airflow.providers.trino.hooks.trino import TrinoHook  # noqa: PLC0415  # ty: ignore[import-not-found]
+
+    from airsql import Table, modes  # noqa: PLC0415
+    from airsql.backends.trino import TrinoBackend  # noqa: PLC0415
+
+    _assert_condition(
+        TrinoHook.conn_type == 'trino',
+        f'TrinoHook.conn_type mismatch: {TrinoHook.conn_type!r}',
+    )
+    _assert_condition(
+        TrinoHook.conn_name_attr == 'trino_conn_id',
+        f'TrinoHook.conn_name_attr mismatch: {TrinoHook.conn_name_attr!r}',
+    )
+    kw_hook = TrinoHook(trino_conn_id='compat_trino')
+    pos_hook = TrinoHook('compat_trino')
+    backend = TrinoBackend('compat_trino')
+    backend_hook = backend._get_hook()
+    _assert_condition(
+        isinstance(kw_hook, TrinoHook)
+        and isinstance(pos_hook, TrinoHook)
+        and isinstance(backend_hook, TrinoHook),
+        'TrinoHook construction failed',
+    )
+    _assert_condition(
+        kw_hook.get_conn_id() == 'compat_trino'
+        and pos_hook.get_conn_id() == 'compat_trino'
+        and backend_hook.get_conn_id() == 'compat_trino',
+        'TrinoHook.get_conn_id() mismatch',
+    )
+    _assert_condition(
+        callable(getattr(TrinoHook, 'get_conn', None)),
+        'TrinoHook.get_conn is missing',
+    )
+    validate_callable_kwargs(
+        TrinoHook.get_records,
+        {'sql': 'SELECT 1', 'parameters': None},
+        label='TrinoHook.get_records',
+    )
+    target = Table(conn_id='compat_trino', table_name='cat.sch.tbl', db_type='trino')
+    for unsupported in (
+        modes.Replace(reader_safe=True),
+        modes.Merge(conflict_columns=('id',)),
+    ):
+        try:
+            backend.execute_sql_to_table('SELECT 1', target, unsupported)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f'TrinoBackend did not reject unsupported mode {unsupported!r}'
+            )
+
+
+def _verify_duckdb_smoke() -> None:
+    from airsql.backends.duckdb import (  # noqa: PLC0415
+        DuckDBBackend,
+        DuckDBExecutionPolicy,
+        LocalFileSource,
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        approved_dir = tmp_path / 'approved'
+        approved_dir.mkdir()
+        csv_file = approved_dir / 'orders.csv'
+        csv_file.write_text('id,amount\n1,10\n2,20\n', encoding='utf-8')
+        outside_file = tmp_path / 'outside.csv'
+        outside_file.write_text('id,amount\n99,999\n', encoding='utf-8')
+        spill_dir = tmp_path / 'spill'
+        policy = DuckDBExecutionPolicy(
+            allowed_directories=(approved_dir,),
+            memory_limit_mb=128,
+            max_spill_mb=128,
+            threads=1,
+            spill_parent_dir=spill_dir,
+            available_os_memory_mb=1024,
+            max_rows=10,
+        )
+        backend = DuckDBBackend(
+            'compat_duckdb',
+            policy=policy,
+            file_sources=(
+                LocalFileSource(
+                    name='orders',
+                    paths=(str(csv_file),),
+                    file_format='csv',
+                ),
+            ),
+        )
+        rows = backend.read_records(
+            'SELECT SUM(amount) AS total FROM orders', as_dict=True
+        )
+        _assert_condition(
+            rows == [{'total': 30}],
+            f'DuckDB smoke query returned unexpected rows: {rows!r}',
+        )
+        stats = backend.last_spill_stats or {}
+        _assert_condition(
+            stats.get('residual_spill_files') == 0
+            and stats.get('residual_spill_bytes') == 0,
+            f'DuckDB smoke left residual spill files: {stats!r}',
+        )
+        outside_backend = DuckDBBackend(
+            'compat_duckdb',
+            policy=policy,
+            file_sources=(
+                LocalFileSource(
+                    name='orders',
+                    paths=(str(outside_file),),
+                    file_format='csv',
+                ),
+            ),
+        )
+        try:
+            outside_backend.read_records('SELECT * FROM orders')
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError(
+                'DuckDB smoke did not reject outside-root file with PermissionError'
+            )
 
 
 def _verify_sql_analysis_smoke() -> None:
@@ -2768,12 +2940,17 @@ def _check_optional_extras_boundaries(profile: str) -> str:
     _verify_boundary_modules(profile)
     _verify_absent_extra_entrypoints(profile)
     _verify_sqlglot_lazy_import()
+    _verify_optional_engines_lazy_import()
     present, absent = _BOUNDARY_EXPECTATIONS[profile]
     if 'sqlglot' in present:
         _verify_sql_analysis_smoke()
         _verify_planner_smoke()
     elif profile == 'default':
         _verify_default_sqlglot_boundary()
+    if 'trino' in present and profile in {'trino', 'minimum', 'current', 'all'}:
+        _verify_trino_smoke()
+    if 'duckdb' in present and profile in {'duckdb', 'minimum', 'current', 'all'}:
+        _verify_duckdb_smoke()
     return (
         f'{profile}: {len(present)} module(s) present, '
         f'{len(absent)} module(s) absent; extras contract valid'

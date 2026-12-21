@@ -48,6 +48,8 @@ _BIGQUERY_PACKAGES = frozenset({
 _DATAFRAME_PACKAGES = frozenset({'pandas', 'pyarrow'})
 _OPENLINEAGE_PACKAGES = frozenset({'apache-airflow-providers-openlineage'})
 _ANALYSIS_PACKAGES = frozenset({'sqlglot'})
+_TRINO_PACKAGES = frozenset({'apache-airflow-providers-trino', 'trino'})
+_DUCKDB_PACKAGES = frozenset({'duckdb'})
 _COMPATIBILITY_DEFAULTS = (
     _POSTGRES_REQUIRED | _BIGQUERY_PACKAGES | _DATAFRAME_PACKAGES
 ) - {'google-cloud-bigquery'}
@@ -325,6 +327,38 @@ def venv_analysis(
 
 
 @pytest.fixture(scope='module')
+def venv_trino(
+    wheel: Path,
+    constraints_file: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Path:
+    venv_python = _create_venv(tmp_path_factory.mktemp('venv-trino'), 'trino')
+    _install(
+        venv_python,
+        [*CORE_DEPENDENCIES, *OPTIONAL_EXTRAS['trino']],
+        wheel=wheel,
+        constraints=constraints_file,
+    )
+    return venv_python
+
+
+@pytest.fixture(scope='module')
+def venv_duckdb(
+    wheel: Path,
+    constraints_file: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Path:
+    venv_python = _create_venv(tmp_path_factory.mktemp('venv-duckdb'), 'duckdb')
+    _install(
+        venv_python,
+        [*CORE_DEPENDENCIES, *OPTIONAL_EXTRAS['duckdb']],
+        wheel=wheel,
+        constraints=constraints_file,
+    )
+    return venv_python
+
+
+@pytest.fixture(scope='module')
 def venv_default(
     wheel: Path,
     constraints_file: Path,
@@ -350,7 +384,15 @@ class TestExtrasRegistry:
             'pydantic',
             'minijinja',
         }
-        for placeholder in ('duckdb', 'polars', 'ingestr', 'dbt-fusion', 'dbt_fusion'):
+        for placeholder in (
+            'duckdb',
+            'trino',
+            'apache-airflow-providers-trino',
+            'polars',
+            'ingestr',
+            'dbt-fusion',
+            'dbt_fusion',
+        ):
             assert placeholder not in _names(CORE_DEPENDENCIES), placeholder
 
     def test_pyproject_dependencies_match_core_plus_compatibility_defaults(
@@ -365,6 +407,8 @@ class TestExtrasRegistry:
         expected = _names([*CORE_DEPENDENCIES, *OPTIONAL_EXTRAS['all']])
         expected -= _names(OPTIONAL_EXTRAS['openlineage'])
         expected -= _names(OPTIONAL_EXTRAS['analysis'])
+        expected -= _names(OPTIONAL_EXTRAS['trino'])
+        expected -= _names(OPTIONAL_EXTRAS['duckdb'])
         assert declared == expected
 
     def test_pyproject_optional_dependencies_match_registry(
@@ -399,6 +443,8 @@ class TestExtrasRegistry:
             'pandas',
             'openlineage',
             'analysis',
+            'trino',
+            'duckdb',
             'all',
         }
 
@@ -470,7 +516,9 @@ class TestOfflineDependencyResolution:
                 | _BIGQUERY_PACKAGES
                 | _DATAFRAME_PACKAGES
                 | _OPENLINEAGE_PACKAGES
-                | _ANALYSIS_PACKAGES,
+                | _ANALYSIS_PACKAGES
+                | _TRINO_PACKAGES
+                | _DUCKDB_PACKAGES,
                 id='core',
             ),
             pytest.param(
@@ -479,7 +527,9 @@ class TestOfflineDependencyResolution:
                 _BIGQUERY_PACKAGES
                 | _DATAFRAME_PACKAGES
                 | _OPENLINEAGE_PACKAGES
-                | _ANALYSIS_PACKAGES,
+                | _ANALYSIS_PACKAGES
+                | _TRINO_PACKAGES
+                | _DUCKDB_PACKAGES,
                 id='core+postgres',
             ),
             pytest.param(
@@ -488,7 +538,9 @@ class TestOfflineDependencyResolution:
                 _POSTGRES_PACKAGES
                 | _BIGQUERY_PACKAGES
                 | _OPENLINEAGE_PACKAGES
-                | _ANALYSIS_PACKAGES,
+                | _ANALYSIS_PACKAGES
+                | _TRINO_PACKAGES
+                | _DUCKDB_PACKAGES,
                 id='core+dataframe',
             ),
             pytest.param(
@@ -499,7 +551,11 @@ class TestOfflineDependencyResolution:
                     'pandas',
                     'pyarrow',
                 }),
-                _BIGQUERY_PACKAGES | _OPENLINEAGE_PACKAGES | _ANALYSIS_PACKAGES,
+                _BIGQUERY_PACKAGES
+                | _OPENLINEAGE_PACKAGES
+                | _ANALYSIS_PACKAGES
+                | _TRINO_PACKAGES
+                | _DUCKDB_PACKAGES,
                 id='core+postgres+dataframe',
             ),
             pytest.param(
@@ -509,7 +565,11 @@ class TestOfflineDependencyResolution:
                     'google-cloud-bigquery',
                     'db-dtypes',
                 }),
-                _POSTGRES_PACKAGES | _OPENLINEAGE_PACKAGES | _ANALYSIS_PACKAGES,
+                _POSTGRES_PACKAGES
+                | _OPENLINEAGE_PACKAGES
+                | _ANALYSIS_PACKAGES
+                | _TRINO_PACKAGES
+                | _DUCKDB_PACKAGES,
                 id='core+bigquery',
             ),
             pytest.param(
@@ -518,8 +578,32 @@ class TestOfflineDependencyResolution:
                 _POSTGRES_PACKAGES
                 | _BIGQUERY_PACKAGES
                 | _DATAFRAME_PACKAGES
-                | _OPENLINEAGE_PACKAGES,
+                | _OPENLINEAGE_PACKAGES
+                | _TRINO_PACKAGES
+                | _DUCKDB_PACKAGES,
                 id='core+analysis',
+            ),
+            pytest.param(
+                ('trino',),
+                _TRINO_PACKAGES,
+                _POSTGRES_PACKAGES
+                | _BIGQUERY_PACKAGES
+                | {'pyarrow'}
+                | _OPENLINEAGE_PACKAGES
+                | _ANALYSIS_PACKAGES
+                | _DUCKDB_PACKAGES,
+                id='core+trino',
+            ),
+            pytest.param(
+                ('duckdb',),
+                _DUCKDB_PACKAGES,
+                _POSTGRES_PACKAGES
+                | _BIGQUERY_PACKAGES
+                | _DATAFRAME_PACKAGES
+                | _OPENLINEAGE_PACKAGES
+                | _ANALYSIS_PACKAGES
+                | _TRINO_PACKAGES,
+                id='core+duckdb',
             ),
         ],
     )
@@ -734,6 +818,28 @@ class TestSingleProviderInstalls:
             'sqlglot_loaded': True,
         }
 
+    def test_trino_extra_install(self, venv_trino: Path) -> None:
+        payload = _probe(venv_trino, _TRINO_PROBE)
+        assert payload == {
+            'backend': 'TrinoBackend',
+            'dialect': 'trino',
+            'errors': [
+                ['resolve_backend pg', 'postgres'],
+                ['resolve_backend duck', 'duckdb'],
+            ],
+        }
+
+    def test_duckdb_extra_install(self, venv_duckdb: Path) -> None:
+        payload = _probe(venv_duckdb, _DUCKDB_PROBE)
+        assert payload == {
+            'backend': 'DuckDBBackend',
+            'dialect': 'duckdb',
+            'errors': [
+                ['resolve_backend pg', 'postgres'],
+                ['resolve_backend trino', 'trino'],
+            ],
+        }
+
     def test_default_install_keeps_compatibility_dependencies(
         self, venv_default: Path
     ) -> None:
@@ -762,6 +868,18 @@ class TestLazyImportBlockers:
         assert payload['package'] == 'sqlglot'
         assert 'airsql[analysis]' in payload['message']
 
+    def test_trino_requires_provider(self) -> None:
+        payload = _probe(Path(PYTHON), _BLOCKED_TRINO_PROBE)
+        assert payload['extra'] == 'trino'
+        assert payload['package'] == 'apache-airflow-providers-trino'
+        assert 'airsql[trino]' in payload['message']
+
+    def test_duckdb_requires_package(self) -> None:
+        payload = _probe(Path(PYTHON), _BLOCKED_DUCKDB_PROBE)
+        assert payload['extra'] == 'duckdb'
+        assert payload['package'] == 'duckdb'
+        assert 'airsql[duckdb]' in payload['message']
+
 
 _CORE_PROBE_ABSENT = (
     'psycopg',
@@ -773,6 +891,9 @@ _CORE_PROBE_ABSENT = (
     'google.cloud.bigquery',
     'openlineage',
     'sqlglot',
+    'trino',
+    'airflow.providers.trino',
+    'duckdb',
 )
 _CORE_PROBE_MODULES = (
     'airsql',
@@ -796,10 +917,14 @@ _CORE_PROBE_MODULES = (
     'airsql.backends',
     'airsql.backends.postgres',
     'airsql.backends.bigquery',
+    'airsql.backends.trino',
+    'airsql.backends.duckdb',
     'airsql.planner',
     'airsql.planner.dialect',
     'airsql.planner.pushdown',
     'airsql.planner.cross_engine',
+    'airsql.planner.trino_catalog',
+    'airsql.planner.local_duckdb',
 )
 _CORE_PROBE_TASKS = (
     'q',
@@ -836,6 +961,8 @@ _CORE_PROBE_ERRORS = (
         'apache-airflow-providers-postgres',
     ),
     ('resolve_backend bq', 'bigquery', 'apache-airflow-providers-google'),
+    ('resolve_backend trino', 'trino', 'apache-airflow-providers-trino'),
+    ('resolve_backend duckdb', 'duckdb', 'duckdb'),
     (
         'PostgresSqlSensor._get_hook',
         'postgres',
@@ -886,6 +1013,9 @@ ABSENT = (
     'google.cloud.bigquery',
     'openlineage',
     'sqlglot',
+    'trino',
+    'airflow.providers.trino',
+    'duckdb',
 )
 MODULES = (
     'airsql',
@@ -909,10 +1039,14 @@ MODULES = (
     'airsql.backends',
     'airsql.backends.postgres',
     'airsql.backends.bigquery',
+    'airsql.backends.trino',
+    'airsql.backends.duckdb',
     'airsql.planner',
     'airsql.planner.dialect',
     'airsql.planner.pushdown',
     'airsql.planner.cross_engine',
+    'airsql.planner.trino_catalog',
+    'airsql.planner.local_duckdb',
 )
 
 for name in ABSENT:
@@ -1113,6 +1247,10 @@ _patch_conn('postgres')
 _capture('resolve_backend pg', 'postgres', lambda: resolve_backend('pg'))
 _patch_conn('google_cloud_platform')
 _capture('resolve_backend bq', 'bigquery', lambda: resolve_backend('bq'))
+_patch_conn('trino')
+_capture('resolve_backend trino', 'trino', lambda: resolve_backend('trino'))
+_patch_conn('duckdb')
+_capture('resolve_backend duckdb', 'duckdb', lambda: resolve_backend('duckdb'))
 _capture(
     'PostgresSqlSensor._get_hook',
     'postgres',
@@ -1495,8 +1633,135 @@ MODULES = (
 )
 found = {name: importlib.util.find_spec(name) is not None for name in MODULES}
 assert all(found.values()), found
-assert importlib.util.find_spec('sqlglot') is None
+for absent_name in ('sqlglot', 'trino', 'airflow.providers.trino', 'duckdb'):
+    assert importlib.util.find_spec(absent_name) is None, absent_name
 print('__AIRSQL_PROBE_RESULT__' + json.dumps(found))
+"""
+
+_TRINO_PROBE = """
+import importlib.util
+import json
+
+from airflow.sdk.bases.hook import BaseHook
+
+from airsql._extras import MissingExtraError
+from airsql.backends import resolve_backend
+
+for name in (
+    'airflow.providers.trino.hooks.trino',
+    'trino',
+):
+    assert importlib.util.find_spec(name) is not None, name
+for name in (
+    'pyarrow',
+    'psycopg',
+    'airflow.providers.postgres',
+    'airflow.providers.google',
+    'google.cloud.bigquery',
+    'openlineage',
+    'sqlglot',
+    'duckdb',
+):
+    assert importlib.util.find_spec(name) is None, name
+
+
+class _ConnType:
+    def __init__(self, conn_type):
+        self.conn_type = conn_type
+
+
+def _patch_conn(conn_type):
+    BaseHook.get_connection = classmethod(lambda cls, conn_id: _ConnType(conn_type))
+
+
+errors = []
+_patch_conn('trino')
+backend = resolve_backend('trino_conn')
+assert type(backend).__name__ == 'TrinoBackend', type(backend)
+assert backend.dialect == 'trino'
+
+for label, conn_id, conn_type, expected_extra in (
+    ('resolve_backend pg', 'pg', 'postgres', 'postgres'),
+    ('resolve_backend duck', 'duck', 'duckdb', 'duckdb'),
+):
+    _patch_conn(conn_type)
+    try:
+        resolve_backend(conn_id)
+    except MissingExtraError as exc:
+        assert exc.extra == expected_extra, (label, exc.extra)
+        assert f'airsql[{expected_extra}]' in str(exc), (label, str(exc))
+        errors.append([label, exc.extra])
+    else:
+        raise AssertionError(f'{label} did not raise MissingExtraError')
+
+print(
+    '__AIRSQL_PROBE_RESULT__'
+    + json.dumps(
+        {'backend': type(backend).__name__, 'dialect': backend.dialect, 'errors': errors}
+    )
+)
+"""
+
+_DUCKDB_PROBE = """
+import importlib.util
+import json
+
+from airflow.sdk.bases.hook import BaseHook
+
+from airsql._extras import MissingExtraError
+from airsql.backends import resolve_backend
+
+assert importlib.util.find_spec('duckdb') is not None
+for name in (
+    'pandas',
+    'pyarrow',
+    'psycopg',
+    'airflow.providers.postgres',
+    'airflow.providers.google',
+    'google.cloud.bigquery',
+    'openlineage',
+    'sqlglot',
+    'trino',
+    'airflow.providers.trino',
+):
+    assert importlib.util.find_spec(name) is None, name
+
+
+class _ConnType:
+    def __init__(self, conn_type):
+        self.conn_type = conn_type
+
+
+def _patch_conn(conn_type):
+    BaseHook.get_connection = classmethod(lambda cls, conn_id: _ConnType(conn_type))
+
+
+errors = []
+_patch_conn('duckdb')
+backend = resolve_backend('duck_conn')
+assert type(backend).__name__ == 'DuckDBBackend', type(backend)
+assert backend.dialect == 'duckdb'
+
+for label, conn_id, conn_type, expected_extra in (
+    ('resolve_backend pg', 'pg', 'postgres', 'postgres'),
+    ('resolve_backend trino', 'trino', 'trino', 'trino'),
+):
+    _patch_conn(conn_type)
+    try:
+        resolve_backend(conn_id)
+    except MissingExtraError as exc:
+        assert exc.extra == expected_extra, (label, exc.extra)
+        assert f'airsql[{expected_extra}]' in str(exc), (label, str(exc))
+        errors.append([label, exc.extra])
+    else:
+        raise AssertionError(f'{label} did not raise MissingExtraError')
+
+print(
+    '__AIRSQL_PROBE_RESULT__'
+    + json.dumps(
+        {'backend': type(backend).__name__, 'dialect': backend.dialect, 'errors': errors}
+    )
+)
 """
 
 _BLOCKED_PANDAS_PROBE = """
@@ -1694,5 +1959,87 @@ except MissingExtraError as exc:
 else:
     raise AssertionError('analyze_sql did not raise MissingExtraError')
 assert 'sqlglot' not in sys.modules
+print('__AIRSQL_PROBE_RESULT__' + json.dumps(payload))
+"""
+
+_BLOCKED_TRINO_PROBE = """
+import json
+import sys
+
+BLOCKED = ('airflow.providers.trino', 'trino')
+
+
+class _Blocker:
+    def find_spec(self, fullname, path=None, target=None):
+        if any(fullname == name or fullname.startswith(name + '.') for name in BLOCKED):
+            raise ModuleNotFoundError(f'blocked for test: {fullname}', name=fullname)
+        return None
+
+
+sys.meta_path.insert(0, _Blocker())
+for name in list(sys.modules):
+    if any(name == blocked or name.startswith(blocked + '.') for blocked in BLOCKED):
+        del sys.modules[name]
+
+from airsql._extras import MissingExtraError
+from airsql.backends.trino import TrinoBackend
+
+assert 'trino' not in sys.modules, 'trino imported while importing airsql.backends.trino'
+assert 'airflow.providers.trino' not in sys.modules
+backend = TrinoBackend('trino_conn')
+try:
+    backend.read_records('SELECT 1')
+except MissingExtraError as exc:
+    assert exc.extra == 'trino', exc.extra
+    assert exc.package == 'apache-airflow-providers-trino', exc.package
+    assert 'airsql[trino]' in str(exc), str(exc)
+    payload = {'extra': exc.extra, 'package': exc.package, 'message': str(exc)}
+else:
+    raise AssertionError('TrinoBackend.read_records did not raise MissingExtraError')
+assert 'trino' not in sys.modules
+print('__AIRSQL_PROBE_RESULT__' + json.dumps(payload))
+"""
+
+_BLOCKED_DUCKDB_PROBE = """
+import json
+import sys
+from pathlib import Path
+
+BLOCKED = ('duckdb',)
+
+
+class _Blocker:
+    def find_spec(self, fullname, path=None, target=None):
+        if any(fullname == name or fullname.startswith(name + '.') for name in BLOCKED):
+            raise ModuleNotFoundError(f'blocked for test: {fullname}', name=fullname)
+        return None
+
+
+sys.meta_path.insert(0, _Blocker())
+for name in list(sys.modules):
+    if any(name == blocked or name.startswith(blocked + '.') for blocked in BLOCKED):
+        del sys.modules[name]
+
+from airsql._extras import MissingExtraError
+from airsql.backends.duckdb import DuckDBBackend, DuckDBExecutionPolicy
+
+assert 'duckdb' not in sys.modules, 'duckdb imported while importing airsql.backends.duckdb'
+backend = DuckDBBackend(
+    'duck_conn',
+    policy=DuckDBExecutionPolicy(
+        allowed_directories=(Path('.'),),
+        available_os_memory_mb=1024,
+    ),
+)
+try:
+    backend.read_records('SELECT 1')
+except MissingExtraError as exc:
+    assert exc.extra == 'duckdb', exc.extra
+    assert exc.package == 'duckdb', exc.package
+    assert 'airsql[duckdb]' in str(exc), str(exc)
+    payload = {'extra': exc.extra, 'package': exc.package, 'message': str(exc)}
+else:
+    raise AssertionError('DuckDBBackend.read_records did not raise MissingExtraError')
+assert 'duckdb' not in sys.modules
 print('__AIRSQL_PROBE_RESULT__' + json.dumps(payload))
 """
