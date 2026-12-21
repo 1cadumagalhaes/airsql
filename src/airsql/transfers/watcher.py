@@ -8,7 +8,7 @@ import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, cast
 
 from airflow.sdk import Asset, BaseSensorOperator, TaskGroup
 from airflow.sdk.exceptions import (
@@ -20,7 +20,12 @@ from airflow.sdk.exceptions import (
 from airflow.triggers.base import BaseTrigger, TriggerEvent
 
 from airsql import _recovery
-from airsql._assets import WriteMetrics, init_auto_outlets, publish_write_metrics
+from airsql._assets import (
+    AssetPartitionKeyInput,
+    WriteMetrics,
+    init_auto_outlets,
+    publish_write_metrics,
+)
 from airsql._lineage import build_openlineage_facets
 from airsql._recovery import _parse_version_tuple
 from airsql.operators import split_operator_kwargs
@@ -49,6 +54,7 @@ from airsql.transfers.multi import (
     _rendered_destination_info,
     _resolve_destination,
     _resolve_item_id,
+    _resolve_operator_partition_key,
     _sanitize_bounded_text,
     _strip_outlet_events,
     _validate_shared_defaults,
@@ -112,6 +118,7 @@ _PRODUCER_TERMINAL_STATES = frozenset({
 })
 _BATCH_XCOM_KEYS = ('multi_transfer_results', 'return_value')
 _VALID_MODES = frozenset({'single_task', 'watcher'})
+_UNSET_PARTITION_KEY: Final[object] = object()
 _WATCHER_ONLY_DEFAULTS: dict[str, object] = {
     'poke_interval': 5.0,
     'timeout': 3600.0,
@@ -890,6 +897,8 @@ class MultiTransferWatcherSensor(BaseSensorOperator):
         self,
         context: Context,
         result: Mapping[str, Any] | None,
+        *,
+        partition_key: object = _UNSET_PARTITION_KEY,
     ) -> None:
         if not self.emit_asset or self.item_config.get('emit_asset', True) is False:
             return
@@ -919,6 +928,18 @@ class MultiTransferWatcherSensor(BaseSensorOperator):
             return
         if not isinstance(result, Mapping):
             return
+        resolved_pk: AssetPartitionKeyInput = (
+            cast('AssetPartitionKeyInput', partition_key)
+            if partition_key is not _UNSET_PARTITION_KEY
+            else _resolve_operator_partition_key(
+                self,
+                cast(
+                    'AssetPartitionKeyInput',
+                    self.item_config.get('asset_partition_key'),
+                ),
+                context,
+            )
+        )
         prefer_extracted = self.direction == 'postgres_to_gcs'
         if summary is not None:
             op_fallback = (
@@ -947,6 +968,7 @@ class MultiTransferWatcherSensor(BaseSensorOperator):
                     ),
                     prefer_extracted_rows=prefer_extracted,
                 ),
+                partition_key=resolved_pk,
             )
             return
         op_name = str(result.get('operation_type') or self.direction) or None
@@ -960,6 +982,7 @@ class MultiTransferWatcherSensor(BaseSensorOperator):
                 operation=op_name,
                 prefer_extracted_rows=prefer_extracted,
             ),
+            partition_key=resolved_pk,
         )
 
     def _execute_fallback_item(self, context: Context) -> dict[str, Any]:
@@ -998,7 +1021,11 @@ class MultiTransferWatcherSensor(BaseSensorOperator):
         result['error'] = None
         result['fallback_executed'] = True
         self.last_result = result
-        self._publish_watcher_outcome(context, result)
+        self._publish_watcher_outcome(
+            context,
+            result,
+            partition_key=getattr(op, 'asset_partition_key', None),
+        )
         return result
 
     def execute(self, context: Context) -> Any:  # noqa: ANN401

@@ -21,10 +21,12 @@ from airflow.sdk.exceptions import AirflowException, AirflowSkipException, TaskD
 
 from airsql import enums
 from airsql._assets import (
+    AssetPartitionKeyInput,
     WriteMetrics,
     init_auto_outlets,
     publish_write_metrics,
     redact_secret_text,
+    render_asset_partition_key,
     suppress_auto_outlets,
 )
 from airsql._lineage import build_openlineage_facets, is_transient_staging_uri
@@ -275,6 +277,20 @@ def _detached_dag_context() -> Generator[None]:
         yield
     finally:
         _DagContext.pop()
+
+
+def _resolve_operator_partition_key(
+    op: BaseOperator,
+    raw_pk: AssetPartitionKeyInput,
+    context: Mapping[str, Any] | None,
+) -> AssetPartitionKeyInput:
+    """Render templated partition keys via ``op`` while preserving callables."""
+    if raw_pk is None or callable(raw_pk) or not isinstance(context, Mapping):
+        return raw_pk
+    return render_asset_partition_key(
+        raw_pk,
+        lambda item: op.render_template(item, cast('Context', context)),
+    )
 
 
 def _strip_outlet_events(context: Context) -> Context:
@@ -2427,6 +2443,23 @@ class MultiTransferOperator(BaseOperator):
             context, to_run, state, first_error, cancel_event
         )
 
+    def _resolve_batch_item_partition_key(
+        self,
+        raw_idx: int,
+        prepared_by_idx: Mapping[int, _PreparedItem],
+        context: Context,
+    ) -> AssetPartitionKeyInput:
+        if raw_idx in prepared_by_idx:
+            return cast(
+                'AssetPartitionKeyInput',
+                getattr(prepared_by_idx[raw_idx].op, 'asset_partition_key', None),
+            )
+        if not (0 <= raw_idx < len(self._resolved_items)):
+            return None
+        _direction, cfg, _fallback_dest = self._resolved_items[raw_idx]
+        raw_pk = cast('AssetPartitionKeyInput', cfg.get('asset_partition_key'))
+        return _resolve_operator_partition_key(self, raw_pk, context)
+
     def _publish_batch_asset_events(
         self,
         context: Context,
@@ -2458,6 +2491,9 @@ class MultiTransferOperator(BaseOperator):
                 ),
             ])
             succeeded_uris.update(asset.uri for asset in item_outlets)
+            item_partition_key = self._resolve_batch_item_partition_key(
+                raw_idx, prepared_by_idx, context
+            )
             prefer_extracted = str(r.get('direction') or '') == 'postgres_to_gcs'
             if summary is not None:
                 publish_write_metrics(
@@ -2479,6 +2515,7 @@ class MultiTransferOperator(BaseOperator):
                         ),
                         prefer_extracted_rows=prefer_extracted,
                     ),
+                    partition_key=item_partition_key,
                 )
             else:
                 publish_write_metrics(
@@ -2491,6 +2528,7 @@ class MultiTransferOperator(BaseOperator):
                         operation=str(r.get('direction') or '') or None,
                         prefer_extracted_rows=prefer_extracted,
                     ),
+                    partition_key=item_partition_key,
                 )
         if not succeeded_uris:
             suppress_auto_outlets(self)

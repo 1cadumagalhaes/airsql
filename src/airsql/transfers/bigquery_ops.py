@@ -19,8 +19,10 @@ from airsql._assets import (
     WriteMetrics,
     init_auto_outlets,
     publish_write_metrics,
+    render_asset_partition_key,
     resolve_target_assets,
     suppress_auto_outlets,
+    validate_asset_partition_key_spec,
 )
 from airsql._extras import require_attr, require_module
 from airsql._lineage import (
@@ -57,10 +59,12 @@ if TYPE_CHECKING:
     from datetime import datetime
     from types import ModuleType
 
+    import jinja2
     from airflow.providers.google.cloud.hooks.bigquery import BigQueryHook
     from airflow.sdk import Context
     from google.cloud import bigquery
 
+    from airsql._assets import AssetPartitionKeyInput
     from airsql._recovery import ExternalJobState, ReconciledJob, RecoveryPhase
     from airsql.storage import StoragePathLike
 else:
@@ -581,6 +585,8 @@ class _BigQueryAssetOperator(BaseOperator):
     cancel_on_kill: bool
     durable: bool
     job_timeout_ms: int | None
+    asset_partition_key: AssetPartitionKeyInput = None
+    _asset_partition_key_template: AssetPartitionKeyInput = None
     last_summary: OperationSummary | None
     _active_bq_job: tuple[str, str | None, str | None] | None
     _last_file_metrics: tuple[int, bool, int | None] | None
@@ -608,6 +614,24 @@ class _BigQueryAssetOperator(BaseOperator):
 
     def _openlineage_schemas(self) -> dict[str, dict[str, str]]:
         return {}
+
+    def render_template_fields(
+        self,
+        context: Context,
+        jinja_env: jinja2.Environment | None = None,
+    ) -> None:
+        """Render template fields and templated asset partition keys."""
+        super().render_template_fields(context, jinja_env)
+        raw_pk = (
+            self._asset_partition_key_template
+            if self._asset_partition_key_template is not None
+            else self.asset_partition_key
+        )
+        if raw_pk is not None:
+            self.asset_partition_key = render_asset_partition_key(
+                raw_pk,
+                lambda val: self.render_template(val, context, jinja_env),
+            )
 
     def get_openlineage_facets_on_start(self) -> object:
         """Return OpenLineage facets from operator inlets and outlets."""
@@ -779,6 +803,7 @@ class _BigQueryAssetOperator(BaseOperator):
             summary=summary,
             target_assets=self._target_assets(),
             metrics=WriteMetrics(rows_measured=rows_measured),
+            partition_key=self.asset_partition_key,
         )
         return summary
 
@@ -1294,7 +1319,10 @@ def _resolve_copy_location(
 class BigQueryCopyTableOperator(_BigQueryAssetOperator):
     """Copy one or more BigQuery source tables into a destination table."""
 
-    template_fields: Collection[str] = ('source_table_ids', 'destination_table_id')
+    template_fields: Collection[str] = (
+        'source_table_ids',
+        'destination_table_id',
+    )
     ui_color = '#4285f4'
     _default_operation = 'bigquery_copy'
 
@@ -1314,8 +1342,10 @@ class BigQueryCopyTableOperator(_BigQueryAssetOperator):
         cancel_on_kill: bool = True,
         durable: bool = True,
         job_timeout_ms: int | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
+        validate_asset_partition_key_spec(asset_partition_key)
         raw_sources = (
             [source_tables]
             if isinstance(source_tables, Table | str)
@@ -1352,6 +1382,9 @@ class BigQueryCopyTableOperator(_BigQueryAssetOperator):
         self.location = eff_loc
         self.emit_asset = emit_asset
         self.is_dry_run = dry_run
+        self.asset_partition_key = self._asset_partition_key_template = (
+            asset_partition_key
+        )
         self._init_recovery_options(
             deferrable=deferrable,
             poll_interval=poll_interval,
@@ -1422,6 +1455,42 @@ class BigQueryCopyTableOperator(_BigQueryAssetOperator):
         )
 
 
+def _resolve_load_table_options(
+    destination_table: Table | str,
+    *,
+    location: str | None,
+    schema_fields: Sequence[Mapping[str, Any]] | None,
+    partition_by: str | None,
+    partition_type: str | None,
+    cluster_fields: Sequence[str] | None,
+) -> tuple[
+    str | None,
+    list[dict[str, Any]] | None,
+    str | None,
+    str,
+    list[str] | None,
+]:
+    if isinstance(destination_table, Table):
+        location = location if location is not None else destination_table.location
+        if schema_fields is None:
+            schema_fields = destination_table.schema_fields
+        if partition_by is None:
+            partition_by = destination_table.partition_by
+        if cluster_fields is None:
+            cluster_fields = destination_table.cluster_by or None
+        if partition_type is None and destination_table.partition_type is not None:
+            partition_type = destination_table.partition_type.value
+    eff_pt = partition_type if partition_type is not None else 'DAY'
+    part_type = eff_pt.upper()
+    if part_type not in enums.PartitionType.values():
+        raise ValueError(f'Invalid partition_type {eff_pt!r}')
+    clusters = list(cluster_fields or ())
+    if '' in clusters:
+        raise ValueError('cluster_fields cannot contain empty values')
+    resolved_schema = [dict(f) for f in schema_fields] if schema_fields else None
+    return location, resolved_schema, partition_by, part_type, clusters or None
+
+
 class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
     """Load in-memory records or GCS URIs directly into a BigQuery table."""
 
@@ -1459,8 +1528,10 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
         cancel_on_kill: bool = True,
         durable: bool = True,
         job_timeout_ms: int | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
+        validate_asset_partition_key_spec(asset_partition_key)
         uris, from_source_paths = _resolve_bq_load_sources(
             records, source_uris, source_paths
         )
@@ -1477,39 +1548,21 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
                 storage_conn_id=storage_conn_id,
                 gcp_conn_id=conn_id,
             )
-        if is_tbl:
-            location = location if location is not None else destination_table.location
-            schema_fields = (
-                schema_fields
-                if schema_fields is not None
-                else destination_table.schema_fields
-            )
-            partition_by = (
-                partition_by
-                if partition_by is not None
-                else destination_table.partition_by
-            )
-            cluster_fields = (
-                cluster_fields
-                if cluster_fields is not None
-                else (destination_table.cluster_by or None)
-            )
-        eff_pt = (
-            partition_type
-            if partition_type is not None
-            else (
-                destination_table.partition_type.value
-                if is_tbl and destination_table.partition_type is not None
-                else 'DAY'
-            )
-        )
         wd, cd = _validate_dispositions(write_disposition, create_disposition)
-        part_type = eff_pt.upper()
-        if part_type not in enums.PartitionType.values():
-            raise ValueError(f'Invalid partition_type {eff_pt!r}')
-        clusters = list(cluster_fields or ())
-        if '' in clusters:
-            raise ValueError('cluster_fields cannot contain empty values')
+        (
+            location,
+            resolved_schema,
+            partition_by,
+            part_type,
+            resolved_clusters,
+        ) = _resolve_load_table_options(
+            destination_table,
+            location=location,
+            schema_fields=schema_fields,
+            partition_by=partition_by,
+            partition_type=partition_type,
+            cluster_fields=cluster_fields,
+        )
         destination_table_id = _extract_table_id(destination_table)
         user_supplied_outlets = 'outlets' in kwargs
         if emit_asset:
@@ -1547,13 +1600,16 @@ class BigQueryLoadRecordsOperator(_BigQueryAssetOperator):
         self.gcp_conn_id = conn_id
         self.write_disposition = wd
         self.create_disposition = cd
-        self.schema_fields = [dict(f) for f in schema_fields] if schema_fields else None
+        self.schema_fields = resolved_schema
         self.partition_by = partition_by
         self.partition_type = part_type
-        self.cluster_fields = clusters or None
+        self.cluster_fields = resolved_clusters
         self.location = location
         self.emit_asset = emit_asset
         self.is_dry_run = dry_run
+        self.asset_partition_key = self._asset_partition_key_template = (
+            asset_partition_key
+        )
         self._init_recovery_options(
             deferrable=deferrable,
             poll_interval=poll_interval,

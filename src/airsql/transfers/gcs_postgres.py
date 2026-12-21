@@ -11,8 +11,10 @@ from airsql import modes
 from airsql._assets import (
     init_auto_outlets,
     publish_write_metrics,
+    render_with_partition_key_guard,
     resolve_target_assets,
     suppress_auto_outlets,
+    validate_asset_partition_key_spec,
 )
 from airsql._lineage import build_openlineage_facets, is_transient_staging_uri
 from airsql.storage import (
@@ -28,8 +30,10 @@ from airsql.transfers import _common as cmn
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Mapping, Sequence
 
+    import jinja2
     from airflow.sdk import Context
 
+    from airsql._assets import AssetPartitionKeyInput
     from airsql.schema import SchemaContract
     from airsql.storage import StoragePathLike
 
@@ -40,6 +44,7 @@ _TF = [
     'source_path',
     'delete_where',
     'update_where',
+    'asset_partition_key',
 ]
 
 
@@ -282,6 +287,7 @@ class GCSToPostgresOperator(BaseOperator):
         replace_writer_lock: modes.WriterLockMode | None = None,
         allow_empty_snapshot: bool | None = None,
         schema_contract: SchemaContract | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         user_supplied_outlets = 'outlets' in kwargs
@@ -296,6 +302,7 @@ class GCSToPostgresOperator(BaseOperator):
             raise ValueError('delete_where must not be empty')
         if partition_column is not None and not partition_column.strip():
             raise ValueError('partition_column must not be empty')
+        validate_asset_partition_key_spec(asset_partition_key)
         bkt, obj, norm_source_path = _resolve_init_sources(
             bucket_name, object_name, source_path
         )
@@ -334,12 +341,23 @@ class GCSToPostgresOperator(BaseOperator):
         self.audit_cols_to_exclude = audit_cols_to_exclude
         self._dry_run, self.batch_size = dry_run, batch_size or 50_000
         self.emit_asset = emit_asset
+        self.asset_partition_key: AssetPartitionKeyInput = asset_partition_key
         self.last_summary: modes.OperationSummary | None = None
         self.strategy, self.table_creation = _strategy(self), _creation(self)
         _init_assets(
             self,
             emit_asset=emit_asset,
             user_supplied_outlets=user_supplied_outlets,
+        )
+
+    def render_template_fields(
+        self,
+        context: Context,
+        jinja_env: jinja2.Environment | None = None,
+    ) -> None:
+        """Render template fields while preserving callable asset partition keys."""
+        render_with_partition_key_guard(
+            self, super().render_template_fields, context, jinja_env
         )
 
     def _openlineage_schemas(self) -> dict[str, dict[str, str]]:
@@ -514,6 +532,10 @@ class GCSToPostgresOperator(BaseOperator):
                 **extra_kw,
             )
         publish_write_metrics(
-            s, context, summary=s.last_summary, target_assets=target_assets
+            s,
+            context,
+            summary=s.last_summary,
+            target_assets=target_assets,
+            partition_key=s.asset_partition_key,
         )
         return tbl
