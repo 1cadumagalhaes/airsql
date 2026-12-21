@@ -2299,9 +2299,17 @@ class BigQueryBackend:
         warnings: tuple[str, ...] = ()
         if contract is not None:
             plan = self._sql_contract_plan(
-                (cl, tgt_tid, tgt_loc), sql, target, mode, contract, qp
+                (cl, tgt_tid, tgt_loc),
+                sql,
+                target,
+                mode,
+                contract,
+                qp,
+                allow_target_ddl=False,
             )
             if plan is not None:
+                if plan.add_columns:
+                    raise SchemaContractError(plan.diff, str(target))
                 eff_sql = plan.query_sql
                 warnings = plan.diff.warnings
         bytes_processed, dml_rows = self._query_to_table(
@@ -2447,6 +2455,8 @@ class BigQueryBackend:
         mode: modes.WriteMode,
         contract: SchemaContract,
         qp: Sequence[bq.ScalarQueryParameter | bq.ArrayQueryParameter],
+        *,
+        allow_target_ddl: bool = True,
     ) -> _SqlContractPlan | None:
         cl, tid, loc = ctx
         existed, tgt_spec = self._inspect_table_spec(cl, target, tid)
@@ -2459,7 +2469,7 @@ class BigQueryBackend:
             return None
         src_spec = schema_from_bigquery_fields(pr.schema, from_query=True)
         diff = evaluate_schema_contract(
-            src_spec, tgt_spec, contract, allow_target_ddl=True
+            src_spec, tgt_spec, contract, allow_target_ddl=allow_target_ddl
         )
         if not diff.is_compatible:
             raise SchemaContractError(diff, str(target))

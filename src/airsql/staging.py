@@ -148,6 +148,7 @@ class StagedValidationError(_BaseException):
         target_table: str | None = None,
         promoted: bool = False,
         results: tuple[CheckExecutionResult, ...] = (),
+        publish_result: StagedPublishResult | None = None,
     ) -> None:
         self.phase = phase
         self.check_name = check_name
@@ -155,6 +156,7 @@ class StagedValidationError(_BaseException):
         self.target_table = target_table
         self.promoted = promoted
         self.results = tuple(results)
+        self.publish_result = publish_result
         super().__init__(redact_secret_text(message))
 
 
@@ -173,6 +175,7 @@ class StagedCheckFailedError(StagedValidationError):
         target_table: str | None = None,
         promoted: bool = False,
         results: tuple[CheckExecutionResult, ...] = (),
+        publish_result: StagedPublishResult | None = None,
     ) -> None:
         self.row = row
         self.sql_executed = (
@@ -186,13 +189,14 @@ class StagedCheckFailedError(StagedValidationError):
             target_table=target_table,
             promoted=promoted,
             results=results,
+            publish_result=publish_result,
         )
 
 
 class StagedCheckTimeoutError(StagedValidationError, TimeoutError):
     """Raised when a staged validation check exceeds its timeout or deadline."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         message: str,
         *,
@@ -203,6 +207,7 @@ class StagedCheckTimeoutError(StagedValidationError, TimeoutError):
         target_table: str | None = None,
         promoted: bool = False,
         results: tuple[CheckExecutionResult, ...] = (),
+        publish_result: StagedPublishResult | None = None,
     ) -> None:
         self.timeout_seconds = timeout_seconds
         super().__init__(
@@ -213,6 +218,7 @@ class StagedCheckTimeoutError(StagedValidationError, TimeoutError):
             target_table=target_table,
             promoted=promoted,
             results=results,
+            publish_result=publish_result,
         )
 
 
@@ -1159,15 +1165,21 @@ def _target_match_keys(
             (None, dataset, name),
         }
         return keys, dataset, name
-    schema, raw_name = target.split_postgres_name()
-    clean_schema = schema.strip('"')
-    clean_name = raw_name.strip('"')
-    ns = clean_schema.lower()
-    nn = clean_name.lower()
-    keys = {(None, ns, nn)}
-    if ns == 'public':
-        keys.add((None, None, nn))
-    return keys, ns, nn
+    if target.temporary and target.temporary_mode == 'session':
+        _, raw_name = target.effective_postgres_name()
+        ns = 'pg_temp'
+        nn = raw_name.strip('"').lower()
+        return {(None, ns, nn)}, ns, nn
+    if '.' in target.table_name or target.temp_schema:
+        schema, raw_name = target.split_postgres_name()
+        ns = schema.strip('"').lower()
+        nn = raw_name.strip('"').lower()
+        keys = {(None, ns, nn)}
+        if ns == 'public':
+            keys.add((None, None, nn))
+        return keys, ns, nn
+    nn = target.table_name.strip('"').lower()
+    return {(None, None, nn)}, '', nn
 
 
 def _candidate_sql_ref(
@@ -1382,8 +1394,17 @@ def bind_check_sql_to_candidate(
 
     if dialect == 'postgres':
         cand_id = _pg_candidate_identifier(candidate, TableIdentifier)
-        tgt_id = TableIdentifier.from_table(target, dialect='postgres')
-        default_schema = tgt_id.schema or 'public'
+        if target.temporary and target.temporary_mode == 'session':
+            _, rel = target.effective_postgres_name()
+            tgt_id = TableIdentifier(schema='pg_temp', name=rel)
+            default_schema: str | None = 'pg_temp'
+        elif '.' in target.table_name or target.temp_schema:
+            schema, rel = target.split_postgres_name()
+            tgt_id = TableIdentifier(schema=schema, name=rel)
+            default_schema = 'public' if schema == 'public' else None
+        else:
+            tgt_id = TableIdentifier(name=target.table_name)
+            default_schema = None
         default_catalog: str | None = None
         replacements: list[tuple[Any, Any]] = [(tgt_id, cand_id)]
     else:
@@ -1975,18 +1996,24 @@ def _run_check_phase(
         t0 = time.monotonic()
         eff_timeout = _effective_check_timeout(check, run_ctx.deadline)
         if eff_timeout is not None and eff_timeout <= 0:
+            msg = (
+                f'Post-publish check {check.name!r} timed out after target '
+                f'{run_ctx.target_label!r} was already promoted (deadline exceeded)'
+                if phase == 'post_publish'
+                else f'Validation deadline exceeded before check {check.name!r}'
+            )
             res = CheckExecutionResult(
                 name=check.name,
                 phase=phase,
                 passed=False,
                 relation=relation,
                 duration_seconds=0.0,
-                error=f'Validation deadline exceeded before check {check.name!r}',
+                error=msg,
                 timed_out=True,
             )
             results.append(res)
             raise StagedCheckTimeoutError(
-                f'Validation deadline exceeded before check {check.name!r}',
+                msg,
                 timeout_seconds=0.0,
                 phase=phase,
                 check_name=check.name,
@@ -2011,7 +2038,12 @@ def _run_check_phase(
         except Exception as exc:
             dur = time.monotonic() - t0
             if _is_timeout_error(exc):
-                msg = f'Staged check {check.name!r} timed out after {dur:.2f}s'
+                msg = (
+                    f'Post-publish check {check.name!r} timed out after target '
+                    f'{run_ctx.target_label!r} was already promoted ({dur:.2f}s)'
+                    if phase == 'post_publish'
+                    else f'Staged check {check.name!r} timed out after {dur:.2f}s'
+                )
                 results.append(
                     CheckExecutionResult(
                         name=check.name,
@@ -2040,7 +2072,12 @@ def _run_check_phase(
         if (eff_timeout is not None and dur > eff_timeout) or (
             run_ctx.deadline is not None and now > run_ctx.deadline
         ):
-            msg = f'Staged check {check.name!r} timed out after {dur:.2f}s'
+            msg = (
+                f'Post-publish check {check.name!r} timed out after target '
+                f'{run_ctx.target_label!r} was already promoted ({dur:.2f}s)'
+                if phase == 'post_publish'
+                else f'Staged check {check.name!r} timed out after {dur:.2f}s'
+            )
             results.append(
                 CheckExecutionResult(
                     name=check.name,
@@ -2069,7 +2106,12 @@ def _run_check_phase(
                 if not first_row
                 else f'failed with row {first_row!s}'
             )
-            msg = f'Staged check {check.name!r} {reason}'
+            msg = (
+                f'Post-publish check {check.name!r} failed after target '
+                f'{run_ctx.target_label!r} was already promoted: {reason}'
+                if phase == 'post_publish'
+                else f'Staged check {check.name!r} {reason}'
+            )
             results.append(
                 CheckExecutionResult(
                     name=check.name,
@@ -2218,6 +2260,42 @@ def _promote_candidate(  # noqa: PLR0913
         ),
     )
     return rows_loaded, promo_bytes
+
+
+def _finalize_post_publish(
+    checks: Sequence[StagedCheck],
+    *,
+    run_ctx: _CheckRunContext,
+    base_result: StagedPublishResult,
+) -> StagedPublishResult:
+    try:
+        post_results = _run_check_phase(
+            checks,
+            phase='post_publish',
+            run_ctx=run_ctx,
+            promoted=True,
+            prior_results=base_result.pre_publish_results,
+        )
+    except StagedValidationError as exc:
+        exc.publish_result = replace(
+            base_result,
+            post_publish_results=tuple(
+                r for r in exc.results if r.phase == 'post_publish'
+            ),
+        )
+        raise
+    except Exception as exc:
+        raise StagedValidationError(
+            f'Post-publish validation raised {type(exc).__name__} after target '
+            f'{run_ctx.target_label!r} was already promoted: {exc}',
+            phase='post_publish',
+            candidate_table=run_ctx.candidate_label,
+            target_table=run_ctx.target_label,
+            promoted=True,
+            results=base_result.pre_publish_results,
+            publish_result=base_result,
+        ) from exc
+    return replace(base_result, post_publish_results=tuple(post_results))
 
 
 def execute_staged_replace(  # noqa: PLR0913
@@ -2386,13 +2464,6 @@ def execute_staged_replace(  # noqa: PLR0913
                 log=log,
             )
 
-    post_results = _run_check_phase(
-        config.post_publish_checks,
-        phase='post_publish',
-        run_ctx=run_ctx,
-        promoted=True,
-        prior_results=pre_results,
-    )
     summary = modes.OperationSummary(
         operation_type='staged_replace',
         rows_extracted=staged_rows,
@@ -2402,7 +2473,7 @@ def execute_staged_replace(  # noqa: PLR0913
         validation_warnings=warnings,
         bytes_processed=bytes_processed,
     )
-    return StagedPublishResult(
+    base_result = StagedPublishResult(
         target_table=target_label,
         candidate_table=candidate_label,
         attempt=attempt,
@@ -2411,7 +2482,12 @@ def execute_staged_replace(  # noqa: PLR0913
         cleaned_up=cleaned_up,
         summary=summary,
         pre_publish_results=tuple(pre_results),
-        post_publish_results=tuple(post_results),
+        post_publish_results=(),
         approval_verification=approval_verification,
         target_snapshot_before=snapshot_before,
+    )
+    return _finalize_post_publish(
+        config.post_publish_checks,
+        run_ctx=run_ctx,
+        base_result=base_result,
     )
