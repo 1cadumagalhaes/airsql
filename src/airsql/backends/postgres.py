@@ -14,6 +14,13 @@ from uuid import uuid4
 from airsql import backends as _bk
 from airsql import modes
 from airsql._extras import require_attr, require_module
+from airsql.scd2 import (
+    SCD2DuplicateKeyError,
+    SCD2LateArrivalError,
+    SCD2ValidationError,
+    build_postgres_scd2_statements,
+    resolve_scd2_columns,
+)
 from airsql.schema import (
     ColumnSpec,
     SchemaContractError,
@@ -38,6 +45,7 @@ if TYPE_CHECKING:
 
     from airsql.planner.alloydb_fdw import ForeignTableMetadata
     from airsql.planner.capabilities import ConnectorCapabilities, EngineKind
+    from airsql.scd2 import PostgresSCD2Statements, ResolvedSCD2Plan
     from airsql.schema import SchemaContract, SchemaDiff
     from airsql.table import Table
 
@@ -227,6 +235,130 @@ def _project_query(
         pg_sql.SQL(', ').join(exprs), raw, pg_sql.Identifier(alias)
     )
     return cols, query
+
+
+def _filter_scd2_target_spec(tgt_spec: SchemaSpec, mode: modes.SCD2) -> SchemaSpec:
+    excluded = {mode.valid_from_column, mode.valid_to_column}
+    if mode.is_current_column is not None:
+        excluded.add(mode.is_current_column)
+    return SchemaSpec(
+        columns=tuple(c for c in tgt_spec.columns if c.name not in excluded),
+        dialect=tgt_spec.dialect,
+    )
+
+
+def _project_scd2_query(
+    raw: SQL,
+    diff: SchemaDiff,
+    src_spec: SchemaSpec,
+    mode: modes.SCD2,
+    *,
+    alias: str,
+) -> Composed:
+    pg_sql = _pg_sql()
+    cols, exprs = _projection_exprs(diff)
+    included = set(cols)
+    src_names = {col.name for col in src_spec.columns}
+    control_cols: list[str] = []
+    if mode.effective_at_column is not None:
+        control_cols.append(mode.effective_at_column)
+    if mode.deduplicate_order_by is not None:
+        control_cols.extend(mode.deduplicate_order_by)
+    for name in dict.fromkeys(control_cols):
+        if name in src_names and name not in included:
+            exprs.append(pg_sql.Identifier(name))
+            included.add(name)
+    return pg_sql.SQL('SELECT {} FROM ({}) AS {}').format(
+        pg_sql.SQL(', ').join(exprs), raw, pg_sql.Identifier(alias)
+    )
+
+
+def _count_query(cur: Cursor[Any], stmt: Composed) -> int:
+    cur.execute(stmt)
+    row = cur.fetchone()
+    return int(row[0]) if row and row[0] is not None else 0
+
+
+def _probe_scd2_raw_meta(
+    cur: Cursor[Any], raw_ident: Identifier, raw_name: str
+) -> tuple[list[str], dict[str, str]]:
+    pg_sql = _pg_sql()
+    cur.execute(
+        'SELECT a.attname, format_type(a.atttypid, a.atttypmod) '
+        'FROM pg_attribute a '
+        'WHERE a.attrelid = to_regclass(%s) AND a.attnum > 0 AND NOT a.attisdropped '
+        'ORDER BY a.attnum',
+        (f'pg_temp.{raw_name}',),
+    )
+    raw_meta = [(str(n), str(t)) for n, t in cur.fetchall()]
+    if not raw_meta:
+        cur.execute(pg_sql.SQL('SELECT * FROM {} WHERE false').format(raw_ident))
+        raw_meta = [(str(d.name), 'TEXT') for d in (cur.description or ())]
+    return [n for n, _ in raw_meta], dict(raw_meta)
+
+
+def _validate_scd2_source(
+    cur: Cursor[Any],
+    stmts: PostgresSCD2Statements,
+    plan: ResolvedSCD2Plan,
+) -> None:
+    null_keys = _count_query(cur, stmts.check_null_keys)
+    if null_keys > 0:
+        raise SCD2ValidationError(
+            f'SCD2 source contains {null_keys} row(s) with NULL business key(s) '
+            f'in {plan.business_keys}'
+        )
+    if (
+        stmts.check_null_effective_at is not None
+        and _count_query(cur, stmts.check_null_effective_at) > 0
+    ):
+        raise SCD2ValidationError(
+            'SCD2 source contains NULL value(s) in effective_at_column '
+            f'{plan.effective_at_column!r}'
+        )
+    if (
+        stmts.check_open_bound is not None
+        and _count_query(cur, stmts.check_open_bound) > 0
+    ):
+        raise SCD2ValidationError(
+            'SCD2 source contains effective_at value(s) >= open_valid_to '
+            f'({plan.open_valid_to_iso})'
+        )
+    if stmts.check_duplicate_keys is not None:
+        dup_groups = _count_query(cur, stmts.check_duplicate_keys)
+        if dup_groups > 0:
+            raise SCD2DuplicateKeyError(
+                f'SCD2 source contains duplicate business keys across {dup_groups} '
+                f'key group(s) on {plan.business_keys}'
+            )
+
+
+def _run_scd2_incremental(
+    cur: Cursor[Any], target: Table, stmts: PostgresSCD2Statements
+) -> int:
+    if (
+        stmts.lock_target is None
+        or stmts.create_actions is None
+        or stmts.close_superseded is None
+        or stmts.insert_versions is None
+    ):
+        raise SCD2ValidationError('SCD2 incremental statements were not generated')
+    cur.execute(stmts.lock_target)
+    if stmts.check_late_arrival is not None:
+        late = _count_query(cur, stmts.check_late_arrival)
+        if late > 0:
+            raise SCD2LateArrivalError(
+                f'SCD2 source contains {late} late-arriving or conflicting '
+                f'row(s) for {target}'
+            )
+    elif stmts.delete_late_arrival is not None:
+        cur.execute(stmts.delete_late_arrival)
+    cur.execute(stmts.create_actions)
+    cur.execute(stmts.close_superseded)
+    closed = max(cur.rowcount or 0, 0)
+    cur.execute(stmts.insert_versions)
+    inserted = max(cur.rowcount or 0, 0)
+    return closed + inserted
 
 
 def _probe_catalog_meta(
@@ -1247,6 +1379,7 @@ class PostgresBackend:
                 qp,
                 allow_target_ddl=not reader_safe,
                 require_existing=reader_safe,
+                mode=mode,
             )
             return _sum(op, t0, 'sql', dry=True, errors=errors, warnings=warnings)
         if is_session_temp(target) and not self.in_session:
@@ -1288,6 +1421,11 @@ class PostgresBackend:
     ) -> modes.OperationSummary:
         if isinstance(mode, modes.ExecuteDDL):
             raise TypeError('ExecuteDDL mode is not supported for write_dataframe')
+        if isinstance(mode, modes.SCD2):
+            raise TypeError(
+                'SCD2 mode is not supported for write_dataframe; '
+                'use SQL execution (execute_sql_to_table)'
+            )
         contract = (
             schema_contract if schema_contract is not None else target.schema_contract
         )
@@ -1367,6 +1505,7 @@ class PostgresBackend:
         *,
         allow_target_ddl: bool = True,
         require_existing: bool = False,
+        mode: modes.WriteMode | None = None,
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         pg_sql = _pg_sql()
         cur.execute(pg_sql.SQL('EXPLAIN {}').format(raw), qp)
@@ -1378,6 +1517,8 @@ class PostgresBackend:
         tgt_spec = self._schema_spec(cur, target)
         if not tgt_spec.columns:
             return (), ()
+        if isinstance(mode, modes.SCD2):
+            tgt_spec = _filter_scd2_target_spec(tgt_spec, mode)
         diff = evaluate_schema_contract(
             src_spec,
             tgt_spec,
@@ -1395,6 +1536,7 @@ class PostgresBackend:
         *,
         allow_target_ddl: bool = True,
         require_existing: bool = False,
+        mode: modes.WriteMode | None = None,
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         raw = _pg_sql().SQL(_lit(normalized))
         if is_session_temp(target) and self.in_session:
@@ -1407,6 +1549,7 @@ class PostgresBackend:
                     contract,
                     allow_target_ddl=allow_target_ddl,
                     require_existing=require_existing,
+                    mode=mode,
                 )
         with self._rollback_cur() as cur:
             cur.execute('SET LOCAL TRANSACTION READ ONLY')
@@ -1418,6 +1561,7 @@ class PostgresBackend:
                 contract,
                 allow_target_ddl=allow_target_ddl,
                 require_existing=require_existing,
+                mode=mode,
             )
 
     def _dry_run_df_contract(
@@ -1529,6 +1673,62 @@ class PostgresBackend:
             pg_sql.SQL(', ').join(exprs), raw
         )
 
+    def _run_sql_existing_contract(
+        self,
+        cur: Cursor[Any],
+        normalized: str,
+        raw: SQL,
+        target: Table,
+        mode: modes.WriteMode,
+        existing: Identifier,
+        qp: dict[str, Any] | None,
+        contract: SchemaContract,
+    ) -> tuple[int, bool, tuple[str, ...]]:
+        pg_sql = _pg_sql()
+        tgt_spec = self._schema_spec(cur, target)
+        if not tgt_spec.columns:
+            rows, created = self._run_sql(cur, normalized, target, mode, qp)
+            return rows, created, ()
+        src_spec = self._probe_sql_schema(cur, raw, qp)
+        eval_tgt_spec = (
+            _filter_scd2_target_spec(tgt_spec, mode)
+            if isinstance(mode, modes.SCD2)
+            else tgt_spec
+        )
+        diff = evaluate_schema_contract(
+            src_spec, eval_tgt_spec, contract, allow_target_ddl=True
+        )
+        if not diff.is_compatible:
+            raise SchemaContractError(diff, str(target))
+        warnings = diff.warnings
+        self._evolve_target_columns(cur, existing, diff, mode, contract)
+        if isinstance(mode, modes.SCD2):
+            proj_query = _project_scd2_query(
+                raw, diff, src_spec, mode, alias='_src_raw'
+            )
+            rows, created = self._exec_scd2(cur, target, proj_query, mode, qp)
+            return rows, created, warnings
+        if isinstance(mode, modes.Merge):
+            cols, proj_query = _project_query(raw, diff, alias='_src_raw')
+            merged = self._exec_merge(
+                cur,
+                target,
+                pg_sql.Identifier('_src'),
+                cols,
+                mode,
+                raw=proj_query,
+                qp=qp,
+            )
+            return merged, False, warnings
+        write_tid = self._prep(cur, target, mode, qp)
+        if write_tid is not None:
+            rows = self._insert_projected(cur, write_tid, diff, raw, qp)
+            return rows, False, warnings
+        _, proj_raw = _project_query(raw, diff, alias='_src_raw')
+        create_raw = self._contract_create_raw(cur, proj_raw, target, contract, qp)
+        self._create_sql(cur, target, _ident(target), create_raw, qp)
+        return max(cur.rowcount or 0, 0), True, warnings
+
     def _run_sql_contract(
         self,
         cur: Cursor[Any],
@@ -1543,40 +1743,14 @@ class PostgresBackend:
         existing = self._resolve_existing_ident(cur, target)
         if isinstance(mode, modes.FailIfExists) and existing is not None:
             raise ValueError(f'Table {target} already exists')
-        warnings: tuple[str, ...] = ()
         if existing is not None:
-            tgt_spec = self._schema_spec(cur, target)
-            if not tgt_spec.columns:
-                rows, created = self._run_sql(cur, normalized, target, mode, qp)
-                return rows, created, warnings
-            src_spec = self._probe_sql_schema(cur, raw, qp)
-            diff = evaluate_schema_contract(
-                src_spec, tgt_spec, contract, allow_target_ddl=True
+            return self._run_sql_existing_contract(
+                cur, normalized, raw, target, mode, existing, qp, contract
             )
-            if not diff.is_compatible:
-                raise SchemaContractError(diff, str(target))
-            warnings = diff.warnings
-            self._evolve_target_columns(cur, existing, diff, mode, contract)
-            if isinstance(mode, modes.Merge):
-                cols, proj_query = _project_query(raw, diff, alias='_src_raw')
-                merged = self._exec_merge(
-                    cur,
-                    target,
-                    pg_sql.Identifier('_src'),
-                    cols,
-                    mode,
-                    raw=proj_query,
-                    qp=qp,
-                )
-                return merged, False, warnings
-            write_tid = self._prep(cur, target, mode, qp)
-            if write_tid is not None:
-                rows = self._insert_projected(cur, write_tid, diff, raw, qp)
-                return rows, False, warnings
-            _, proj_raw = _project_query(raw, diff, alias='_src_raw')
-            create_raw = self._contract_create_raw(cur, proj_raw, target, contract, qp)
-            self._create_sql(cur, target, _ident(target), create_raw, qp)
-            return max(cur.rowcount or 0, 0), True, warnings
+        if isinstance(mode, modes.SCD2):
+            create_raw = self._contract_create_raw(cur, raw, target, contract, qp)
+            rows, created = self._exec_scd2(cur, target, create_raw, mode, qp)
+            return rows, created, ()
         if isinstance(mode, modes.Merge):
             cur.execute(
                 pg_sql.SQL('SELECT * FROM ({}) AS _src WHERE false').format(raw), qp
@@ -1591,11 +1765,11 @@ class PostgresBackend:
                 raw=raw,
                 qp=qp,
             )
-            return merged, False, warnings
+            return merged, False, ()
         self._prep(cur, target, mode, qp)
         create_raw = self._contract_create_raw(cur, raw, target, contract, qp)
         self._create_sql(cur, target, _ident(target), create_raw, qp)
-        return max(cur.rowcount or 0, 0), True, warnings
+        return max(cur.rowcount or 0, 0), True, ()
 
     def _run_df_contract(
         self,
@@ -1793,7 +1967,7 @@ class PostgresBackend:
                     qp,
                 )
             return existing
-        if isinstance(mode, (modes.Merge, modes.ExecuteDDL)):
+        if isinstance(mode, (modes.Merge, modes.ExecuteDDL, modes.SCD2)):
             raise TypeError(f'{type(mode).__name__} cannot be prepared')
         assert_never(mode)
 
@@ -1916,6 +2090,8 @@ class PostgresBackend:
         pg_sql = _pg_sql()
         normalized = _validate_single_statement(sql)
         tid, raw = _ident(target), pg_sql.SQL(_lit(normalized))
+        if isinstance(mode, modes.SCD2):
+            return self._exec_scd2(cur, target, raw, mode, qp)
         if isinstance(mode, modes.Merge):
             cur.execute(
                 pg_sql.SQL('SELECT * FROM ({}) AS _src WHERE false').format(raw), qp
@@ -2176,6 +2352,69 @@ class PostgresBackend:
             ins, t_cols, mode.conflict_columns, mode.update_columns
         )
         return ins, upd
+
+    def _exec_scd2(
+        self,
+        cur: Cursor[Any],
+        target: Table,
+        raw: Composable,
+        mode: modes.SCD2,
+        qp: dict[str, Any] | None,
+    ) -> tuple[int, bool]:
+        pg_sql = _pg_sql()
+        tag = uuid4().hex[:8]
+        raw_name = f'_airsql_scd2_raw_{tag}'
+        raw_ident = pg_sql.Identifier(raw_name)
+        stg_ident = pg_sql.Identifier(f'_airsql_scd2_stg_{tag}')
+        act_ident = pg_sql.Identifier(f'_airsql_scd2_act_{tag}')
+
+        cur.execute(
+            pg_sql.SQL(
+                'CREATE TEMP TABLE {raw} ON COMMIT DROP AS '
+                'SELECT * FROM ({src}) AS _airsql_src'
+            ).format(raw=raw_ident, src=raw),
+            qp,
+        )
+        source_cols, raw_col_types = _probe_scd2_raw_meta(cur, raw_ident, raw_name)
+        existing = self._resolve_existing_ident(cur, target)
+        target_cols = list(self._schema(cur, target)) if existing is not None else None
+        target_ident = existing if existing is not None else _ident(target)
+
+        plan = resolve_scd2_columns(mode, source_cols, target_cols)
+        stmts = build_postgres_scd2_statements(
+            plan,
+            target_ident,
+            raw_ident,
+            stg_ident,
+            act_ident,
+            source_sql=raw,
+            raw_col_types=raw_col_types,
+        )
+        _validate_scd2_source(cur, stmts, plan)
+        cur.execute(stmts.create_stage)
+
+        if existing is not None:
+            return _run_scd2_incremental(cur, target, stmts), False
+
+        defs = pg_sql.SQL(', ').join(
+            _cdef(name, pg_t) for name, pg_t in stmts.create_target_col_defs
+        )
+        self._create_tbl(cur, _ident(target), defs, target)
+        write_tid = self._created_target_ident(cur, target, _ident(target))
+        if write_tid != target_ident:
+            stmts = build_postgres_scd2_statements(
+                plan,
+                write_tid,
+                raw_ident,
+                stg_ident,
+                act_ident,
+                source_sql=raw,
+                raw_col_types=raw_col_types,
+            )
+        if stmts.initial_insert is None:
+            raise SCD2ValidationError('SCD2 initial load statement was not generated')
+        cur.execute(stmts.initial_insert)
+        return max(cur.rowcount or 0, 0), True
 
     def _exec_merge(
         self,

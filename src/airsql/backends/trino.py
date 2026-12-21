@@ -40,6 +40,7 @@ TRINO_UNSUPPORTED_WRITE_MODE_KINDS: frozenset[str] = frozenset({
     'reader_safe_replace',
     'merge',
     'partition_swap',
+    'scd2',
 })
 
 _MIN_PRINTABLE_ASCII = 0x20
@@ -72,6 +73,12 @@ def validate_trino_write_mode(mode: WriteMode) -> str:
             return 'execute_ddl'
         case modes.Merge():
             raise ValueError("Write mode 'merge' is not supported by TrinoBackend")
+        case modes.SCD2():
+            raise ValueError(
+                "Write mode 'scd2' is not supported by TrinoBackend; "
+                'declarative SCD Type 2 materialization requires native '
+                'transactional warehouse execution on PostgresBackend or BigQueryBackend'
+            )
         case _:
             raise ValueError(f'Unsupported write mode for TrinoBackend: {mode!r}')
 

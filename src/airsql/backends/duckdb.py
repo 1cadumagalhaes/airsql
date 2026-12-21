@@ -11,9 +11,10 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 from uuid import uuid4
 
+from airsql import modes
 from airsql._extras import optional_exception_types, require_module
 
 if TYPE_CHECKING:
@@ -23,7 +24,6 @@ if TYPE_CHECKING:
     import pandas as pd
     import pyarrow as pa
 
-    from airsql import modes
     from airsql.modes import WriteMode
     from airsql.table import Table
 
@@ -813,6 +813,21 @@ class DuckDBBackend:
             str(row[0]): str(row[1]) for row in rows if len(row) >= _MIN_DESCRIBE_COLS
         }
 
+    @staticmethod
+    def _fail_read_only(mode: WriteMode, method_name: str) -> NoReturn:
+        match mode:
+            case modes.SCD2():
+                raise ValueError(
+                    "Write mode 'scd2' is not supported by DuckDBBackend "
+                    '(DuckDBBackend is read-only for bounded local queries; '
+                    'use PostgresBackend or BigQueryBackend for declarative SCD Type 2 materialization)'
+                )
+            case _:
+                raise ValueError(
+                    'DuckDBBackend is read-only for bounded local queries; '
+                    f'{method_name} is not supported'
+                )
+
     def execute_sql_to_table(
         self,
         sql: str,
@@ -825,11 +840,8 @@ class DuckDBBackend:
         on_table_created: Callable[[], None] | None = None,
     ) -> modes.OperationSummary:
         """Fail closed: DuckDBBackend does not support table materialization."""
-        _ = (sql, target, mode, dry_run, timestamp_column, params, on_table_created)
-        raise ValueError(
-            'DuckDBBackend is read-only for bounded local queries; '
-            'execute_sql_to_table is not supported'
-        )
+        _ = (sql, target, dry_run, timestamp_column, params, on_table_created)
+        self._fail_read_only(mode, 'execute_sql_to_table')
 
     def write_dataframe(
         self,
@@ -842,11 +854,8 @@ class DuckDBBackend:
         on_table_created: Callable[[], None] | None = None,
     ) -> modes.OperationSummary:
         """Fail closed: DuckDBBackend does not support writing DataFrames."""
-        _ = (df, target, mode, dry_run, timestamp_column, on_table_created)
-        raise ValueError(
-            'DuckDBBackend is read-only for bounded local queries; '
-            'write_dataframe is not supported'
-        )
+        _ = (df, target, dry_run, timestamp_column, on_table_created)
+        self._fail_read_only(mode, 'write_dataframe')
 
     def execute_ddl(
         self,
