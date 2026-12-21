@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +14,7 @@ import pytest
 from airflow.sdk import DAG
 
 import airsql.operators as ops_mod
+from airsql.bundles import ActiveBundle, PairedBundleArtifact
 from airsql.decorators import sql
 from airsql.file import MINIJINJA_ENV, File, render_sql_template, resolve_sql_path
 from airsql.operators import BaseSQLOperator, SQLAppendOperator
@@ -283,3 +286,114 @@ class TestFileResolutionAndRendering:
         )
         with pytest.raises(minijinja.TemplateError, match='typo_var'):
             bad_op.render_template_fields({'ds': '2026-01-15'})
+
+    def test_file_manifest_is_lazy_and_switches_bundles_without_stale_cache(
+        self, tmp_path: Path
+    ) -> None:
+        sql_file = File(
+            'sql/query.sql',
+            variables={'env': 'dev'},
+            manifest_path='manifest.json',
+            require_manifest_version=True,
+            prefer_compiled=True,
+        )
+        assert sql_file.manifest_path == Path('manifest.json')
+        assert sql_file.require_manifest_version is True
+        assert sql_file.prefer_compiled is True
+        assert sql_file._content is None
+        assert sql_file._last_bundle_artifact is None
+
+        bundles: dict[str, ActiveBundle] = {}
+        for label, version in (('a', 'v1'), ('b', 'v2')):
+            root = tmp_path / f'bundle_{label}'
+            (root / 'sql').mkdir(parents=True)
+            (root / 'compiled').mkdir(parents=True)
+            raw_bytes = f"SELECT 'raw_{label}_{{{{ env }}}}'".encode()
+            compiled_bytes = f"SELECT 'compiled_{label}_{{{{ env }}}}'".encode()
+            (root / 'sql' / 'query.sql').write_bytes(raw_bytes)
+            (root / 'compiled' / 'query.sql').write_bytes(compiled_bytes)
+            manifest = {
+                'bundle_name': 'analytics',
+                'bundle_version': version,
+                'artifacts': {
+                    'sql/query.sql': {
+                        'sha256': hashlib.sha256(raw_bytes).hexdigest(),
+                        'compiled_path': 'compiled/query.sql',
+                        'compiled_sha256': hashlib.sha256(compiled_bytes).hexdigest(),
+                    }
+                },
+            }
+            (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+            bundles[label] = ActiveBundle(
+                name='analytics',
+                root=root,
+                version=version,
+                supports_versioning=True,
+            )
+
+        assert (
+            sql_file.read_content(bundle=bundles['a'])
+            == "SELECT 'compiled_a_{{ env }}'"
+        )
+        assert isinstance(sql_file._last_bundle_artifact, PairedBundleArtifact)
+        assert sql_file._last_bundle_artifact.bundle == bundles['a']
+        assert sql_file._content is None
+        assert (
+            sql_file.render(context={'bundle': bundles['a'], 'env': 'prod'})
+            == "SELECT 'compiled_a_prod'"
+        )
+
+        # Switching to bundle B must resolve bundle B's files rather than stale A data.
+        assert (
+            sql_file.read_content(context={'bundle': bundles['b']})
+            == "SELECT 'compiled_b_{{ env }}'"
+        )
+        assert sql_file._last_bundle_artifact is not None
+        assert sql_file._last_bundle_artifact.bundle == bundles['b']
+        assert (
+            sql_file.render(context={'bundle': bundles['b']})
+            == "SELECT 'compiled_b_dev'"
+        )
+
+        raw_pref = File(
+            'sql/query.sql',
+            manifest_path='manifest.json',
+            require_manifest_version=True,
+            prefer_compiled=False,
+        )
+        assert raw_pref.read_content(bundle=bundles['a']) == "SELECT 'raw_a_{{ env }}'"
+
+        # Unbundled File instances continue caching _content.
+        plain_dir = tmp_path / 'plain'
+        plain_dir.mkdir()
+        plain_path = plain_dir / 'cached.sql'
+        plain_path.write_text('SELECT 1', encoding='utf-8')
+        plain_file = File('cached.sql', base_path=plain_dir)
+        assert plain_file.read_content() == 'SELECT 1'
+        assert plain_file._content == 'SELECT 1'
+        plain_path.write_text('SELECT 2', encoding='utf-8')
+        assert plain_file.read_content() == 'SELECT 1'
+
+    def test_resolve_sql_path_preserves_explicit_absolute_and_base_path_with_bundle(
+        self, tmp_path: Path
+    ) -> None:
+        bundle_root = tmp_path / 'bundle_root'
+        bundle_root.mkdir()
+        external_dir = tmp_path / 'external'
+        external_dir.mkdir()
+        abs_sql = external_dir / 'abs_query.sql'
+        abs_sql.write_text('SELECT 1', encoding='utf-8')
+        base_sql = external_dir / 'base_query.sql'
+        base_sql.write_text('SELECT 2', encoding='utf-8')
+
+        active = ActiveBundle(
+            name='analytics',
+            root=bundle_root,
+            version='v1',
+            supports_versioning=True,
+        )
+        assert resolve_sql_path(abs_sql, context={'bundle': active}) == abs_sql
+        assert (
+            resolve_sql_path('base_query.sql', base_path=external_dir, bundle=active)
+            == base_sql.resolve()
+        )
