@@ -287,7 +287,34 @@ def _part(t: Table) -> Composable:
     return pg_sql.SQL('PARTITION BY {} ({})').format(pg_sql.SQL(_lit(pt)), expr)
 
 
-def _snapshot_target_oid(cur: Cursor[Any], target: Table) -> int:
+_PG_TIMEOUT_RE = re.compile(
+    r'^\s*(\d+(?:\.\d+)?)\s*(ms|s|min|h|d)?\s*$',
+    re.IGNORECASE,
+)
+_PG_TIMEOUT_UNIT_MS: dict[str | None, int] = {
+    None: 1,
+    'ms': 1,
+    's': 1000,
+    'min': 60_000,
+    'h': 3_600_000,
+    'd': 86_400_000,
+}
+
+
+def _parse_pg_timeout_ms(value: int | str | None) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    match = _PG_TIMEOUT_RE.match(value)
+    if match is None:
+        return None
+    unit = match.group(2).lower() if match.group(2) else None
+    ms = int(float(match.group(1)) * _PG_TIMEOUT_UNIT_MS[unit])
+    return ms if ms > 0 else None
+
+
+def _snapshot_target_meta(cur: Cursor[Any], target: Table) -> tuple[int, str]:
     schema_name, table_name = target.effective_postgres_name()
     if schema_name is None:
         cur.execute(
@@ -306,28 +333,33 @@ def _snapshot_target_oid(cur: Cursor[Any], target: Table) -> int:
     row = cur.fetchone()
     if not row:
         raise ValueError(f'Table {target} does not exist')
-    if str(row[1]) not in _SNAPSHOT_RELKINDS:
+    relkind = str(row[1])
+    if relkind not in _SNAPSHOT_RELKINDS:
         raise ValueError(
             f'Target {target} must be a regular or partitioned table '
             f'(got relkind={row[1]!r})'
         )
-    return int(row[0])
+    return int(row[0]), relkind
 
 
-def _acquire_snapshot_lock(
-    cur: Cursor[Any], target: Table, mode: modes.Replace
-) -> None:
+def _snapshot_target_oid(cur: Cursor[Any], target: Table) -> int:
+    oid, _ = _snapshot_target_meta(cur, target)
+    return oid
+
+
+def _acquire_snapshot_lock(cur: Cursor[Any], target: Table, mode: modes.Replace) -> int:
     oid = _snapshot_target_oid(cur, target)
     lock_key = (_SNAPSHOT_LOCK_NS << 32) | (oid & 0xFFFFFFFF)
     if mode.writer_lock == 'serialize':
         cur.execute('SELECT pg_advisory_xact_lock(%s)', (lock_key,))
-        return
+        return oid
     cur.execute('SELECT pg_try_advisory_xact_lock(%s)', (lock_key,))
     row = cur.fetchone()
     if not (row and row[0]):
         raise modes.ConcurrentSnapshotReplaceError(
             f'Concurrent snapshot replace already running on {target}'
         )
+    return oid
 
 
 def _snapshot_table(
@@ -781,6 +813,385 @@ class PostgresBackend:
             self._pending_on_created.append(on_table_created)
         else:
             on_table_created()
+
+    def capture_target_snapshot(self, target: Table) -> dict[str, Any]:
+        """Capture lightweight existence, OID, and relkind for a target table."""
+        with self._cur(commit=False) as cur:
+            if not self._exists(cur, target):
+                return {'exists': False, 'oid': None, 'relkind': None}
+            oid, relkind = _snapshot_target_meta(cur, target)
+            return {'exists': True, 'oid': oid, 'relkind': relkind}
+
+    def acquire_replace_lock(self, target: Table, mode: modes.Replace) -> int:
+        """Acquire the snapshot replacement advisory lock inside an active session."""
+        if not self.in_session:
+            _logger.warning(
+                'acquire_replace_lock called outside PostgresBackend.session(); '
+                'transaction-scoped advisory lock will not persist across calls.'
+            )
+        with self._cur(commit=True) as cur:
+            return _acquire_snapshot_lock(cur, target, mode)
+
+    def _prepare_staged_candidate_query(
+        self,
+        cur: Cursor[Any],
+        raw: SQL,
+        candidate: Table,
+        *,
+        target: Table,
+        qp: dict[str, Any] | None,
+        contract: SchemaContract | None,
+        project_to_target: bool = True,
+    ) -> tuple[Composable, list[str], tuple[str, ...]]:
+        pg_sql = _pg_sql()
+        if not self._exists(cur, target):
+            create_raw = (
+                self._contract_create_raw(cur, raw, candidate, contract, qp)
+                if contract is not None
+                else raw
+            )
+            return create_raw, [], ()
+        if not project_to_target and contract is None:
+            return raw, [], ()
+        if contract is not None:
+            tgt_spec = self._schema_spec(cur, target)
+            if tgt_spec.columns:
+                src_spec = self._probe_sql_schema(cur, raw, qp)
+                diff = evaluate_schema_contract(
+                    src_spec, tgt_spec, contract, allow_target_ddl=False
+                )
+                if not diff.is_compatible or diff.columns_to_add:
+                    raise SchemaContractError(diff, str(target))
+                cols, proj_query = _project_query(raw, diff, alias='_src_raw')
+                if not cols:
+                    raise ValueError(f'No source columns match target table {target}')
+                return proj_query, cols, diff.warnings
+        schema = self._schema(cur, target)
+        cur.execute(
+            pg_sql.SQL('SELECT * FROM ({}) AS _src WHERE false').format(raw),
+            qp,
+        )
+        src_cols = [str(d.name) for d in (cur.description or ())]
+        cols = (
+            _bk.validate_matched_columns(src_cols, list(schema), target_label=target)
+            if src_cols
+            else []
+        )
+        if not cols:
+            raise ValueError(f'No source columns match target table {target}')
+        proj_query = pg_sql.SQL('SELECT {} FROM ({}) AS _src').format(
+            _jc('{c}', cols), raw
+        )
+        return proj_query, cols, ()
+
+    def materialize_staged_candidate(
+        self,
+        sql: str,
+        candidate: Table,
+        *,
+        target: Table,
+        mode: modes.Replace,
+        params: Mapping[str, Any] | None = None,
+        schema_contract: SchemaContract | None = None,
+        project_to_target: bool = True,
+    ) -> tuple[int, list[str], tuple[str, ...]]:
+        """Materialize a single-statement query into an isolated candidate table."""
+        _ = mode
+        normalized = _validate_single_statement(sql)
+        qp = dict(params) if params else None
+        contract = (
+            schema_contract if schema_contract is not None else target.schema_contract
+        )
+        pg_sql = _pg_sql()
+        raw = pg_sql.SQL(_lit(normalized))
+        with self._cur(commit=True) as cur:
+            if not is_session_temp(candidate) and not (
+                candidate.temporary
+                and candidate.temp_schema
+                and candidate.temporary_mode == 'schema'
+            ):
+                cand_schema, _ = candidate.effective_postgres_name()
+                tgt_schema, _ = target.effective_postgres_name()
+                if cand_schema is not None and cand_schema != tgt_schema:
+                    cur.execute(
+                        pg_sql.SQL('CREATE SCHEMA IF NOT EXISTS {}').format(
+                            pg_sql.Identifier(cand_schema)
+                        )
+                    )
+            query, cols, warnings = self._prepare_staged_candidate_query(
+                cur,
+                raw,
+                candidate,
+                target=target,
+                qp=qp,
+                contract=contract,
+                project_to_target=project_to_target,
+            )
+            self._create_sql(cur, candidate, _ident(candidate), query, qp)
+            staged_rows = max(cur.rowcount or 0, 0)
+        return staged_rows, cols, warnings
+
+    def _apply_check_timeouts(
+        self,
+        cur: Cursor[Any],
+        *,
+        timeout_seconds: float | None,
+        lock_timeout: int | str | None,
+        statement_timeout: int | str | None,
+    ) -> None:
+        if lock_timeout is not None:
+            cur.execute(
+                "SELECT set_config('lock_timeout', %s, true)",
+                (str(lock_timeout),),
+            )
+        if timeout_seconds is None and statement_timeout is None:
+            return
+        candidates: list[tuple[int, str]] = []
+        for raw_val in (self.statement_timeout, statement_timeout):
+            parsed = _parse_pg_timeout_ms(raw_val)
+            if parsed is not None:
+                candidates.append((parsed, str(raw_val)))
+        if timeout_seconds is not None:
+            tmo_ms = max(1, int(timeout_seconds * 1000))
+            candidates.append((tmo_ms, str(tmo_ms)))
+        if candidates:
+            _, chosen = min(candidates, key=lambda item: item[0])
+            cur.execute(
+                "SELECT set_config('statement_timeout', %s, true)",
+                (chosen,),
+            )
+        elif statement_timeout is not None:
+            cur.execute(
+                "SELECT set_config('statement_timeout', %s, true)",
+                (str(statement_timeout),),
+            )
+
+    def run_staged_check(
+        self,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        timeout_seconds: float | None = None,
+        lock_timeout: int | str | None = None,
+        statement_timeout: int | str | None = None,
+    ) -> list[tuple[Any, ...]]:
+        """Execute a read-only staged validation check query."""
+        normalized = _validate_single_statement(sql)
+        qp = dict(params) if params else None
+        with self._cur(commit=False) as cur:
+            if not self.in_session:
+                self._apply_check_timeouts(
+                    cur,
+                    timeout_seconds=timeout_seconds,
+                    lock_timeout=lock_timeout,
+                    statement_timeout=statement_timeout,
+                )
+                cur.execute(_lit(normalized), qp)
+                if not cur.description:
+                    return []
+                return [tuple(r) for r in cur.fetchall()]
+            sp = f'_airsql_chk_{uuid4().hex[:8]}'
+            cur.execute(_lit(f'SAVEPOINT {sp}'))
+            try:
+                self._apply_check_timeouts(
+                    cur,
+                    timeout_seconds=timeout_seconds,
+                    lock_timeout=lock_timeout,
+                    statement_timeout=statement_timeout,
+                )
+                cur.execute(_lit(normalized), qp)
+                if not cur.description:
+                    return []
+                return [tuple(r) for r in cur.fetchall()]
+            finally:
+                cur.execute(_lit(f'ROLLBACK TO SAVEPOINT {sp}'))
+                cur.execute(_lit(f'RELEASE SAVEPOINT {sp}'))
+
+    def _promote_in_place(
+        self,
+        candidate: Table,
+        target: Table,
+        *,
+        mode: modes.Replace,
+        cols: Sequence[str],
+        staged_rows: int,
+        expected_oid: int | None,
+    ) -> int:
+        pg_sql = _pg_sql()
+        with self._cur(commit=True) as cur:
+            _acquire_snapshot_lock(cur, target, mode)
+            if (
+                expected_oid is not None
+                and _snapshot_target_oid(cur, target) != expected_oid
+            ):
+                raise modes.ConcurrentSnapshotReplaceError(
+                    f'Target {target} OID changed concurrently during staged validation'
+                )
+            existing = self._resolve_existing_ident(cur, target)
+            if existing is None:
+                raise ValueError(f'Table {target} does not exist')
+            cand_ident = self._resolve_existing_ident(cur, candidate)
+            if cand_ident is None:
+                raise ValueError(f'Staged candidate table {candidate} does not exist')
+            if not cols:
+                raise ValueError(f'No source columns match target table {target}')
+            if mode.truncate and not mode.reader_safe:
+                cur.execute(
+                    pg_sql.SQL('TRUNCATE TABLE {} RESTART IDENTITY').format(existing)
+                )
+                cur.execute(
+                    pg_sql.SQL('INSERT INTO {} ({}) SELECT {} FROM {}').format(
+                        existing, _jc('{c}', cols), _jc('{c}', cols), cand_ident
+                    )
+                )
+                return max(cur.rowcount or 0, 0)
+            return _snapshot_swap(
+                cur,
+                existing,
+                cand_ident,
+                cols,
+                staged_rows,
+                allow_empty=mode.allow_empty_snapshot,
+            )
+
+    def _promote_swap(
+        self,
+        candidate: Table,
+        target: Table,
+        *,
+        mode: modes.Replace,
+        staged_rows: int,
+        expected_oid: int | None,
+    ) -> int:
+        if mode.reader_safe or mode.truncate or is_session_temp(candidate):
+            raise ValueError(
+                'Swap promotion requires non-session candidate with '
+                'Replace(truncate=False, reader_safe=False)'
+            )
+        if is_session_temp(target):
+            raise ValueError(
+                'Swap promotion cannot target a session-scoped temporary table'
+            )
+        pg_sql = _pg_sql()
+        cand_schema, cand_rel = candidate.effective_postgres_name()
+        tgt_schema, tgt_rel = target.effective_postgres_name()
+        if cand_schema is None or tgt_schema is None:
+            raise ValueError('Swap promotion requires schema-qualified tables')
+        with self._cur(commit=True) as cur:
+            target_exists = self._exists(cur, target)
+            if target_exists:
+                _acquire_snapshot_lock(cur, target, mode)
+                if (
+                    expected_oid is not None
+                    and _snapshot_target_oid(cur, target) != expected_oid
+                ):
+                    raise modes.ConcurrentSnapshotReplaceError(
+                        f'Target {target} OID changed concurrently during staged validation'
+                    )
+            elif expected_oid is not None:
+                raise modes.ConcurrentSnapshotReplaceError(
+                    f'Target {target} was dropped concurrently during staged validation'
+                )
+            if cand_schema != tgt_schema:
+                cur.execute(
+                    pg_sql.SQL('ALTER TABLE {} SET SCHEMA {}').format(
+                        pg_sql.Identifier(cand_schema, cand_rel),
+                        pg_sql.Identifier(tgt_schema),
+                    )
+                )
+            cand_in_tgt = pg_sql.Identifier(tgt_schema, cand_rel)
+            if target_exists:
+                backup_name = f'_airsql_bak_{uuid4().hex[:12]}'
+                cur.execute(
+                    pg_sql.SQL('ALTER TABLE {} RENAME TO {}').format(
+                        pg_sql.Identifier(tgt_schema, tgt_rel),
+                        pg_sql.Identifier(backup_name),
+                    )
+                )
+                cur.execute(
+                    pg_sql.SQL('ALTER TABLE {} RENAME TO {}').format(
+                        cand_in_tgt,
+                        pg_sql.Identifier(tgt_rel),
+                    )
+                )
+                cur.execute(
+                    pg_sql.SQL('DROP TABLE {}').format(
+                        pg_sql.Identifier(tgt_schema, backup_name)
+                    )
+                )
+            else:
+                cur.execute(
+                    pg_sql.SQL('ALTER TABLE {} RENAME TO {}').format(
+                        cand_in_tgt,
+                        pg_sql.Identifier(tgt_rel),
+                    )
+                )
+        return staged_rows
+
+    def _promote_create(
+        self,
+        candidate: Table,
+        target: Table,
+        *,
+        mode: modes.Replace,
+        staged_rows: int,
+    ) -> int:
+        if mode.reader_safe:
+            raise ValueError('Create promotion is not supported for reader_safe=True')
+        pg_sql = _pg_sql()
+        with self._cur(commit=True) as cur:
+            if self._exists(cur, target):
+                raise modes.ConcurrentSnapshotReplaceError(
+                    f'Target {target} was created concurrently during staged validation'
+                )
+            cand_ident = self._resolve_existing_ident(cur, candidate)
+            if cand_ident is None:
+                raise ValueError(f'Staged candidate table {candidate} does not exist')
+            select_cand = pg_sql.SQL('SELECT * FROM {}').format(cand_ident)
+            self._create_sql(cur, target, _ident(target), select_cand, None)
+        return staged_rows
+
+    def promote_staged_candidate(
+        self,
+        candidate: Table,
+        target: Table,
+        *,
+        mode: modes.Replace,
+        strategy: Literal['in_place', 'swap', 'create'],
+        cols: Sequence[str],
+        staged_rows: int,
+        expected_oid: int | None = None,
+    ) -> int:
+        """Promote a validated staged candidate table into the target table."""
+        if staged_rows == 0 and not mode.allow_empty_snapshot:
+            raise ValueError(
+                'Empty snapshot rejected because allow_empty_snapshot=False'
+            )
+        if strategy == 'in_place':
+            return self._promote_in_place(
+                candidate,
+                target,
+                mode=mode,
+                cols=cols,
+                staged_rows=staged_rows,
+                expected_oid=expected_oid,
+            )
+        if strategy == 'swap':
+            return self._promote_swap(
+                candidate,
+                target,
+                mode=mode,
+                staged_rows=staged_rows,
+                expected_oid=expected_oid,
+            )
+        if strategy == 'create':
+            return self._promote_create(
+                candidate,
+                target,
+                mode=mode,
+                staged_rows=staged_rows,
+            )
+        raise ValueError(f'Unsupported promotion strategy: {strategy!r}')
 
     def execute_sql_to_table(
         self,

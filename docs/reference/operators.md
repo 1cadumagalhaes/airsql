@@ -58,6 +58,35 @@ Runtime behavior:
 
 See [Core Concepts](../core-concepts.md#dag-bundle-version-resolution) for bundle lookup order, versioned vs. unversioned semantics, manifest schema, and exception reference.
 
+## Staged Validation Before Publishing (`airsql.staging`)
+
+`SQLToTableOperator`, `SQLReplaceOperator`, and `@sql.replace` accept keyword-only staged validation parameters without adding a new `@sql.*` decorator (the decorator inventory remains at **17**):
+
+- `checks`, `post_publish_checks` — `CheckInput | Sequence[CheckInput] | None` (uncalled `@sql.check`, `SQLCheckOperator`, `StagedCheck`, callable returning SQL `str`/`File`, or `sql_file`-backed checks; must match `output_table.conn_id`).
+- `publication_strategy: modes.PublicationStrategy = 'auto'` — `'auto'`, `'in_place'`, or `'swap'`.
+- `staging_schema: str | None = None` / `staging_dataset: str | None = None` — optional PostgreSQL schema (no dots) or BigQuery dataset override for candidate tables.
+- `validation_timeout: float | None = None` — positive finite deadline in seconds across the check phases.
+- `approval_token: ApprovalTokenInput = None` / `approval_secret_key: bytes | None = None` — optional `#86` `ApprovalToken` (or 1-/2-arg resolver callable) and non-empty HMAC verification bytes.
+- `staged_validation: StagedValidationConfig | None = None` — full config object (mutually exclusive with the individual staged keyword arguments above; exposes `cleanup_on_failure`, `approval_now`, `plan_fingerprint`, `require_approval_run_binding`, `allow_empty_snapshot`, and `writer_lock`).
+- `last_staged_result: StagedPublishResult | None` — populated after staged execution (and attached on post-publish failure when `promoted=True`).
+- `SQLCheckOperator(timeout_seconds=...)` — keyword-only positive finite timeout in seconds; derives the tightest PostgreSQL `statement_timeout` or BigQuery `job_timeout_ms`.
+
+Public symbols:
+
+- **`airsql.staging`:** `StagedCheck`, `pre_publish_check`, `post_publish_check`, `StagedValidationConfig`, `AttemptStagingIdentity`, `CheckExecutionResult`, `StagedPublishResult`, `StagedValidationError`, `StagedCheckFailedError`, `StagedCheckTimeoutError`, `build_candidate_table`, `bind_check_sql_to_candidate`, `render_staged_check_sql`, `verify_staged_approval`, `execute_staged_replace`, `resolve_staged_validation_config`.
+- **`airsql.modes`:** `CheckPhase` (`Literal['pre_publish', 'post_publish']`) and `PublicationStrategy` (`Literal['auto', 'in_place', 'swap']`).
+
+Key guarantees:
+
+- **`template_fields` safety:** `SQLToTableOperator.template_fields` never includes staged-validation callables (it stays limited to `sql`, `template_vars`, `query_params`, `staging_path`, and `asset_partition_key`).
+- **Asset & outlet discipline:** Auto-outlets are suppressed before staging and on every failure—including post-publish failures/timeouts/unexpected errors, where `promoted=True` and `publish_result` are preserved on the raised exception and `last_staged_result`. The logical target `Asset` (`airsql://database/<conn_id>/<fq_table>`) is emitted only after full success (including passing `post_publish_checks`).
+- **Fail-closed guards:** Raises `ValueError` for `deferrable=True`, cross-engine `sources=...` execution, non-`Replace` write modes, unsupported dialects (only `postgres` and `bigquery` are supported), combining `staged_validation=` with individual staged kwargs, or `publication_strategy='swap'` with `reader_safe=True` or `truncate=True`.
+- **PostgreSQL promotion:** `'auto'`, `'in_place'`, and `reader_safe` preserve target relation identity (OID, views, foreign keys, grants, indexes) under advisory locking; explicit `'swap'` materializes with `project_to_target=False`, renames under lock, and drops the backup table without `CASCADE`.
+- **BigQuery promotion:** Materializes with `SchemaContract(..., allow_target_ddl=False)` (rejecting additive columns via `SchemaContractError`), re-checks `exists`, `etag`, `modified`, and `created` (`ConcurrentSnapshotReplaceError` on drift), and promotes atomically via a `WRITE_TRUNCATE` copy job.
+- **`#86` approval gate:** Verifies `ApprovalToken` against `ExecutionPlanFingerprint` after `pre_publish` checks and before touching the live target (`StaleApprovalError` on failure).
+
+See [`usage/query/replace.md`](../usage/query/replace.md#staged-validation-before-publishing), [`usage/query/check.md`](../usage/query/check.md#reusing-sqlcheck-in-staged-replacements), and [Core Concepts](../core-concepts.md#staged-validation-before-publishing).
+
 ## BaseSQLOperator
 
 ::: airsql.operators.BaseSQLOperator

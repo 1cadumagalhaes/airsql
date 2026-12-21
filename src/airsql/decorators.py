@@ -36,6 +36,11 @@ if TYPE_CHECKING:
     from airsql.bundles import ActiveBundle, PairedBundleArtifact
     from airsql.definition import SQLProvider, SQLTransformationDefinition
     from airsql.planner.capabilities import ConnectorCapabilities
+    from airsql.staging import (
+        ApprovalTokenInput,
+        CheckInput,
+        StagedValidationConfig,
+    )
     from airsql.storage import StoragePathLike
     from airsql.table import Table
 
@@ -114,6 +119,15 @@ _TABLE_WRITE_POP_KEYS = (
     'source_capabilities',
     'target_capabilities',
     'schema_contract',
+    'checks',
+    'post_publish_checks',
+    'publication_strategy',
+    'staging_schema',
+    'staging_dataset',
+    'validation_timeout',
+    'approval_token',
+    'approval_secret_key',
+    'staged_validation',
 )
 
 
@@ -180,6 +194,38 @@ def _pop_exec_opts(
             opts[key] = clean.pop(key)
     if 'location' in clean:
         opts['location'] = clean['location']
+    return opts
+
+
+def _staged_replace_kwargs(
+    *,
+    checks: 'CheckInput | Sequence[CheckInput] | None',
+    post_publish_checks: 'CheckInput | Sequence[CheckInput] | None',
+    publication_strategy: modes.PublicationStrategy,
+    staging_schema: str | None,
+    staging_dataset: str | None,
+    validation_timeout: float | None,
+    approval_token: 'ApprovalTokenInput',
+    approval_secret_key: bytes | None,
+    staged_validation: 'StagedValidationConfig | None',
+) -> dict[str, Any]:
+    """Collect non-default staged-validation options for ``@sql.replace``."""
+    opts: dict[str, Any] = {
+        key: value
+        for key, value in (
+            ('checks', checks),
+            ('post_publish_checks', post_publish_checks),
+            ('staging_schema', staging_schema),
+            ('staging_dataset', staging_dataset),
+            ('validation_timeout', validation_timeout),
+            ('approval_token', approval_token),
+            ('approval_secret_key', approval_secret_key),
+            ('staged_validation', staged_validation),
+        )
+        if value is not None
+    }
+    if publication_strategy != 'auto':
+        opts['publication_strategy'] = publication_strategy
     return opts
 
 
@@ -1009,6 +1055,15 @@ class SQLDecorators:
         authored_dialect: str | None = None,
         execution_dialect: str | None = None,
         asset_partition_key: AssetPartitionKeyInput = None,
+        checks: 'CheckInput | Sequence[CheckInput] | None' = None,
+        post_publish_checks: 'CheckInput | Sequence[CheckInput] | None' = None,
+        publication_strategy: modes.PublicationStrategy = 'auto',
+        staging_schema: str | None = None,
+        staging_dataset: str | None = None,
+        validation_timeout: float | None = None,
+        approval_token: 'ApprovalTokenInput' = None,
+        approval_secret_key: bytes | None = None,
+        staged_validation: 'StagedValidationConfig | None' = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         if method not in {'replace', 'truncate', 'reader_safe'}:
@@ -1035,6 +1090,19 @@ class SQLDecorators:
                 'replace_writer_lock': writer_lock,
                 'allow_empty_snapshot': allow_empty_snapshot,
             })
+        base_fixed.update(
+            _staged_replace_kwargs(
+                checks=checks,
+                post_publish_checks=post_publish_checks,
+                publication_strategy=publication_strategy,
+                staging_schema=staging_schema,
+                staging_dataset=staging_dataset,
+                validation_timeout=validation_timeout,
+                approval_token=approval_token,
+                approval_secret_key=approval_secret_key,
+                staged_validation=staged_validation,
+            )
+        )
         return self._sql_task(
             cls,
             template_vars,
@@ -1441,20 +1509,25 @@ class SQLDecorators:
         execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
         authored_dialect: str | None = None,
         execution_dialect: str | None = None,
+        timeout_seconds: float | None = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
+        fixed = _with_exec_opts(
+            {'timeout_seconds': timeout_seconds}
+            if timeout_seconds is not None
+            else None,
+            deferrable=deferrable,
+            durable=durable,
+            poll_interval=poll_interval,
+            cancel_on_kill=cancel_on_kill,
+        )
         return self._sql_task(
             _SQLCheckDecoratedOperator,
             template_vars,
             None,
             source_conn=conn_id or source_conn,
             sql_file=sql_file,
-            fixed=_with_exec_opts(
-                deferrable=deferrable,
-                durable=durable,
-                poll_interval=poll_interval,
-                cancel_on_kill=cancel_on_kill,
-            ),
+            fixed=fixed,
             source_table=source_table,
             no_out=True,
             planning=_planning_kwargs(

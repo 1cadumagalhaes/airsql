@@ -36,6 +36,7 @@ check_task.execute(context)
 | `maximum_bytes_billed` | `int` | No | BigQuery maximum bytes billed cap |
 | `lock_timeout` | `int \| str` | No | PostgreSQL session `lock_timeout` |
 | `statement_timeout` | `int \| str` | No | PostgreSQL session `statement_timeout` |
+| `timeout_seconds` | `float \| None` | No | Positive finite timeout in seconds (keyword-only); derives tightest PostgreSQL `statement_timeout` and BigQuery `job_timeout_ms`, routing PostgreSQL checks through `PostgresBackend` |
 
 ## Decorator Usage
 
@@ -65,6 +66,7 @@ Calling the decorated function returns an Airflow `XComArg` wrapping a `SQLCheck
 | `maximum_bytes_billed` | `int` | No | BigQuery maximum bytes billed cap |
 | `lock_timeout` | `int \| str` | No | PostgreSQL session `lock_timeout` |
 | `statement_timeout` | `int \| str` | No | PostgreSQL session `statement_timeout` |
+| `timeout_seconds` | `float \| None` | No | Positive finite timeout in seconds (keyword-only); derives tightest PostgreSQL `statement_timeout` and BigQuery `job_timeout_ms`, routing PostgreSQL checks through `PostgresBackend` |
 | `**template_vars` | `Any` | No | Variables passed to Jinja template |
 
 ## Examples
@@ -218,9 +220,44 @@ The check fails when:
 
 ## Airflow 3 Backends & Template Fields
 
-- **BigQuery (`google_cloud_platform`)**: `SQLCheckOperator` and `@sql.check` natively support `google_cloud_platform` BigQuery connections on Airflow 3 without calling `get_pandas_df`, and forward `location`, `query_params`, and `maximum_bytes_billed`. BigQuery location resolves in order: `location` → `hook_params['location']` → matching input `Table.location` (from `source_table` or table arguments) → Airflow connection `extra.location` → `'us-central1'`; conflicting input table locations warn and fall back to the connection/default.
-- **PostgreSQL**: Supports `lock_timeout` and `statement_timeout` per check session.
+- **BigQuery (`google_cloud_platform`)**: `SQLCheckOperator` and `@sql.check` natively support `google_cloud_platform` BigQuery connections on Airflow 3 without calling `get_pandas_df`, and forward `location`, `query_params`, `job_timeout_ms`, `timeout_seconds`, and `maximum_bytes_billed`. BigQuery location resolves in order: `location` → `hook_params['location']` → matching input `Table.location` (from `source_table` or table arguments) → Airflow connection `extra.location` → `'us-central1'`; conflicting input table locations warn and fall back to the connection/default.
+- **PostgreSQL**: Supports `lock_timeout`, `statement_timeout`, and `timeout_seconds` per check session. Setting any of these routes execution through `PostgresBackend`; when `timeout_seconds` is set, the tightest timeout between `timeout_seconds` and `statement_timeout` is applied.
 - **`template_fields`**: `sql`, `conn_id`, `database`, `hook_params`, `parameters`, `template_vars`, `query_params`.
+
+## Reusing `@sql.check` in Staged Replacements
+
+You can pass an uncalled `@sql.check` directly into `@sql.replace` (or `SQLReplaceOperator`) without adding any new `@sql.*` decorator (the decorator count remains 17):
+
+```python
+from airsql import Table, sql
+from airsql.staging import post_publish_check, pre_publish_check
+
+
+@sql.check(conn_id='postgres_conn', timeout_seconds=30.0)
+def check_non_empty():
+    return 'SELECT COUNT(*) > 0 FROM reports.daily_summary'
+
+
+@sql.replace(
+    output_table=Table(conn_id='postgres_conn', table_name='reports.daily_summary'),
+    source_conn='postgres_conn',
+    checks=[check_non_empty],
+    post_publish_checks=[
+        post_publish_check(
+            name='live_check',
+            sql='SELECT COUNT(*) > 0 FROM {{ table }}',
+        )
+    ],
+)
+def refresh_daily_summary():
+    return 'SELECT DATE(created_at) AS date, COUNT(*) AS total FROM orders GROUP BY 1'
+```
+
+- **`checks=[...]` (pre-publish)**: Rebinds target references and `{{ table }}` / `{{ candidate }}` onto an attempt-isolated candidate table before the live target is modified.
+- **`post_publish_checks=[...]` (post-publish)**: Explicit opt-in checks executed strictly after promotion against the live target. Phase mixing raises `ValueError`.
+- **`airsql.staging` helpers**: Use `pre_publish_check(...)` and `post_publish_check(...)` to declare check phases explicitly or override per-check options when building a `StagedValidationConfig`.
+
+See [`replace.md`](replace.md#staged-validation-before-publishing) for attempt isolation, cleanup, PostgreSQL/BigQuery promotion semantics, approval gates, and fail-closed guards.
 
 ## Retries
 
@@ -246,4 +283,5 @@ You can also override task kwargs per call with `.override(...)`, for example `c
 
 ## Related Operations
 
+- [`@sql.replace`](replace.md) - Staged validation before publishing with reusable `@sql.check` checks
 - Sensors for monitoring data availability: [Sensors Guide](../sensors/index.md)

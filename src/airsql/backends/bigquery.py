@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import datetime
 import decimal
 import hashlib
@@ -10,9 +11,9 @@ import logging
 import re
 import string
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Literal, assert_never
+from typing import TYPE_CHECKING, Any, Literal, assert_never, cast
 from uuid import uuid4
 
 from airsql import backends as _bk
@@ -499,15 +500,55 @@ def _optional_job_id_kw(job_id: str | None) -> dict[str, Any]:
     return {'job_id': job_id} if job_id is not None else {}
 
 
-def _table_created_iso(tbl: bq.Table | None) -> str | None:
+def _table_ts_iso(tbl: object | None, attr: str) -> str | None:
     if tbl is None:
         return None
-    created = getattr(tbl, 'created', None)
-    if created is None:
+    val = getattr(tbl, attr, None)
+    if val is None:
         return None
-    if isinstance(created, datetime.datetime):
-        return created.isoformat()
-    return str(created)
+    if isinstance(val, datetime.datetime):
+        return val.isoformat()
+    return str(val)
+
+
+def _table_created_iso(tbl: bq.Table | None) -> str | None:
+    return _table_ts_iso(tbl, 'created')
+
+
+def _resolve_bq_check_timeouts(
+    timeout_seconds: float | None,
+    job_timeout_ms: int | None,
+    default_job_timeout_ms: int | None,
+) -> tuple[int | None, float]:
+    ms_candidates: list[int] = []
+    sec_candidates: list[float] = []
+    for raw_ms in (default_job_timeout_ms, job_timeout_ms):
+        if raw_ms is not None and raw_ms > 0:
+            ms_candidates.append(raw_ms)
+            sec_candidates.append(raw_ms / 1000.0)
+    if timeout_seconds is not None and timeout_seconds > 0:
+        ms_candidates.append(max(1, int(timeout_seconds * 1000)))
+        sec_candidates.append(float(timeout_seconds))
+    eff_job_timeout_ms = min(ms_candidates) if ms_candidates else None
+    result_timeout = min(sec_candidates) if sec_candidates else float(_TMO)
+    return eff_job_timeout_ms, result_timeout
+
+
+def _is_bq_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, concurrent.futures.TimeoutError)):
+        return True
+    if type(exc).__name__ in {'DeadlineExceeded', 'GatewayTimeout'}:
+        return True
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            'timed out',
+            'timeout exceeded',
+            'deadline exceeded',
+            'job timeout',
+        )
+    )
 
 
 def _raise_if_job_error(job: object, job_id: str) -> None:
@@ -2205,6 +2246,191 @@ class BigQueryBackend:
         _, spec = self._inspect_table_spec(cl, target, tid)
         return spec
 
+    def capture_target_snapshot(self, target: Table) -> dict[str, Any]:
+        """Capture existence, etag, timestamps, and row count for a target table."""
+        cl, tid, _ = self._ctx(target)
+        _, not_found = _bq_exceptions()
+        try:
+            tbl = cl.get_table(tid)
+        except not_found:
+            return {
+                'exists': False,
+                'table_id': tid,
+                'etag': None,
+                'modified': None,
+                'created': None,
+                'num_rows': None,
+            }
+        etag = getattr(tbl, 'etag', None)
+        raw_rows = getattr(tbl, 'num_rows', None)
+        num_rows = (
+            int(raw_rows)
+            if raw_rows is not None and not isinstance(raw_rows, bool)
+            else None
+        )
+        return {
+            'exists': True,
+            'table_id': tid,
+            'etag': str(etag) if etag is not None else None,
+            'modified': _table_ts_iso(tbl, 'modified'),
+            'created': _table_ts_iso(tbl, 'created'),
+            'num_rows': num_rows,
+        }
+
+    def materialize_staged_candidate(
+        self,
+        sql: str,
+        candidate: Table,
+        *,
+        target: Table,
+        mode: modes.Replace,
+        params: Mapping[str, Any] | None = None,
+        schema_contract: SchemaContract | None = None,
+    ) -> tuple[int, int | None, tuple[str, ...]]:
+        """Materialize a query into an isolated BigQuery candidate table."""
+        contract = (
+            schema_contract if schema_contract is not None else target.schema_contract
+        )
+        qp = _qp(params)
+        cl, tgt_tid, tgt_loc = self._ctx(target)
+        cand_tid = candidate.bigquery_table_id(default_project=cl.project)
+        loc = candidate.location or tgt_loc
+        eff_sql = sql
+        warnings: tuple[str, ...] = ()
+        if contract is not None:
+            plan = self._sql_contract_plan(
+                (cl, tgt_tid, tgt_loc),
+                sql,
+                target,
+                mode,
+                contract,
+                qp,
+                allow_target_ddl=False,
+            )
+            if plan is not None:
+                if plan.add_columns:
+                    raise SchemaContractError(plan.diff, str(target))
+                eff_sql = plan.query_sql
+                warnings = plan.diff.warnings
+        bytes_processed, dml_rows = self._query_to_table(
+            (cl, cand_tid, loc),
+            eff_sql,
+            candidate,
+            'WRITE_TRUNCATE',
+            qp,
+            claimed_tbl=None,
+        )
+        if dml_rows is not None:
+            staged_rows = int(dml_rows)
+        else:
+            _, not_found = _bq_exceptions()
+            try:
+                cand_tbl = cl.get_table(cand_tid)
+            except not_found:
+                staged_rows = 0
+            else:
+                raw_rows = getattr(cand_tbl, 'num_rows', None)
+                staged_rows = (
+                    int(raw_rows)
+                    if raw_rows is not None and not isinstance(raw_rows, bool)
+                    else 0
+                )
+        return staged_rows, bytes_processed, warnings
+
+    def run_staged_check(
+        self,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        timeout_seconds: float | None = None,
+        job_timeout_ms: int | None = None,
+        maximum_bytes_billed: int | None = None,
+        location: str | None = None,
+        priority: Literal['INTERACTIVE', 'BATCH'] | str | None = None,
+    ) -> list[tuple[Any, ...]]:
+        """Execute a read-only staged validation check query in BigQuery."""
+        mod = _bq()
+        cl, loc = self._read_ctx(location=location)
+        eff_job_timeout_ms, result_timeout = _resolve_bq_check_timeouts(
+            timeout_seconds, job_timeout_ms, self.job_timeout_ms
+        )
+        kw: dict[str, Any] = {
+            'use_legacy_sql': False,
+            'dry_run': False,
+            'use_query_cache': True,
+            'query_parameters': _qp(params),
+        }
+        eff_max_bytes = (
+            maximum_bytes_billed
+            if maximum_bytes_billed is not None
+            else self.maximum_bytes_billed
+        )
+        eff_priority = priority if priority is not None else self.priority
+        if eff_max_bytes is not None:
+            kw['maximum_bytes_billed'] = eff_max_bytes
+        if eff_priority is not None:
+            kw['priority'] = eff_priority
+        if eff_job_timeout_ms is not None:
+            kw['job_timeout_ms'] = eff_job_timeout_ms
+        cfg = mod.QueryJobConfig(**kw)
+        job = cl.query(sql, job_config=cfg, location=loc)
+        try:
+            res = job.result(timeout=result_timeout)
+        except Exception as exc:
+            if _is_bq_timeout_error(exc):
+                cancel = getattr(job, 'cancel', None)
+                if callable(cancel):
+                    with suppress(Exception):
+                        cancel()
+                if isinstance(exc, TimeoutError):
+                    raise
+                raise TimeoutError(str(exc)) from exc
+            raise
+        return cast('list[tuple[Any, ...]]', _format_records(res, job, as_dict=False))
+
+    def promote_staged_candidate(
+        self,
+        candidate: Table,
+        target: Table,
+        *,
+        mode: modes.Replace,
+        expected_snapshot: Mapping[str, Any],
+        staged_rows: int,
+    ) -> tuple[int, int | None]:
+        """Atomically promote a validated BigQuery candidate into target."""
+        if staged_rows == 0 and not mode.allow_empty_snapshot:
+            raise ValueError(
+                'Empty snapshot rejected because allow_empty_snapshot=False'
+            )
+        current = self.capture_target_snapshot(target)
+        expected_exists = bool(expected_snapshot.get('exists'))
+        current_exists = bool(current.get('exists'))
+        if expected_exists != current_exists:
+            raise modes.ConcurrentSnapshotReplaceError(
+                f'Target {target} existence changed concurrently during staged validation '
+                f'(expected exists={expected_exists}, got exists={current_exists})'
+            )
+        if expected_exists:
+            for key in ('etag', 'modified', 'created'):
+                exp_val = expected_snapshot.get(key)
+                if exp_val is not None and exp_val != current.get(key):
+                    raise modes.ConcurrentSnapshotReplaceError(
+                        f'Target {target} {key} changed concurrently during staged validation'
+                    )
+        mod = _bq()
+        cl, tgt_tid, tgt_loc = self._ctx(target)
+        cand_tid = candidate.bigquery_table_id(default_project=cl.project)
+        loc = candidate.location or tgt_loc
+        cfg = mod.CopyJobConfig(write_disposition='WRITE_TRUNCATE')
+        job = self._with_ds(
+            cl,
+            tgt_tid,
+            tgt_loc,
+            lambda: cl.copy_table(cand_tid, tgt_tid, job_config=cfg, location=loc),
+        )
+        bytes_processed, _ = _job_metrics(job)
+        return staged_rows, bytes_processed
+
     @staticmethod
     def _inspect_table_spec(
         cl: bq.Client, target: Table, tid: str
@@ -2229,6 +2455,8 @@ class BigQueryBackend:
         mode: modes.WriteMode,
         contract: SchemaContract,
         qp: Sequence[bq.ScalarQueryParameter | bq.ArrayQueryParameter],
+        *,
+        allow_target_ddl: bool = True,
     ) -> _SqlContractPlan | None:
         cl, tid, loc = ctx
         existed, tgt_spec = self._inspect_table_spec(cl, target, tid)
@@ -2241,7 +2469,7 @@ class BigQueryBackend:
             return None
         src_spec = schema_from_bigquery_fields(pr.schema, from_query=True)
         diff = evaluate_schema_contract(
-            src_spec, tgt_spec, contract, allow_target_ddl=True
+            src_spec, tgt_spec, contract, allow_target_ddl=allow_target_ddl
         )
         if not diff.is_compatible:
             raise SchemaContractError(diff, str(target))
@@ -3189,7 +3417,7 @@ class BigQueryBackend:
             raise
         return _job_metrics(job)
 
-    def _with_ds[JobT: (bq.QueryJob, bq.LoadJob)](
+    def _with_ds[JobT: (bq.QueryJob, bq.LoadJob, bq.CopyJob)](
         self, cl: bq.Client, tid: str, loc: str, fn: Callable[[], JobT]
     ) -> JobT:
         _, not_found = _bq_exceptions()

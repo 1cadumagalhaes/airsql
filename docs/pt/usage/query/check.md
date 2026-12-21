@@ -36,6 +36,7 @@ check_task.execute(context)
 | `maximum_bytes_billed` | `int` | Não | Limite máximo de bytes faturados no BigQuery |
 | `lock_timeout` | `int \| str` | Não | `lock_timeout` da sessão no PostgreSQL |
 | `statement_timeout` | `int \| str` | Não | `statement_timeout` da sessão no PostgreSQL |
+| `timeout_seconds` | `float` | Não | Timeout em segundos (número finito positivo); deriva o menor `statement_timeout` no PostgreSQL e `job_timeout_ms` no BigQuery, roteando checks do PostgreSQL pelo `PostgresBackend` |
 
 ## Uso com Decorator
 
@@ -65,6 +66,7 @@ Chamar a função decorada retorna um `XComArg` do Airflow encapsulando um `SQLC
 | `maximum_bytes_billed` | `int` | Não | Limite máximo de bytes faturados no BigQuery |
 | `lock_timeout` | `int \| str` | Não | `lock_timeout` da sessão no PostgreSQL |
 | `statement_timeout` | `int \| str` | Não | `statement_timeout` da sessão no PostgreSQL |
+| `timeout_seconds` | `float` | Não | Timeout em segundos (número finito positivo); deriva o menor `statement_timeout` no PostgreSQL e `job_timeout_ms` no BigQuery, roteando checks do PostgreSQL pelo `PostgresBackend` |
 | `**template_vars` | `Any` | Não | Variáveis passadas para o template Jinja |
 
 ## Exemplos
@@ -219,8 +221,17 @@ A verificação falha quando:
 ## Backends Airflow 3 e Campos de Template
 
 - **BigQuery (`google_cloud_platform`)**: `SQLCheckOperator` e `@sql.check` suportam nativamente conexões `google_cloud_platform` do BigQuery no Airflow 3 sem chamar `get_pandas_df`, encaminhando `location`, `query_params` e `maximum_bytes_billed`. A localização do BigQuery é resolvida na ordem: `location` → `hook_params['location']` → `Table.location` de entrada correspondente (de `source_table` ou de argumentos de tabela) → `extra.location` da conexão do Airflow → `'us-central1'`; localizações conflitantes entre tabelas de entrada emitem aviso e caem para a conexão/padrão.
-- **PostgreSQL**: Suporta `lock_timeout` e `statement_timeout` por sessão de verificação.
+- **PostgreSQL**: Suporta `lock_timeout`, `statement_timeout` e `timeout_seconds` (número finito positivo) por sessão de verificação; quando qualquer um desses timeouts é informado, a execução é roteada pelo `PostgresBackend` usando o menor timeout efetivo entre `timeout_seconds` e `statement_timeout`.
 - **`template_fields`**: `sql`, `conn_id`, `database`, `hook_params`, `parameters`, `template_vars`, `query_params`.
+
+## Reutilizando `@sql.check` em Substituições em Staging
+
+Você pode reutilizar qualquer função decorada com `@sql.check` — **sem invocá-la** (passe a referência `meu_check`, não `meu_check()`) — diretamente em `@sql.replace` ou `SQLReplaceOperator`:
+
+- **`@sql.replace(..., checks=[meu_check])`**: executa o check na fase **pré-publicação** contra a tabela candidata isolada antes de promover os dados para a tabela de destino. Referências ao destino (ou `{{ table }}` / `{{ source_table }}` / `{{ candidate }}`) são redirecionadas para a candidata.
+- **`@sql.replace(..., post_publish_checks=[meu_check])`**: executa o check explicitamente na fase **pós-publicação** após a promoção, contra a tabela viva de destino.
+
+Você também pode usar os helpers `pre_publish_check` e `post_publish_check` de `airsql.staging` para fixar a fase de um check; misturar fases entre `checks` e `post_publish_checks` lança `ValueError`. Essa integração reutiliza `@sql.check` sem adicionar nenhum novo decorator `@sql.*` (o total permanece em 17 decorators). Veja todos os detalhes em [`replace.md`](replace.md).
 
 ## Retries
 

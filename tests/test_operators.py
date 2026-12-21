@@ -22,6 +22,7 @@ from airsql import modes
 from airsql.backends.bigquery import BigQueryBackend
 from airsql.backends.postgres import PostgresBackend
 from airsql.bundles import ActiveBundle, BundleResolutionError, PairedBundleArtifact
+from airsql.decorators import SQLDecorators
 from airsql.definition import SQLFileSource
 from airsql.file import File
 from airsql.operators import (
@@ -39,8 +40,11 @@ from airsql.operators import (
     SQLToTableOperator,
     SQLTruncateOperator,
     _SQLExportOperator,
+    _validate_postgres_cross_conn_candidate,
 )
 from airsql.planner.routing import ExecutionStrategyKind
+from airsql.schema import SchemaContract, SchemaContractError
+from airsql.staging import StagedCheck, StagedValidationConfig
 from airsql.table import Table
 from tests.conftest import (
     FakeBigQueryHook,
@@ -1815,3 +1819,374 @@ class TestOperatorBundleResolution:
         assert manifest_inline_op.sql == "SELECT 'prod' AS env"
         assert manifest_inline_op.last_active_bundle == active
         assert manifest_inline_op.last_bundle_artifact is None
+
+
+class TestStagedValidationAndCheckTimeouts:
+    """Verify staged validation operator guards, cross-conn handling, check timeouts, and decorator inventory."""
+
+    def test_staged_validation_guards_on_replace_and_to_table(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        _ = conn_registry
+        pg_dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        bq_dst = Table(conn_id='bigquery_conn', table_name='ds.dst', project='proj')
+
+        # 1. Combining staged_validation=... with individual staged kwargs is refused
+        chk = StagedCheck(name='chk', sql='SELECT 1')
+        with pytest.raises(ValueError, match='Cannot combine staged_validation'):
+            SQLReplaceOperator(
+                task_id='combined_cfg',
+                sql='SELECT 1 AS id',
+                output_table=pg_dst,
+                source_conn='postgres_conn',
+                staged_validation=StagedValidationConfig(),
+                checks=[chk],
+            )
+
+        # 2. Non-Replace write mode is refused eagerly
+        with pytest.raises(ValueError, match='only supported with Replace write mode'):
+            SQLToTableOperator(
+                task_id='append_staged',
+                sql='SELECT 1 AS id',
+                output_table=pg_dst,
+                source_conn='postgres_conn',
+                mode=modes.Append(),
+                checks=[chk],
+            )
+
+        # 3. deferrable=True refused when staged validation configured and dry_run=False
+        defer_op = SQLReplaceOperator(
+            task_id='defer_staged',
+            sql='SELECT 1 AS id',
+            output_table=bq_dst,
+            source_conn='bigquery_conn',
+            deferrable=True,
+            dry_run_flag=False,
+            checks=[StagedCheck(name='bq_chk', sql='SELECT TRUE')],
+        )
+        monkeypatch.setattr(
+            BigQueryBackend,
+            '_get_hook',
+            lambda self: FakeBigQueryHook(gcp_conn_id=self.conn_id),
+        )
+        with pytest.raises(
+            ValueError, match='deferrable=True is not supported with staged validation'
+        ):
+            defer_op.execute({})
+
+        # 4. Cross-engine sources=... (non-DDL) refused when staged validation configured
+        src_tbl = Table(conn_id='postgres_conn', table_name='public.src')
+        sources_op = SQLReplaceOperator(
+            task_id='sources_staged',
+            sql='SELECT id FROM s',
+            output_table=bq_dst,
+            sources={'s': src_tbl},
+            checks=[StagedCheck(name='src_chk', sql='SELECT TRUE')],
+        )
+        with pytest.raises(ValueError, match='not supported with cross-engine sources'):
+            sources_op.execute({})
+
+        # 5. Unsupported backend dialect (trino / duckdb) refused with ValueError
+        for dialect in ('trino', 'duckdb'):
+            bad_dst = Table(
+                conn_id=f'{dialect}_conn',
+                table_name='analytics.dst',
+                db_type=dialect,
+            )
+            bad_op = SQLReplaceOperator(
+                task_id=f'bad_{dialect}',
+                sql='SELECT 1 AS id',
+                output_table=bad_dst,
+                source_conn=f'{dialect}_conn',
+                checks=[chk],
+            )
+            monkeypatch.setattr(
+                bad_op,
+                '_resolve_conn_backend',
+                lambda _cid, d=dialect: SimpleNamespace(dialect=d),
+            )
+            with pytest.raises(ValueError, match='only supports postgres and bigquery'):
+                bad_op.execute({})
+
+    def test_staged_dry_run_skips_staged_replace_and_suppresses_outlets(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        _ = conn_registry
+        dst = Table(conn_id='postgres_conn', table_name='public.dst')
+        pg_conn = FakePGConn()
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, pg_conn),
+        )
+        staged_calls: list[Any] = []
+        monkeypatch.setattr(
+            'airsql.operators.execute_staged_replace',
+            lambda **kw: staged_calls.append(kw),
+        )
+
+        op = SQLReplaceOperator(
+            task_id='dry_staged',
+            sql='SELECT 1 AS id',
+            output_table=dst,
+            source_conn='postgres_conn',
+            dry_run_flag=True,
+            checks=[StagedCheck(name='dry_chk', sql='SELECT 1')],
+        )
+        assert len(op.outlets) == 1
+
+        res = op.execute({})
+        assert res == str(dst)
+        assert staged_calls == []
+        assert op.last_staged_result is None
+        assert op.last_summary is not None
+        assert op.last_summary.dry_run is True
+        assert op.outlets == []
+        assert pg_conn.executed == [
+            ('SET LOCAL TRANSACTION READ ONLY', None),
+            ('EXPLAIN SELECT 1 AS id', None),
+        ]
+
+    def test_cross_conn_pg_session_temp_uses_direct_write_and_no_target_ddl(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        dst = Table(conn_id='pg_dst', table_name='public.dst', db_type='postgres')
+        candidate = Table(
+            conn_id='pg_dst',
+            table_name='_airsql_stg_dst_tok',
+            temporary=True,
+            temporary_mode='session',
+            db_type='postgres',
+        )
+        op = SQLReplaceOperator(
+            task_id='cross_conn_session',
+            sql='SELECT 1 AS id, 2 AS extra_col',
+            output_table=dst,
+            source_conn='bigquery_conn',
+            checks=[StagedCheck(name='cross_chk', sql='SELECT TRUE')],
+        )
+
+        cross_calls: list[tuple[Any, ...]] = []
+        fallback_calls: list[Any] = []
+
+        def _fake_cross_write(
+            src: Any,
+            dst_bk: Any,
+            sql: str,
+            target: Table,
+            mode: modes.WriteMode,
+            *,
+            options: Any,
+            params: Any = None,
+            log: Any = None,
+        ) -> modes.OperationSummary:
+            cross_calls.append((src, dst_bk, sql, target, mode, options, params, log))
+            return modes.OperationSummary(
+                operation_type='replace',
+                rows_extracted=2,
+                rows_loaded=2,
+                duration_seconds=0.01,
+                format_used='arrow',
+            )
+
+        monkeypatch.setattr(
+            'airsql._cross_conn.execute_cross_connection_write', _fake_cross_write
+        )
+        monkeypatch.setattr(
+            op,
+            '_run_cross_conn_write',
+            lambda *a, **kw: fallback_calls.append((a, kw)),
+        )
+
+        src_bk = SimpleNamespace(dialect='bigquery')
+        dst_bk = SimpleNamespace(dialect='postgres')
+        summary = op._materialize_staged_cross_conn_summary(
+            cast('Any', src_bk),
+            cast('Any', dst_bk),
+            dst,
+            candidate,
+            {},
+            eff_contract=SchemaContract.evolve(),
+        )
+        assert summary.rows_loaded == 2
+        assert len(cross_calls) == 1
+        assert cross_calls[0][3] == candidate
+        assert cross_calls[0][5].schema_contract is None
+        assert fallback_calls == []
+
+        # _validate_postgres_cross_conn_candidate enforces allow_target_ddl=False
+        def _pg_handler(sql_text: str, _params: Any) -> dict[str, Any]:
+            res: dict[str, Any] = {'rows': []}
+            if 'SELECT table_schema FROM information_schema.tables' in sql_text:
+                res = {'rows': [('pg_temp_1',)]}
+            elif 'information_schema.tables' in sql_text:
+                res = {'rows': [(True,)]}
+            elif 'information_schema.columns' in sql_text:
+                cols = (
+                    [('id', 'bigint'), ('extra_col', 'bigint')]
+                    if 'pg_my_temp_schema()' in sql_text
+                    else [('id', 'bigint')]
+                )
+                res = {'rows': cols}
+            elif 'FROM pg_attribute a' in sql_text:
+                attrs = (
+                    [
+                        ('id', 'bigint', True, False, None),
+                        ('extra_col', 'bigint', True, False, None),
+                    ]
+                    if 'pg_my_temp_schema()' in sql_text
+                    else [('id', 'bigint', True, False, None)]
+                )
+                res = {'rows': attrs}
+            return res
+
+        pg_conn = FakePGConn(query_handler=_pg_handler)
+        real_dst_bk = PostgresBackend('pg_dst')
+        monkeypatch.setattr(
+            real_dst_bk, '_get_hook', lambda: FakePostgresHook('pg_dst', pg_conn)
+        )
+
+        with pytest.raises(SchemaContractError, match='target DDL is forbidden'):
+            _validate_postgres_cross_conn_candidate(
+                real_dst_bk,
+                candidate,
+                dst,
+                eff_contract=SchemaContract.evolve(),
+                publication_strategy='in_place',
+                warnings=(),
+            )
+
+        with pytest.raises(SchemaContractError):
+            _validate_postgres_cross_conn_candidate(
+                real_dst_bk,
+                candidate,
+                dst,
+                eff_contract=SchemaContract.strict(),
+                publication_strategy='in_place',
+                warnings=(),
+            )
+
+    @pytest.mark.parametrize(
+        'bad_timeout',
+        [0, 0.0, -1, -0.5, True, False, float('nan'), float('inf'), -float('inf')],
+    )
+    def test_sql_check_operator_rejects_invalid_timeout_seconds(
+        self, bad_timeout: Any
+    ) -> None:
+        with pytest.raises(ValueError, match='timeout_seconds'):
+            SQLCheckOperator(
+                task_id='bad_timeout_chk',
+                sql='SELECT 1',
+                source_conn='postgres_conn',
+                timeout_seconds=bad_timeout,
+            )
+
+    def test_sql_check_operator_derives_tightest_timeouts_and_routes_pg_via_backend(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        _ = conn_registry
+        pg_chk_tight = SQLCheckOperator(
+            task_id='pg_tight',
+            sql='SELECT TRUE',
+            source_conn='postgres_conn',
+            timeout_seconds=2.5,
+            statement_timeout='10s',
+        )
+        pg_bk_tight, _, _ = pg_chk_tight._build_check_backend()
+        assert isinstance(pg_bk_tight, PostgresBackend)
+        assert pg_bk_tight.statement_timeout == '2500ms'
+
+        pg_chk_existing = SQLCheckOperator(
+            task_id='pg_existing',
+            sql='SELECT TRUE',
+            source_conn='postgres_conn',
+            timeout_seconds=10.0,
+            statement_timeout='1s',
+        )
+        pg_bk_existing, _, _ = pg_chk_existing._build_check_backend()
+        assert isinstance(pg_bk_existing, PostgresBackend)
+        assert pg_bk_existing.statement_timeout == '1s'
+
+        bq_chk_tight = SQLCheckOperator(
+            task_id='bq_tight',
+            sql='SELECT TRUE',
+            source_conn='bigquery_conn',
+            timeout_seconds=1.5,
+            job_timeout_ms=5000,
+        )
+        bq_bk_tight, _, _ = bq_chk_tight._build_check_backend()
+        assert isinstance(bq_bk_tight, BigQueryBackend)
+        assert bq_bk_tight.job_timeout_ms == 1500
+
+        bq_chk_existing = SQLCheckOperator(
+            task_id='bq_existing',
+            sql='SELECT TRUE',
+            source_conn='bigquery_conn',
+            timeout_seconds=10.0,
+            job_timeout_ms=2000,
+        )
+        bq_bk_existing, _, _ = bq_chk_existing._build_check_backend()
+        assert isinstance(bq_bk_existing, BigQueryBackend)
+        assert bq_bk_existing.job_timeout_ms == 2000
+
+        # PG check with timeout_seconds routes through _execute_via_backend
+        pg_conn = FakePGConn(
+            query_handler=lambda sql_text, _p: (
+                {'description': [SimpleNamespace(name='ok')], 'rows': [(1,)]}
+                if 'SELECT 1' in sql_text
+                else {'rows': []}
+            )
+        )
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, pg_conn),
+        )
+        super_calls: list[Any] = []
+        monkeypatch.setattr(
+            BaseSQLCheckOperator,
+            'execute',
+            lambda self, ctx: super_calls.append(ctx),
+        )
+
+        routed_pg_chk = SQLCheckOperator(
+            task_id='pg_routed',
+            sql='SELECT 1',
+            source_conn='postgres_conn',
+            timeout_seconds=3.0,
+        )
+        routed_pg_chk.execute({})
+        assert super_calls == []
+        assert any(
+            "set_config('statement_timeout'" in sql_text and params == ('3000ms',)
+            for sql_text, params in pg_conn.executed
+        )
+        assert any(sql_text == 'SELECT 1' for sql_text, _ in pg_conn.executed)
+
+    def test_sql_decorators_inventory_count_is_17(self) -> None:
+        public_methods = sorted(
+            name
+            for name in vars(SQLDecorators)
+            if not name.startswith('_') and callable(getattr(SQLDecorators, name))
+        )
+        expected = sorted([
+            'append',
+            'check',
+            'dataframe',
+            'delete_insert',
+            'ddl',
+            'export',
+            'extract_and_load',
+            'extract_and_merge',
+            'load',
+            'load_dataframe',
+            'merge',
+            'merge_dataframe',
+            'query',
+            'records',
+            'replace',
+            'scalar',
+            'truncate',
+        ])
+        assert len(public_methods) == 17
+        assert public_methods == expected

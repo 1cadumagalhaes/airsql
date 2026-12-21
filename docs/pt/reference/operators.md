@@ -45,6 +45,43 @@ Regras operacionais e de inspeção:
 
 Para detalhes completos sobre resolução de versões, confinamento de caminhos e validação de manifestos, consulte [Conceitos Fundamentais](../core-concepts.md#resolucao-por-versao-de-dag-bundle).
 
+## Validação em Staging Antes da Publicação (`airsql.staging`)
+
+`SQLToTableOperator`, `SQLReplaceOperator` e `@sql.replace` (preservando a contagem total de 17 decorators `@sql.*`) aceitam os parâmetros *keyword-only* de validação em staging antes da publicação:
+
+- `checks: CheckInput | Sequence[CheckInput] | None = None` — checks executados na fase `pre_publish` sobre uma tabela candidata isolada por tentativa (aceita funções `@sql.check` sem invocação, `SQLCheckOperator`, `StagedCheck` ou callables).
+- `post_publish_checks: CheckInput | Sequence[CheckInput] | None = None` — checks *opt-in* executados estritamente na fase `post_publish` após a promoção, contra a tabela viva de destino.
+- `publication_strategy: PublicationStrategy = 'auto'` — estratégia de promoção (`'auto' | 'in_place' | 'swap'`).
+- `staging_schema: str | None = None` — schema alternativo no PostgreSQL para tabelas candidatas (sem pontos).
+- `staging_dataset: str | None = None` — dataset alternativo no BigQuery para tabelas candidatas.
+- `validation_timeout: float | None = None` — timeout total em segundos (número finito positivo) para a validação em staging.
+- `approval_token: ApprovalTokenInput = None` — `ApprovalToken`, `Mapping` ou callable `(plan)` / `(plan, context)` para o gate `#86`.
+- `approval_secret_key: bytes | None = None` — chave HMAC (bytes não vazios) para validar `approval_token`.
+- `staged_validation: StagedValidationConfig | None = None` — objeto de configuração consolidado (incompatível com os parâmetros individuais acima; combiná-los lança `ValueError`).
+
+Operadores e checks relacionados:
+
+- `op.last_staged_result` (`StagedPublishResult | None`): registra o resultado completo da execução em staging, inclusive quando um check pós-publicação falha após a promoção (`promoted=True`).
+- `SQLCheckOperator(..., timeout_seconds=...)` (e `@sql.check(timeout_seconds=...)`): aceita timeout em segundos (número finito positivo), derivando o menor `statement_timeout` no PostgreSQL (roteando via `PostgresBackend`) e `job_timeout_ms` no BigQuery.
+
+Símbolos públicos em `airsql.staging` e `airsql.modes`:
+
+- **Modelos e helpers de `airsql.staging`:** `StagedCheck`, `pre_publish_check`, `post_publish_check`, `StagedValidationConfig`, `AttemptStagingIdentity`, `CheckExecutionResult`, `StagedPublishResult`.
+- **Exceções de `airsql.staging`:** `StagedValidationError`, `StagedCheckFailedError`, `StagedCheckTimeoutError`.
+- **Funções de `airsql.staging`:** `build_candidate_table`, `bind_check_sql_to_candidate`, `render_staged_check_sql`, `verify_staged_approval`, `execute_staged_replace`, `resolve_staged_validation_config`.
+- **Tipos em `airsql.modes`:** `CheckPhase` (`'pre_publish' | 'post_publish'`) e `PublicationStrategy` (`'auto' | 'in_place' | 'swap'`).
+
+Garantias e guardas *fail-closed*:
+
+- **Segurança de templates:** `template_fields` nunca inclui callables ou configurações de validação em staging (`checks`, `post_publish_checks`, `staged_validation`, `approval_token`).
+- **Supressão estrita de outlets:** auto-outlets são suprimidos antes do staging e permanecem suprimidos em qualquer falha (inclusive falha/timeout pós-publicação com `promoted=True` e `publish_result` anexado); o `Asset` lógico só é emitido após sucesso completo.
+- **Guardas *fail-closed*:** lançam `ValueError` combinações com `deferrable=True`, execução *cross-engine* com `sources=...`, modos de escrita diferentes de `Replace`, dialetos não suportados (apenas `postgres` e `bigquery`) e `publication_strategy='swap'` com `reader_safe=True` ou `truncate=True`.
+- **PostgreSQL:** `in_place` e `reader_safe` preservam a identidade estável da relação (OID, views, FKs, grants e índices sob advisory lock), enquanto `swap` explícito materializa com `project_to_target=False` e remove o backup sem `CASCADE`.
+- **BigQuery:** avalia `SchemaContract` com `allow_target_ddl=False`, verifica `exists`, `etag`, `modified` e `created` antes de promover (lançando `ConcurrentSnapshotReplaceError` em conflito) e promove atomicamente por cópia com `WRITE_TRUNCATE`.
+- **Gate `#86`:** `ApprovalToken` é verificado após a validação em staging e antes de alterar a tabela viva, lançando `StaleApprovalError` em assinatura inválida, divergência de plano ou expiração.
+
+Para exemplos práticos e detalhes de uso, consulte [`usage/query/replace.md`](../usage/query/replace.md) e [`usage/query/check.md`](../usage/query/check.md).
+
 ## BaseSQLOperator
 
 ::: airsql.operators.BaseSQLOperator

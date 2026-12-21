@@ -531,11 +531,12 @@ def publish_write_metrics(
     summary: OperationSummary | Mapping[str, Any] | None = None,
     target_assets: Sequence[Asset] | None = None,
     dry_run: bool = False,
+    published: bool = True,
     metrics: WriteMetrics | None = None,
     partition_key: AssetPartitionKeyInput = None,
 ) -> dict[str, Any]:
     """Publish write metrics and partition keys to matching Airflow outlet_events."""
-    if dry_run or bool(_summary_field(summary, 'dry_run')):
+    if not published or dry_run or bool(_summary_field(summary, 'dry_run')):
         suppress_auto_outlets(op, target_assets)
         return {}
     restore_auto_outlets(op, target_assets)

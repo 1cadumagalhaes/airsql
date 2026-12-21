@@ -21,6 +21,8 @@ class Append:
 
 type ReplaceMode = Literal['truncate', 'reader_safe']
 type WriterLockMode = Literal['serialize', 'fail_fast']
+type CheckPhase = Literal['pre_publish', 'post_publish']
+type PublicationStrategy = Literal['auto', 'in_place', 'swap']
 
 
 @dataclass(frozen=True, slots=True)
