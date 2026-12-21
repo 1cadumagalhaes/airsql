@@ -47,6 +47,7 @@ _MODE_TYPES = (
     modes.Merge,
     modes.DeleteInsert,
     modes.ExecuteDDL,
+    modes.SCD2,
 )
 _NON_INPUT_KEYS: frozenset[str] = frozenset({
     'source_table',

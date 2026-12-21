@@ -1116,10 +1116,31 @@ def _try_write_mode_kind(write_mode: Any) -> WriteModeKind | None:  # noqa: ANN4
         return None
 
 
+def _resolve_write_mode_kind_name(write_mode: Any) -> str | None:  # noqa: ANN401
+    kind = _try_write_mode_kind(write_mode)
+    if kind is not None:
+        return kind.value
+    if isinstance(write_mode, str) and write_mode.strip().lower() == 'scd2':
+        return 'scd2'
+    if (
+        dataclasses.is_dataclass(write_mode)
+        and not isinstance(write_mode, type)
+        and type(write_mode).__module__ == 'airsql.modes'
+        and type(write_mode).__qualname__ == 'SCD2'
+    ):
+        return 'scd2'
+    if isinstance(write_mode, Mapping):
+        for key in ('kind', 'type', '__type__'):
+            raw_kind = write_mode.get(key)
+            if isinstance(raw_kind, str) and raw_kind.strip().lower() == 'scd2':
+                return 'scd2'
+    return None
+
+
 def _canonicalize_write_mode_mapping(
     mapping: Mapping[Any, Any],
     *,
-    kind: WriteModeKind | None,
+    kind_name: str | None,
     engine: EngineKind,
     sensitive_policy: SensitiveParameterPolicy,
     sensitive_keys: frozenset[str] = frozenset(),
@@ -1144,8 +1165,8 @@ def _canonicalize_write_mode_mapping(
                 sensitive_keys=norm_keys,
                 sensitive_policy=sensitive_policy,
             )
-    if kind is not None:
-        result.setdefault('kind', kind.value)
+    if kind_name is not None:
+        result.setdefault('kind', kind_name)
     return result
 
 
@@ -1158,10 +1179,10 @@ def _canonicalize_write_mode_component(
 ) -> Any:  # noqa: ANN401
     if write_mode is None:
         return None
-    kind = _try_write_mode_kind(write_mode)
+    kind_name = _resolve_write_mode_kind_name(write_mode)
     if isinstance(write_mode, (WriteModeKind, str)):
-        if kind is not None:
-            return {'kind': kind.value}
+        if kind_name is not None:
+            return {'kind': kind_name}
         return {'kind': redact_secrets(write_mode.strip().lower())}
     if dataclasses.is_dataclass(write_mode) and not isinstance(write_mode, type):
         raw_fields = {
@@ -1173,7 +1194,7 @@ def _canonicalize_write_mode_component(
         }
         return _canonicalize_write_mode_mapping(
             raw_fields,
-            kind=kind,
+            kind_name=kind_name,
             engine=engine,
             sensitive_policy=sensitive_policy,
             sensitive_keys=sensitive_keys,
@@ -1181,7 +1202,7 @@ def _canonicalize_write_mode_component(
     if isinstance(write_mode, Mapping):
         return _canonicalize_write_mode_mapping(
             write_mode,
-            kind=kind,
+            kind_name=kind_name,
             engine=engine,
             sensitive_policy=sensitive_policy,
             sensitive_keys=sensitive_keys,

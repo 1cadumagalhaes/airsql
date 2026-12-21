@@ -1,7 +1,9 @@
 """Algebraic mode models and operation summary types for AirSQL."""
 
-from collections.abc import Mapping
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from airsql.enums import PostgresExportFormat
@@ -12,6 +14,189 @@ DEFAULT_AUDIT_EXCLUDE_COLS: frozenset[str] = frozenset({
     'criado_em',
     'atualizado_em',
 })
+
+_SCD2_RESERVED_COLUMNS: frozenset[str] = frozenset({
+    '_airsql_scd2_eff_at',
+    '_airsql_scd2_action',
+    '_airsql_scd2_op',
+    '_airsql_scd2_rn',
+})
+_ASCII_CONTROL_UPPER = 0x20
+_ASCII_DEL = 0x7F
+_ISO_TZ_SUFFIX_RE = re.compile(r'\d(?:[Zz]|[+-]\d{2}(?::?\d{2})?)$')
+
+type SCD2DuplicateKeyPolicy = Literal['error', 'deduplicate_latest']
+type SCD2LateArrivalPolicy = Literal['error', 'ignore']
+
+
+def validate_scd2_identifier(name: str, *, field_name: str) -> str:
+    """Validate an SCD2 column identifier name."""
+    if not isinstance(name, str) or not name or name != name.strip():
+        raise ValueError(
+            f'{field_name} must be a non-empty string without leading or trailing whitespace'
+        )
+    if any(ord(ch) < _ASCII_CONTROL_UPPER or ord(ch) == _ASCII_DEL for ch in name):
+        raise ValueError(f'{field_name} must not contain control characters')
+    return name
+
+
+def normalize_scd2_timestamp(value: datetime | str, *, field_name: str) -> str:
+    """Normalize a timezone-aware datetime or ISO-8601 string to UTC ISO-8601."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError(f'{field_name} must be timezone-aware')
+        return value.astimezone(UTC).isoformat()
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw or _ISO_TZ_SUFFIX_RE.search(raw) is None:
+            raise ValueError(
+                f'{field_name} must be a non-empty ISO-8601 timestamp with an explicit timezone offset or trailing Z'
+            )
+        if raw.endswith('z'):
+            raw = f'{raw[:-1]}Z'
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f'{field_name} must be a valid ISO-8601 timestamp: {exc}'
+            ) from exc
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError(
+                f'{field_name} must include an explicit timezone offset or trailing Z'
+            )
+        return parsed.astimezone(UTC).isoformat()
+    raise ValueError(
+        f'{field_name} must be a timezone-aware datetime or ISO-8601 string'
+    )
+
+
+def _normalize_scd2_columns(
+    values: Sequence[str], *, field_name: str
+) -> tuple[str, ...]:
+    if isinstance(values, (str, bytes, bytearray)) or not isinstance(values, Sequence):
+        raise ValueError(  # noqa: TRY004
+            f'{field_name} must be a sequence of column names, not {type(values).__name__}'
+        )
+    normalized = tuple(
+        validate_scd2_identifier(item, field_name=field_name) for item in values
+    )
+    if not normalized:
+        raise ValueError(f'{field_name} must contain at least one column')
+    seen: set[str] = set()
+    for col in normalized:
+        if col in seen:
+            raise ValueError(f'{field_name} contains duplicate column {col!r}')
+        seen.add(col)
+    return normalized
+
+
+def _validate_scd2_layout(
+    *,
+    business_keys: tuple[str, ...],
+    tracked_columns: tuple[str, ...] | None,
+    deduplicate_order_by: tuple[str, ...] | None,
+    valid_from_column: str,
+    valid_to_column: str,
+    is_current_column: str | None,
+    effective_at_column: str | None,
+) -> None:
+    all_cols = [
+        *business_keys,
+        *(tracked_columns or ()),
+        *(deduplicate_order_by or ()),
+        valid_from_column,
+        valid_to_column,
+        *((is_current_column,) if is_current_column is not None else ()),
+        *((effective_at_column,) if effective_at_column is not None else ()),
+    ]
+    reserved_used = sorted(_SCD2_RESERVED_COLUMNS.intersection(all_cols))
+    if reserved_used:
+        raise ValueError(
+            f'SCD2 configuration uses reserved internal column(s): {reserved_used}'
+        )
+
+    history_cols = [valid_from_column, valid_to_column]
+    if is_current_column is not None:
+        history_cols.append(is_current_column)
+    history_set = set(history_cols)
+    if len(history_set) != len(history_cols):
+        raise ValueError(
+            'SCD2 history columns (valid_from_column, valid_to_column, is_current_column) must be distinct'
+        )
+
+    bk_set = set(business_keys)
+    tracked_set = set(tracked_columns) if tracked_columns is not None else set()
+    if bk_set & history_set:
+        raise ValueError(
+            f'business_keys cannot overlap history columns: {sorted(bk_set & history_set)}'
+        )
+    if tracked_set & history_set:
+        raise ValueError(
+            f'tracked_columns cannot overlap history columns: {sorted(tracked_set & history_set)}'
+        )
+    if bk_set & tracked_set:
+        raise ValueError(
+            f'business_keys cannot overlap tracked_columns: {sorted(bk_set & tracked_set)}'
+        )
+    if effective_at_column is not None:
+        forbidden = bk_set | tracked_set | {valid_to_column}
+        if is_current_column is not None:
+            forbidden.add(is_current_column)
+        if effective_at_column in forbidden:
+            raise ValueError(
+                f'effective_at_column {effective_at_column!r} cannot collide with '
+                'business_keys, tracked_columns, valid_to_column, or is_current_column'
+            )
+
+
+def _validate_scd2_policies_and_times(
+    *,
+    effective_at: datetime | str | None,
+    effective_at_column: str | None,
+    open_valid_to: datetime | str | None,
+    duplicate_key_policy: SCD2DuplicateKeyPolicy,
+    late_arrival_policy: SCD2LateArrivalPolicy,
+    deduplicate_order_by: tuple[str, ...] | None,
+) -> tuple[str | None, str | None]:
+    if effective_at is not None and effective_at_column is not None:
+        raise ValueError(
+            'SCD2 cannot specify both effective_at and effective_at_column'
+        )
+    if duplicate_key_policy not in {'error', 'deduplicate_latest'}:
+        raise ValueError(
+            f'Invalid duplicate_key_policy {duplicate_key_policy!r}; '
+            "expected 'error' or 'deduplicate_latest'"
+        )
+    if late_arrival_policy not in {'error', 'ignore'}:
+        raise ValueError(
+            f'Invalid late_arrival_policy {late_arrival_policy!r}; '
+            "expected 'error' or 'ignore'"
+        )
+    if (
+        duplicate_key_policy == 'deduplicate_latest'
+        and effective_at_column is None
+        and deduplicate_order_by is None
+    ):
+        raise ValueError(
+            "duplicate_key_policy='deduplicate_latest' requires effective_at_column or deduplicate_order_by"
+        )
+    eff_iso = (
+        None
+        if effective_at is None
+        else normalize_scd2_timestamp(effective_at, field_name='effective_at')
+    )
+    open_iso = (
+        None
+        if open_valid_to is None
+        else normalize_scd2_timestamp(open_valid_to, field_name='open_valid_to')
+    )
+    if (
+        eff_iso is not None
+        and open_iso is not None
+        and (datetime.fromisoformat(eff_iso) >= datetime.fromisoformat(open_iso))
+    ):
+        raise ValueError('effective_at must be strictly earlier than open_valid_to')
+    return eff_iso, open_iso
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +252,91 @@ class ExecuteDDL:
     pass
 
 
-type WriteMode = Append | Replace | FailIfExists | Merge | DeleteInsert | ExecuteDDL
+@dataclass(frozen=True, slots=True)
+class SCD2:
+    """Declarative Slowly Changing Dimension Type 2 write mode."""
+
+    business_keys: tuple[str, ...]
+    tracked_columns: tuple[str, ...] | None = None
+    valid_from_column: str = 'valid_from'
+    valid_to_column: str = 'valid_to'
+    open_valid_to: datetime | str | None = None
+    is_current_column: str | None = 'is_current'
+    effective_at: datetime | str | None = None
+    effective_at_column: str | None = None
+    duplicate_key_policy: SCD2DuplicateKeyPolicy = 'error'
+    late_arrival_policy: SCD2LateArrivalPolicy = 'error'
+    deduplicate_order_by: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        business_keys = _normalize_scd2_columns(
+            self.business_keys, field_name='business_keys'
+        )
+        tracked_columns = (
+            None
+            if self.tracked_columns is None
+            else _normalize_scd2_columns(
+                self.tracked_columns, field_name='tracked_columns'
+            )
+        )
+        deduplicate_order_by = (
+            None
+            if self.deduplicate_order_by is None
+            else _normalize_scd2_columns(
+                self.deduplicate_order_by, field_name='deduplicate_order_by'
+            )
+        )
+        valid_from_column = validate_scd2_identifier(
+            self.valid_from_column, field_name='valid_from_column'
+        )
+        valid_to_column = validate_scd2_identifier(
+            self.valid_to_column, field_name='valid_to_column'
+        )
+        is_current_column = (
+            None
+            if self.is_current_column is None
+            else validate_scd2_identifier(
+                self.is_current_column, field_name='is_current_column'
+            )
+        )
+        effective_at_column = (
+            None
+            if self.effective_at_column is None
+            else validate_scd2_identifier(
+                self.effective_at_column, field_name='effective_at_column'
+            )
+        )
+        _validate_scd2_layout(
+            business_keys=business_keys,
+            tracked_columns=tracked_columns,
+            deduplicate_order_by=deduplicate_order_by,
+            valid_from_column=valid_from_column,
+            valid_to_column=valid_to_column,
+            is_current_column=is_current_column,
+            effective_at_column=effective_at_column,
+        )
+        eff_iso, open_iso = _validate_scd2_policies_and_times(
+            effective_at=self.effective_at,
+            effective_at_column=effective_at_column,
+            open_valid_to=self.open_valid_to,
+            duplicate_key_policy=self.duplicate_key_policy,
+            late_arrival_policy=self.late_arrival_policy,
+            deduplicate_order_by=deduplicate_order_by,
+        )
+        object.__setattr__(self, 'business_keys', business_keys)
+        object.__setattr__(self, 'tracked_columns', tracked_columns)
+        object.__setattr__(self, 'deduplicate_order_by', deduplicate_order_by)
+        object.__setattr__(self, 'valid_from_column', valid_from_column)
+        object.__setattr__(self, 'valid_to_column', valid_to_column)
+        object.__setattr__(self, 'is_current_column', is_current_column)
+        object.__setattr__(self, 'effective_at_column', effective_at_column)
+        object.__setattr__(self, 'effective_at', eff_iso)
+        object.__setattr__(self, 'open_valid_to', open_iso)
+
+
+type WriteMode = (
+    Append | Replace | FailIfExists | Merge | DeleteInsert | ExecuteDDL | SCD2
+)
 
 
 @dataclass(frozen=True, slots=True)
