@@ -50,6 +50,7 @@ _OPENLINEAGE_PACKAGES = frozenset({'apache-airflow-providers-openlineage'})
 _ANALYSIS_PACKAGES = frozenset({'sqlglot'})
 _TRINO_PACKAGES = frozenset({'apache-airflow-providers-trino', 'trino'})
 _DUCKDB_PACKAGES = frozenset({'duckdb'})
+_DATAFUSION_PACKAGES = frozenset({'datafusion'})
 _COMPATIBILITY_DEFAULTS = (
     _POSTGRES_REQUIRED | _BIGQUERY_PACKAGES | _DATAFRAME_PACKAGES
 ) - {'google-cloud-bigquery'}
@@ -359,6 +360,22 @@ def venv_duckdb(
 
 
 @pytest.fixture(scope='module')
+def venv_datafusion(
+    wheel: Path,
+    constraints_file: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Path:
+    venv_python = _create_venv(tmp_path_factory.mktemp('venv-datafusion'), 'datafusion')
+    _install(
+        venv_python,
+        [*CORE_DEPENDENCIES, *OPTIONAL_EXTRAS['datafusion']],
+        wheel=wheel,
+        constraints=constraints_file,
+    )
+    return venv_python
+
+
+@pytest.fixture(scope='module')
 def venv_default(
     wheel: Path,
     constraints_file: Path,
@@ -409,6 +426,7 @@ class TestExtrasRegistry:
         expected -= _names(OPTIONAL_EXTRAS['analysis'])
         expected -= _names(OPTIONAL_EXTRAS['trino'])
         expected -= _names(OPTIONAL_EXTRAS['duckdb'])
+        expected -= _names(OPTIONAL_EXTRAS['datafusion'])
         assert declared == expected
 
     def test_pyproject_optional_dependencies_match_registry(
@@ -445,6 +463,7 @@ class TestExtrasRegistry:
             'analysis',
             'trino',
             'duckdb',
+            'datafusion',
             'all',
         }
 
@@ -518,7 +537,8 @@ class TestOfflineDependencyResolution:
                 | _OPENLINEAGE_PACKAGES
                 | _ANALYSIS_PACKAGES
                 | _TRINO_PACKAGES
-                | _DUCKDB_PACKAGES,
+                | _DUCKDB_PACKAGES
+                | _DATAFUSION_PACKAGES,
                 id='core',
             ),
             pytest.param(
@@ -529,7 +549,8 @@ class TestOfflineDependencyResolution:
                 | _OPENLINEAGE_PACKAGES
                 | _ANALYSIS_PACKAGES
                 | _TRINO_PACKAGES
-                | _DUCKDB_PACKAGES,
+                | _DUCKDB_PACKAGES
+                | _DATAFUSION_PACKAGES,
                 id='core+postgres',
             ),
             pytest.param(
@@ -540,7 +561,8 @@ class TestOfflineDependencyResolution:
                 | _OPENLINEAGE_PACKAGES
                 | _ANALYSIS_PACKAGES
                 | _TRINO_PACKAGES
-                | _DUCKDB_PACKAGES,
+                | _DUCKDB_PACKAGES
+                | _DATAFUSION_PACKAGES,
                 id='core+dataframe',
             ),
             pytest.param(
@@ -555,7 +577,8 @@ class TestOfflineDependencyResolution:
                 | _OPENLINEAGE_PACKAGES
                 | _ANALYSIS_PACKAGES
                 | _TRINO_PACKAGES
-                | _DUCKDB_PACKAGES,
+                | _DUCKDB_PACKAGES
+                | _DATAFUSION_PACKAGES,
                 id='core+postgres+dataframe',
             ),
             pytest.param(
@@ -569,7 +592,8 @@ class TestOfflineDependencyResolution:
                 | _OPENLINEAGE_PACKAGES
                 | _ANALYSIS_PACKAGES
                 | _TRINO_PACKAGES
-                | _DUCKDB_PACKAGES,
+                | _DUCKDB_PACKAGES
+                | _DATAFUSION_PACKAGES,
                 id='core+bigquery',
             ),
             pytest.param(
@@ -580,7 +604,8 @@ class TestOfflineDependencyResolution:
                 | _DATAFRAME_PACKAGES
                 | _OPENLINEAGE_PACKAGES
                 | _TRINO_PACKAGES
-                | _DUCKDB_PACKAGES,
+                | _DUCKDB_PACKAGES
+                | _DATAFUSION_PACKAGES,
                 id='core+analysis',
             ),
             pytest.param(
@@ -591,7 +616,8 @@ class TestOfflineDependencyResolution:
                 | {'pyarrow'}
                 | _OPENLINEAGE_PACKAGES
                 | _ANALYSIS_PACKAGES
-                | _DUCKDB_PACKAGES,
+                | _DUCKDB_PACKAGES
+                | _DATAFUSION_PACKAGES,
                 id='core+trino',
             ),
             pytest.param(
@@ -602,8 +628,21 @@ class TestOfflineDependencyResolution:
                 | _DATAFRAME_PACKAGES
                 | _OPENLINEAGE_PACKAGES
                 | _ANALYSIS_PACKAGES
-                | _TRINO_PACKAGES,
+                | _TRINO_PACKAGES
+                | _DATAFUSION_PACKAGES,
                 id='core+duckdb',
+            ),
+            pytest.param(
+                ('datafusion',),
+                _DATAFUSION_PACKAGES | {'pyarrow'},
+                _POSTGRES_PACKAGES
+                | _BIGQUERY_PACKAGES
+                | {'pandas'}
+                | _OPENLINEAGE_PACKAGES
+                | _ANALYSIS_PACKAGES
+                | _TRINO_PACKAGES
+                | _DUCKDB_PACKAGES,
+                id='core+datafusion',
             ),
         ],
     )
@@ -840,6 +879,14 @@ class TestSingleProviderInstalls:
             ],
         }
 
+    def test_datafusion_extra_install(self, venv_datafusion: Path) -> None:
+        payload = _probe(venv_datafusion, _DATAFUSION_PROBE)
+        assert payload == {
+            'passed': True,
+            'residual_bytes': 0,
+            'errors': [['resolve_backend pg', 'postgres']],
+        }
+
     def test_default_install_keeps_compatibility_dependencies(
         self, venv_default: Path
     ) -> None:
@@ -880,6 +927,12 @@ class TestLazyImportBlockers:
         assert payload['package'] == 'duckdb'
         assert 'airsql[duckdb]' in payload['message']
 
+    def test_datafusion_requires_package(self) -> None:
+        payload = _probe(Path(PYTHON), _BLOCKED_DATAFUSION_PROBE)
+        assert payload['extra'] == 'datafusion'
+        assert payload['package'] == 'datafusion'
+        assert 'airsql[datafusion]' in payload['message']
+
 
 _CORE_PROBE_ABSENT = (
     'psycopg',
@@ -894,10 +947,13 @@ _CORE_PROBE_ABSENT = (
     'trino',
     'airflow.providers.trino',
     'duckdb',
+    'datafusion',
 )
 _CORE_PROBE_MODULES = (
     'airsql',
+    'airsql._file_checks',
     'airsql.analysis',
+    'airsql.checks',
     'airsql.operators',
     'airsql.decorators',
     'airsql.definition',
@@ -986,6 +1042,7 @@ _CORE_PROBE_ERRORS = (
     ('airsql.planner.dialect.guard_dialect_translation', 'analysis', 'sqlglot'),
     ('airsql.planner.pushdown.optimize_query_pushdown', 'analysis', 'sqlglot'),
     ('airsql.planner.cross_engine.plan_cross_engine_sql', 'analysis', 'sqlglot'),
+    ('SQLCheckOperator file check', 'datafusion', 'datafusion'),
 )
 _DEFAULT_PROBE_MODULES = (
     'airflow.providers.postgres',
@@ -1016,10 +1073,13 @@ ABSENT = (
     'trino',
     'airflow.providers.trino',
     'duckdb',
+    'datafusion',
 )
 MODULES = (
     'airsql',
+    'airsql._file_checks',
     'airsql.analysis',
+    'airsql.checks',
     'airsql.operators',
     'airsql.decorators',
     'airsql.definition',
@@ -1062,8 +1122,9 @@ from airsql._extras import MissingExtraError
 from airsql._lineage import build_openlineage_facets
 from airsql.analysis import analyze_sql
 from airsql.backends import normalize_dataframe_dtypes, resolve_backend
+from airsql.checks import FileCheckPolicy
 from airsql.decorators import sql
-from airsql.operators import DataFrameLoadOperator, SQLQueryOperator
+from airsql.operators import DataFrameLoadOperator, SQLCheckOperator, SQLQueryOperator
 from airsql.planner.cross_engine import CrossEnginePlanRequest, plan_cross_engine_sql
 from airsql.planner.dialect import guard_dialect_translation
 from airsql.planner.pushdown import optimize_query_pushdown
@@ -1336,6 +1397,19 @@ _capture(
             execution_engine='postgres',
         )
     ),
+)
+_capture(
+    'SQLCheckOperator file check',
+    'datafusion',
+    lambda: SQLCheckOperator(
+        task_id='file_chk_missing_df',
+        sql='SELECT TRUE',
+        file_sources={'orders': 'orders.parquet'},
+        file_check_policy=FileCheckPolicy(
+            allowed_directories=('.',),
+            available_os_memory_mb=1024,
+        ),
+    ).execute({}),
 )
 
 print(
@@ -1633,7 +1707,7 @@ MODULES = (
 )
 found = {name: importlib.util.find_spec(name) is not None for name in MODULES}
 assert all(found.values()), found
-for absent_name in ('sqlglot', 'trino', 'airflow.providers.trino', 'duckdb'):
+for absent_name in ('sqlglot', 'trino', 'airflow.providers.trino', 'duckdb', 'datafusion'):
     assert importlib.util.find_spec(absent_name) is None, absent_name
 print('__AIRSQL_PROBE_RESULT__' + json.dumps(found))
 """
@@ -1661,6 +1735,7 @@ for name in (
     'openlineage',
     'sqlglot',
     'duckdb',
+    'datafusion',
 ):
     assert importlib.util.find_spec(name) is None, name
 
@@ -1723,6 +1798,7 @@ for name in (
     'sqlglot',
     'trino',
     'airflow.providers.trino',
+    'datafusion',
 ):
     assert importlib.util.find_spec(name) is None, name
 
@@ -2041,5 +2117,134 @@ except MissingExtraError as exc:
 else:
     raise AssertionError('DuckDBBackend.read_records did not raise MissingExtraError')
 assert 'duckdb' not in sys.modules
+print('__AIRSQL_PROBE_RESULT__' + json.dumps(payload))
+"""
+
+_DATAFUSION_PROBE = """
+import importlib.util
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+assert importlib.util.find_spec('datafusion') is not None
+assert importlib.util.find_spec('pyarrow') is not None
+for name in (
+    'pandas',
+    'psycopg',
+    'airflow.providers.postgres',
+    'airflow.providers.google',
+    'google.cloud.bigquery',
+    'openlineage',
+    'sqlglot',
+    'trino',
+    'airflow.providers.trino',
+    'duckdb',
+):
+    assert importlib.util.find_spec(name) is None, name
+
+import airsql  # noqa: F401
+import airsql._file_checks  # noqa: F401
+import airsql.checks  # noqa: F401
+assert 'datafusion' not in sys.modules, 'datafusion imported eagerly'
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+from airflow.sdk.bases.hook import BaseHook
+
+from airsql._extras import MissingExtraError
+from airsql.backends import resolve_backend
+from airsql.checks import FileCheckPolicy
+from airsql.operators import SQLCheckOperator
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    parquet_file = root / 'orders.parquet'
+    pq.write_table(pa.table({'id': [1, 2], 'amount': [10, 20]}), parquet_file)
+    op = SQLCheckOperator(
+        task_id='df_probe_chk',
+        sql='SELECT COUNT(*) = 2 FROM orders',
+        file_sources={'orders': parquet_file},
+        file_check_policy=FileCheckPolicy(
+            allowed_directories=(root,),
+            memory_limit_mb=64,
+            max_spill_mb=64,
+            threads=1,
+            spill_parent_dir=root / '_spill',
+            available_os_memory_mb=1024,
+        ),
+    )
+    op.execute({})
+    assert op.last_file_check_stats is not None
+    residual_bytes = op.last_file_check_stats.residual_spill_bytes
+    assert residual_bytes == 0, residual_bytes
+
+
+class _ConnType:
+    def __init__(self, conn_type):
+        self.conn_type = conn_type
+
+
+errors = []
+BaseHook.get_connection = classmethod(lambda cls, conn_id: _ConnType('postgres'))
+try:
+    resolve_backend('pg')
+except MissingExtraError as exc:
+    assert exc.extra == 'postgres', exc.extra
+    assert 'airsql[postgres]' in str(exc), str(exc)
+    errors.append(['resolve_backend pg', exc.extra])
+else:
+    raise AssertionError('resolve_backend pg did not raise MissingExtraError')
+
+print(
+    '__AIRSQL_PROBE_RESULT__'
+    + json.dumps({'passed': True, 'residual_bytes': residual_bytes, 'errors': errors})
+)
+"""
+
+_BLOCKED_DATAFUSION_PROBE = """
+import json
+import sys
+from pathlib import Path
+
+BLOCKED = ('datafusion',)
+
+
+class _Blocker:
+    def find_spec(self, fullname, path=None, target=None):
+        if any(fullname == name or fullname.startswith(name + '.') for name in BLOCKED):
+            raise ModuleNotFoundError(f'blocked for test: {fullname}', name=fullname)
+        return None
+
+
+sys.meta_path.insert(0, _Blocker())
+for name in list(sys.modules):
+    if any(name == blocked or name.startswith(blocked + '.') for blocked in BLOCKED):
+        del sys.modules[name]
+
+from airsql._extras import MissingExtraError
+from airsql.checks import FileCheckPolicy
+from airsql.operators import SQLCheckOperator
+
+assert 'datafusion' not in sys.modules, 'datafusion imported while importing airsql'
+op = SQLCheckOperator(
+    task_id='df_blocked_chk',
+    sql='SELECT TRUE',
+    file_sources={'orders': Path('orders.parquet')},
+    file_check_policy=FileCheckPolicy(
+        allowed_directories=(Path('.'),),
+        available_os_memory_mb=1024,
+    ),
+)
+try:
+    op.execute({})
+except MissingExtraError as exc:
+    assert exc.extra == 'datafusion', exc.extra
+    assert exc.package == 'datafusion', exc.package
+    assert 'airsql[datafusion]' in str(exc), str(exc)
+    payload = {'extra': exc.extra, 'package': exc.package, 'message': str(exc)}
+else:
+    raise AssertionError('SQLCheckOperator file check did not raise MissingExtraError')
+assert 'datafusion' not in sys.modules
 print('__AIRSQL_PROBE_RESULT__' + json.dumps(payload))
 """

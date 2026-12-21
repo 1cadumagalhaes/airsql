@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ from google.cloud import bigquery as bq
 from airsql import modes
 from airsql.backends.bigquery import BigQueryBackend
 from airsql.backends.postgres import PostgresBackend
-from airsql.decorators import sql
+from airsql.decorators import SQLDecorators, sql
 from airsql.operators import (
     DataFrameLoadOperator,
     DataFrameMergeOperator,
@@ -683,3 +684,41 @@ class TestSQLDecorators:
             q == "SELECT * FROM t WHERE loc = 'warehouse_9'"
             for q, _ in pg_conn.executed
         )
+
+    def test_check_signature_parity_and_namespace_operator_wiring(
+        self, tmp_path: Path, conn_registry: dict[str, str]
+    ) -> None:
+        _ = conn_registry
+        class_sig = inspect.signature(SQLDecorators.check)
+        expected_sig = class_sig.replace(
+            parameters=list(class_sig.parameters.values())[1:]
+        )
+        assert inspect.signature(sql.check) == expected_sig
+
+        orders = Table(conn_id='postgres_conn', table_name='public.orders')
+        parquet_path = tmp_path / 'orders.parquet'
+        with DAG(
+            'check_parity_dag',
+            schedule=None,
+            start_date=datetime(2026, 1, 1, tzinfo=UTC),
+        ):
+
+            @sql.check.not_null(table=orders, columns=['id'])
+            def nn_check() -> None:
+                return None
+
+            @sql.check(
+                file_sources={'orders': parquet_path},
+                allowed_directories=[tmp_path],
+            )
+            def file_check() -> str:
+                return 'SELECT TRUE'
+
+            nn_op = _op(nn_check())
+            file_op = _op(file_check())
+
+        assert isinstance(nn_op, SQLCheckOperator)
+        assert nn_op.conn_id == 'postgres_conn'
+        assert isinstance(file_op, SQLCheckOperator)
+        assert file_op.conn_id is None
+        assert 'orders' in file_op.file_sources

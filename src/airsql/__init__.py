@@ -13,6 +13,13 @@ from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING
 
 from airsql._extras import MissingExtraError
+from airsql.checks import (
+    FileCheckPolicy,
+    FileCheckSource,
+    freshness,
+    not_null,
+    unique,
+)
 from airsql.decorators import sql
 from airsql.enums import PostgresPartitionType
 from airsql.file import File
@@ -41,6 +48,8 @@ __all__ = [
     'ConcurrentSnapshotReplaceError',
     'DeleteInsert',
     'File',
+    'FileCheckPolicy',
+    'FileCheckSource',
     'LoadReaderSafeReplace',
     'LoadStrategy',
     'MissingExtraError',
@@ -50,8 +59,11 @@ __all__ = [
     'Table',
     'TableCreation',
     'WriteMode',
+    'freshness',
     'lookback_where',
+    'not_null',
     'sql',
+    'unique',
 ]
 
 

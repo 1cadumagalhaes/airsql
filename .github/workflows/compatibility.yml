@@ -68,6 +68,10 @@ jobs:
             python-version: "3.12"
             profile: duckdb
             install-mode: duckdb
+          - name: extra-datafusion-py312
+            python-version: "3.12"
+            profile: datafusion
+            install-mode: datafusion
           - name: extra-default-py312
             python-version: "3.12"
             profile: default
@@ -113,7 +117,8 @@ jobs:
                 "db-dtypes==1.4.4" \
                 "sqlglot==30.40.0" \
                 "apache-airflow-providers-trino==6.4.0" \
-                "duckdb==1.4.4"
+                "duckdb==1.4.4" \
+                "datafusion==50.0.0"
               ;;
             all)
               uv pip install --python "$PYTHON" \
@@ -199,6 +204,15 @@ jobs:
                 "pydantic>=2.12.5" \
                 "minijinja>=3.1.0" \
                 "duckdb>=1.4.4"
+              ;;
+            datafusion)
+              uv pip install --python "$PYTHON" --no-deps "$WHEEL_PATH"
+              uv pip install --python "$PYTHON" \
+                "apache-airflow>=3.3.1" \
+                "apache-airflow-providers-common-sql>=1.31.0" \
+                "pydantic>=2.12.5" \
+                "minijinja>=3.1.0" \
+                "datafusion>=50.0.0"
               ;;
             *)
               echo "Unknown install mode: ${{ matrix.install-mode }}" >&2

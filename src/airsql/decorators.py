@@ -2,6 +2,7 @@
 
 import inspect
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timedelta
 from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -17,10 +18,26 @@ from airflow.sdk.definitions.context import context_merge
 from airsql import _file_io, modes
 from airsql import operators as _ops
 from airsql._assets import AssetPartitionKeyInput, render_asset_partition_key
+from airsql._file_checks import FileCheckPolicy
 from airsql.bundles import (
     BundleLookupOptions,
     resolve_active_bundle,
     resolve_paired_bundle_artifacts,
+)
+from airsql.checks import (
+    CheckDialect,
+    FreshnessRule,
+    NotNullRule,
+    QualityRule,
+    UniqueRule,
+    _normalize_columns,
+    _validate_column_name,
+    _validate_columns_tuple,
+    _validate_reference_time,
+    _validate_table_arg,
+    _validate_timezone,
+    _validate_where,
+    resolve_check_dialect,
 )
 from airsql.definition import (
     CallableSQL,
@@ -484,6 +501,18 @@ class _SQLCallableMixin(DecoratedOperator):
             self.last_bundle_artifact = None
             _ops._validate_inline_bundle_manifest(self, context, render_fn)
             return result, {}
+        if isinstance(result, QualityRule):
+            fallback = _ops._check_conn_dialect(
+                getattr(self, 'conn_id', None) or getattr(self, 'source_conn', None)
+            )
+            eff_dialect = resolve_check_dialect(
+                result.dialect, result.table, fallback_dialect=fallback
+            )
+            sql_text = result.to_sql(dialect=eff_dialect)
+            self.last_active_bundle = None
+            self.last_bundle_artifact = None
+            _ops._validate_inline_bundle_manifest(self, context, render_fn)
+            return sql_text, {}
         if isinstance(result, File):
             return self._read_returned_file(result, context, render_fn)
         raise ValueError(
@@ -932,11 +961,409 @@ def _init_kwargs(
     return init_kwargs, multiple_outputs
 
 
+def _validate_positive_max_age(max_age: object) -> None:
+    if not isinstance(max_age, timedelta) or max_age <= timedelta(0):
+        raise ValueError(f'max_age must be a positive timedelta, got {max_age!r}')
+
+
+_PARTIAL_FIELD_VALIDATORS: tuple[tuple[str, Callable[[Any], Any]], ...] = (
+    ('dialect', lambda v: resolve_check_dialect(v, None)),
+    ('table', _validate_table_arg),
+    ('columns', lambda v: _validate_columns_tuple(_normalize_columns(v))),
+    ('timestamp_column', _validate_column_name),
+    ('max_age', _validate_positive_max_age),
+    ('where', _validate_where),
+    ('reference_time', _validate_reference_time),
+    ('column_timezone', _validate_timezone),
+)
+
+
+def _validate_partial_rule_args(
+    defaults: Mapping[str, Any],
+    *,
+    required: Sequence[str],
+    build_rule: Callable[[Mapping[str, Any]], QualityRule],
+) -> None:
+    """Validate rule arguments at decoration time without connection lookups."""
+    if all(defaults.get(key) is not None for key in required):
+        build_rule(defaults)
+        return
+    for key, validator in _PARTIAL_FIELD_VALIDATORS:
+        value = defaults.get(key)
+        if value is not None:
+            validator(value)
+
+
+def _build_not_null_rule(values: Mapping[str, Any]) -> NotNullRule:
+    return NotNullRule(
+        table=values['table'],
+        columns=_normalize_columns(values['columns']),
+        where=values.get('where'),
+        allow_empty=bool(values.get('allow_empty', False)),
+        dialect=values.get('dialect'),
+    )
+
+
+def _build_unique_rule(values: Mapping[str, Any]) -> UniqueRule:
+    return UniqueRule(
+        table=values['table'],
+        columns=_normalize_columns(values['columns']),
+        where=values.get('where'),
+        allow_empty=bool(values.get('allow_empty', False)),
+        allow_nulls=bool(values.get('allow_nulls', False)),
+        dialect=values.get('dialect'),
+    )
+
+
+def _build_freshness_rule(values: Mapping[str, Any]) -> FreshnessRule:
+    return FreshnessRule(
+        table=values['table'],
+        timestamp_column=values['timestamp_column'],
+        max_age=values['max_age'],
+        where=values.get('where'),
+        reference_time=values.get('reference_time'),
+        allow_empty=bool(values.get('allow_empty', False)),
+        allow_nulls=bool(values.get('allow_nulls', False)),
+        column_timezone=values.get('column_timezone'),
+        dialect=values.get('dialect'),
+    )
+
+
+def _build_rule_wrapper_sig(
+    fn: _Fn,
+) -> tuple[inspect.Signature, inspect.Signature, bool]:
+    orig_sig = inspect.signature(fn)
+    has_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in orig_sig.parameters.values()
+    )
+    if 'table' not in orig_sig.parameters and not has_var_kw:
+        wrapper_sig = orig_sig.replace(
+            parameters=[
+                *orig_sig.parameters.values(),
+                inspect.Parameter(
+                    'table', inspect.Parameter.KEYWORD_ONLY, default=None
+                ),
+            ]
+        )
+    else:
+        wrapper_sig = orig_sig
+    return orig_sig, wrapper_sig, has_var_kw
+
+
+def _merge_rule_overrides(
+    defaults: Mapping[str, Any],
+    rule_fields: Sequence[str],
+    bound_args: Mapping[str, Any],
+    raw_kwargs: Mapping[str, Any],
+    *,
+    has_var_kw: bool,
+) -> dict[str, Any]:
+    merged = dict(defaults)
+    for field_name in rule_fields:
+        if field_name in bound_args:
+            val = bound_args[field_name]
+        elif has_var_kw and field_name in raw_kwargs:
+            val = raw_kwargs[field_name]
+        else:
+            continue
+        if val is not None:
+            merged[field_name] = val
+    return merged
+
+
+def _resolve_rule_for_invocation(
+    fn: _Fn,
+    user_result: object,
+    *,
+    defaults: Mapping[str, Any],
+    rule_fields: Sequence[str],
+    build_rule: Callable[[Mapping[str, Any]], QualityRule],
+    bound_args: Mapping[str, Any],
+    raw_kwargs: Mapping[str, Any],
+    has_var_kw: bool,
+) -> QualityRule:
+    if isinstance(user_result, QualityRule):
+        return user_result
+    if user_result is not None:
+        raise TypeError(
+            f'Rule-decorated check {_fname(fn)!r} must return None or a '
+            f'QualityRule, got {type(user_result).__name__}. Use @sql.check '
+            'for custom SQL strings.'
+        )
+    merged = _merge_rule_overrides(
+        defaults, rule_fields, bound_args, raw_kwargs, has_var_kw=has_var_kw
+    )
+    return build_rule(merged)
+
+
+def _make_rule_decorator(
+    decorators: 'SQLDecorators',
+    *,
+    defaults: Mapping[str, Any],
+    required: Sequence[str],
+    rule_fields: Sequence[str],
+    build_rule: Callable[[Mapping[str, Any]], QualityRule],
+    conn_id: str | None,
+    source_conn: str | None,
+    query_params: Mapping[str, Any] | None,
+    file_sources: Mapping[str, Any] | None,
+    file_check_policy: FileCheckPolicy | None,
+    allowed_directories: Sequence[str | Path] | None,
+    storage_conn_id: str | None,
+    timeout_seconds: float | None,
+    template_vars: Mapping[str, object],
+) -> Callable[[_Fn], Any]:
+    if file_sources is not None and (conn_id or source_conn):
+        raise ValueError(
+            'Cannot combine file_sources with database conn_id or source_conn.'
+        )
+    _validate_partial_rule_args(defaults, required=required, build_rule=build_rule)
+
+    from airsql.table import Table  # noqa: PLC0415
+
+    table = defaults.get('table')
+    eff_conn = (
+        None
+        if file_sources is not None
+        else (
+            conn_id
+            or source_conn
+            or (table.conn_id if isinstance(table, Table) else None)
+        )
+    )
+    tv_copy = dict(template_vars)
+    eff_source_table = cast(
+        'Table | Sequence[Table] | None',
+        tv_copy.pop('source_table', None)
+        or (table if isinstance(table, Table) else None),
+    )
+    if query_params is not None:
+        tv_copy['query_params'] = query_params
+
+    def _decorate(fn: _Fn) -> Any:  # noqa: ANN401
+        orig_sig, wrapper_sig, has_var_kw = _build_rule_wrapper_sig(fn)
+
+        @wraps(fn)
+        def _wrapper(*args: Any, **kwargs: Any) -> str:  # noqa: ANN401
+            bound_all = wrapper_sig.bind_partial(*args, **kwargs)
+            bound_all.apply_defaults()
+            fn_kwargs = (
+                kwargs
+                if has_var_kw
+                else {k: v for k, v in kwargs.items() if k in orig_sig.parameters}
+            )
+            user_result = fn(*args, **fn_kwargs)
+            rule = _resolve_rule_for_invocation(
+                fn,
+                user_result,
+                defaults=defaults,
+                rule_fields=rule_fields,
+                build_rule=build_rule,
+                bound_args=bound_all.arguments,
+                raw_kwargs=kwargs,
+                has_var_kw=has_var_kw,
+            )
+            fallback = (
+                _ops._check_conn_dialect(eff_conn)
+                if file_sources is None and eff_conn
+                else None
+            )
+            eff_dialect = resolve_check_dialect(
+                rule.dialect, rule.table, fallback_dialect=fallback
+            )
+            return rule.to_sql(dialect=eff_dialect)
+
+        cast('Any', _wrapper).__signature__ = wrapper_sig
+        task_dec = SQLDecorators.check(
+            decorators,
+            conn_id=eff_conn,
+            source_table=eff_source_table,
+            file_sources=file_sources,
+            file_check_policy=file_check_policy,
+            allowed_directories=allowed_directories,
+            storage_conn_id=storage_conn_id,
+            timeout_seconds=timeout_seconds,
+            **cast('dict[str, Any]', tv_copy),
+        )
+        return task_dec(_wrapper)
+
+    return _decorate
+
+
+class _CheckDecoratorNamespace:
+    """Callable namespace exposing ``@sql.check`` and reusable rule helpers."""
+
+    def __init__(self, decorators: 'SQLDecorators') -> None:
+        self._decorators = decorators
+        bound = SQLDecorators.check.__get__(decorators, type(decorators))
+        self.__wrapped__ = bound
+        self.__signature__ = inspect.signature(bound)
+        self.__name__ = 'check'
+        self.__doc__ = bound.__doc__
+
+    def __call__(self, *args: Any, **kwargs: Any) -> 'TaskDecorator':  # noqa: ANN401
+        return SQLDecorators.check(self._decorators, *args, **kwargs)
+
+    def not_null(
+        self,
+        *,
+        table: 'Table | str | None' = None,
+        columns: str | Sequence[str] | None = None,
+        conn_id: str | None = None,
+        source_conn: str | None = None,
+        where: str | None = None,
+        allow_empty: bool = False,
+        dialect: CheckDialect | None = None,
+        query_params: Mapping[str, Any] | None = None,
+        file_sources: Mapping[str, Any] | None = None,
+        file_check_policy: FileCheckPolicy | None = None,
+        allowed_directories: Sequence[str | Path] | None = None,
+        storage_conn_id: str | None = None,
+        timeout_seconds: float | None = None,
+        **template_vars: object,
+    ) -> Callable[[_Fn], Any]:
+        """Define a reusable NOT NULL SQL quality check."""
+        return _make_rule_decorator(
+            self._decorators,
+            defaults={
+                'table': table,
+                'columns': columns,
+                'where': where,
+                'allow_empty': allow_empty,
+                'dialect': dialect,
+            },
+            required=('table', 'columns'),
+            rule_fields=('table', 'columns', 'where', 'allow_empty', 'dialect'),
+            build_rule=_build_not_null_rule,
+            conn_id=conn_id,
+            source_conn=source_conn,
+            query_params=query_params,
+            file_sources=file_sources,
+            file_check_policy=file_check_policy,
+            allowed_directories=allowed_directories,
+            storage_conn_id=storage_conn_id,
+            timeout_seconds=timeout_seconds,
+            template_vars=template_vars,
+        )
+
+    def unique(
+        self,
+        *,
+        table: 'Table | str | None' = None,
+        columns: str | Sequence[str] | None = None,
+        conn_id: str | None = None,
+        source_conn: str | None = None,
+        where: str | None = None,
+        allow_empty: bool = False,
+        allow_nulls: bool = False,
+        dialect: CheckDialect | None = None,
+        query_params: Mapping[str, Any] | None = None,
+        file_sources: Mapping[str, Any] | None = None,
+        file_check_policy: FileCheckPolicy | None = None,
+        allowed_directories: Sequence[str | Path] | None = None,
+        storage_conn_id: str | None = None,
+        timeout_seconds: float | None = None,
+        **template_vars: object,
+    ) -> Callable[[_Fn], Any]:
+        """Define a reusable uniqueness SQL quality check."""
+        return _make_rule_decorator(
+            self._decorators,
+            defaults={
+                'table': table,
+                'columns': columns,
+                'where': where,
+                'allow_empty': allow_empty,
+                'allow_nulls': allow_nulls,
+                'dialect': dialect,
+            },
+            required=('table', 'columns'),
+            rule_fields=(
+                'table',
+                'columns',
+                'where',
+                'allow_empty',
+                'allow_nulls',
+                'dialect',
+            ),
+            build_rule=_build_unique_rule,
+            conn_id=conn_id,
+            source_conn=source_conn,
+            query_params=query_params,
+            file_sources=file_sources,
+            file_check_policy=file_check_policy,
+            allowed_directories=allowed_directories,
+            storage_conn_id=storage_conn_id,
+            timeout_seconds=timeout_seconds,
+            template_vars=template_vars,
+        )
+
+    def freshness(
+        self,
+        *,
+        table: 'Table | str | None' = None,
+        timestamp_column: str | None = None,
+        max_age: timedelta | None = None,
+        conn_id: str | None = None,
+        source_conn: str | None = None,
+        where: str | None = None,
+        reference_time: datetime | None = None,
+        allow_empty: bool = False,
+        allow_nulls: bool = False,
+        column_timezone: str | None = None,
+        dialect: CheckDialect | None = None,
+        query_params: Mapping[str, Any] | None = None,
+        file_sources: Mapping[str, Any] | None = None,
+        file_check_policy: FileCheckPolicy | None = None,
+        allowed_directories: Sequence[str | Path] | None = None,
+        storage_conn_id: str | None = None,
+        timeout_seconds: float | None = None,
+        **template_vars: object,
+    ) -> Callable[[_Fn], Any]:
+        """Define a reusable timestamp freshness SQL quality check."""
+        return _make_rule_decorator(
+            self._decorators,
+            defaults={
+                'table': table,
+                'timestamp_column': timestamp_column,
+                'max_age': max_age,
+                'where': where,
+                'reference_time': reference_time,
+                'allow_empty': allow_empty,
+                'allow_nulls': allow_nulls,
+                'column_timezone': column_timezone,
+                'dialect': dialect,
+            },
+            required=('table', 'timestamp_column', 'max_age'),
+            rule_fields=(
+                'table',
+                'timestamp_column',
+                'max_age',
+                'where',
+                'reference_time',
+                'allow_empty',
+                'allow_nulls',
+                'column_timezone',
+                'dialect',
+            ),
+            build_rule=_build_freshness_rule,
+            conn_id=conn_id,
+            source_conn=source_conn,
+            query_params=query_params,
+            file_sources=file_sources,
+            file_check_policy=file_check_policy,
+            allowed_directories=allowed_directories,
+            storage_conn_id=storage_conn_id,
+            timeout_seconds=timeout_seconds,
+            template_vars=template_vars,
+        )
+
+
 class SQLDecorators:
     """Collection of SQL operation decorators."""
 
     def __init__(self, sql_files_path: str | None = None) -> None:
         self.sql_files_path = sql_files_path or str(Path.cwd() / 'dags' / 'git_sql')
+        self.check = _CheckDecoratorNamespace(self)  # type: ignore[method-assign]
 
     def _sql_task(
         self,
@@ -1570,12 +1997,39 @@ class SQLDecorators:
         authored_dialect: str | None = None,
         execution_dialect: str | None = None,
         timeout_seconds: float | None = None,
+        file_sources: Mapping[str, Any] | None = None,
+        file_check_policy: FileCheckPolicy | None = None,
+        allowed_directories: Sequence[str | Path] | None = None,
+        storage_conn_id: str | None = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
+        """Define a database or file-backed SQL data quality check task.
+
+        For database checks, pass ``conn_id`` (or ``source_conn``). For local or
+        object-storage file checks powered by the optional ``airsql[datafusion]``
+        extra, pass ``file_sources`` (and optionally ``file_check_policy``,
+        ``allowed_directories``, and ``storage_conn_id``) without ``conn_id``.
+        Reusable rule decorators are also exposed on the instance as
+        ``@sql.check.not_null``, ``@sql.check.unique``, and
+        ``@sql.check.freshness``.
+        """
+        if file_sources is not None and (conn_id or source_conn):
+            raise ValueError(
+                'Cannot combine file_sources with database conn_id or source_conn.'
+            )
+        extra_fixed: dict[str, Any] = {}
+        if timeout_seconds is not None:
+            extra_fixed['timeout_seconds'] = timeout_seconds
+        if file_sources is not None:
+            extra_fixed['file_sources'] = file_sources
+        if file_check_policy is not None:
+            extra_fixed['file_check_policy'] = file_check_policy
+        if allowed_directories is not None:
+            extra_fixed['allowed_directories'] = allowed_directories
+        if storage_conn_id is not None:
+            extra_fixed['storage_conn_id'] = storage_conn_id
         fixed = _with_exec_opts(
-            {'timeout_seconds': timeout_seconds}
-            if timeout_seconds is not None
-            else None,
+            extra_fixed or None,
             deferrable=deferrable,
             durable=durable,
             poll_interval=poll_interval,
@@ -1585,7 +2039,7 @@ class SQLDecorators:
             _SQLCheckDecoratedOperator,
             template_vars,
             None,
-            source_conn=conn_id or source_conn,
+            source_conn=None if file_sources is not None else (conn_id or source_conn),
             sql_file=sql_file,
             fixed=fixed,
             source_table=source_table,
@@ -1851,6 +2305,12 @@ class SQLDecorators:
         )
 
 
-sql = SQLDecorators()
+if TYPE_CHECKING:
+
+    class _TypedSQLDecorators(SQLDecorators):
+        check: _CheckDecoratorNamespace  # type: ignore[assignment]
+
+
+sql = cast('_TypedSQLDecorators', SQLDecorators())
 
 __all__ = ['SQLDecorators', '_sanitize_airflow_params', 'sql']

@@ -31,6 +31,7 @@ EXPECTED_MATRIX_NAMES = {
     'extra-analysis-py312',
     'extra-trino-py312',
     'extra-duckdb-py312',
+    'extra-datafusion-py312',
     'extra-default-py312',
 }
 EXPECTED_MINIMUM_PINS = {
@@ -48,6 +49,7 @@ EXPECTED_MINIMUM_PINS = {
     'db-dtypes': '1.4.4',
     'sqlglot': '30.40.0',
     'duckdb': '1.4.4',
+    'datafusion': '50.0.0',
 }
 
 
@@ -374,6 +376,7 @@ def test_compatibility_workflow_triggers_and_matrix(workflow: dict[str, Any]) ->
         'analysis',
         'trino',
         'duckdb',
+        'datafusion',
         'default',
     } <= {entry['profile'] for entry in include}
     for entry in include:
@@ -414,6 +417,9 @@ def test_compatibility_workflow_matches_packaging_floors(
     assert extras_floors['duckdb'] == '1.4.4'
     assert pyproject_floors['duckdb'] == '1.4.4'
     assert pins['duckdb'] == '1.4.4'
+    assert extras_floors['datafusion'] == '50.0.0'
+    assert pyproject_floors['datafusion'] == '50.0.0'
+    assert pins['datafusion'] == '50.0.0'
     assert pins['apache-airflow'] == '3.3.1'
 
     for package, version in pins.items():

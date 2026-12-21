@@ -146,3 +146,8 @@ Todos os 13 decorators SQL (`query`, `append`, `replace`, `truncate`, `merge`, `
       show_root_heading: false
       show_source: false
       members: false
+
+### Parâmetros de File Check e Regras de Qualidade Reutilizáveis
+
+- **Verificações em arquivos de object storage (`airsql[datafusion]`):** `@sql.check` aceita os parâmetros *keyword-only* `file_sources`, `file_check_policy` (`FileCheckPolicy`), `allowed_directories` e `storage_conn_id` para avaliar asserções SQL somente leitura sobre arquivos locais ou `ObjectStoragePath` via DataFusion (`datafusion` é opcional e importado de forma *lazy*). `file_sources` é mutuamente exclusivo com `conn_id` / `source_conn` de banco de dados e com `deferrable=True`, e preenche `.operator.last_file_check_stats` (`FileCheckExecutionStats`) em tempo de execução.
+- **Namespace de regras reutilizáveis (`@sql.check.not_null`, `@sql.check.unique`, `@sql.check.freshness`):** Exposto como métodos em `sql.check`, preservando `inspect.signature(sql.check)` e mantendo o inventário de decorators `@sql.*` de nível superior em **17**. Funções decoradas com regras (sem invocação) funcionam diretamente em `@sql.replace(..., checks=[...])` e suportam mapeamento dinâmico via `.expand(...)` (aceitando também os mesmos parâmetros *keyword-only* de arquivo e `timeout_seconds`). Veja [Verificações de Qualidade de Dados](../usage/query/check.md) para semântica e exemplos.
