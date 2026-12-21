@@ -16,7 +16,8 @@ from typing import Any
 
 import pytest
 
-from airsql.modes import Append, ExecuteDDL, FailIfExists
+from airsql.definition import SQLTransformationDefinition, StaticSQL
+from airsql.modes import SCD2, Append, ExecuteDDL, FailIfExists, Merge
 from airsql.planner.capabilities import EngineKind
 from airsql.planner.fingerprint import (
     PLAN_FINGERPRINT_ALGORITHM,
@@ -32,6 +33,7 @@ from airsql.planner.fingerprint import (
     RunFreshnessIdentity,
     SensitiveParameterPolicy,
     StaleApprovalError,
+    _canonicalize_write_mode_component,
     _compute_approval_token_id,
     _compute_plan_digest,
     canonical_json,
@@ -44,6 +46,7 @@ from airsql.planner.fingerprint import (
     normalize_semantic_sql,
     verify_approval_token,
 )
+from airsql.table import Table
 
 
 class _SampleEnum(StrEnum):
@@ -306,6 +309,109 @@ def test_distinct_empty_mode_dataclasses_and_order_sensitive_sequences() -> None
     assert p_list_ab.digest != p_list_ba.digest
     assert p_tuple_ab.digest != p_tuple_ba.digest
     assert p_list_ab.digest == p_tuple_ab.digest
+
+
+def test_scd2_write_mode_canonicalization_and_fingerprinting() -> None:
+    scd2_z = SCD2(
+        business_keys=('id',),
+        tracked_columns=('tier',),
+        effective_at='2026-01-01T00:00:00Z',
+    )
+    scd2_offset = SCD2(
+        business_keys=('id',),
+        tracked_columns=('tier',),
+        effective_at=datetime(2026, 1, 1, 2, 0, tzinfo=timezone(timedelta(hours=2))),
+    )
+
+    canonical_payload = _canonicalize_write_mode_component(
+        scd2_z,
+        engine=EngineKind.POSTGRES,
+        sensitive_policy=SensitiveParameterPolicy.HASH,
+    )
+    assert canonical_payload['kind'] == 'scd2'
+
+    p_scd2_z = _base_plan(write_mode=scd2_z)
+    p_scd2_offset = _base_plan(write_mode=scd2_offset)
+    p_append = _base_plan(write_mode=Append())
+    p_merge = _base_plan(write_mode=Merge(conflict_columns=('id',)))
+
+    assert p_scd2_z.digest == p_scd2_offset.digest
+    assert p_scd2_z.component_digest(
+        PlanComponent.WRITE_MODE
+    ) == p_scd2_offset.component_digest(PlanComponent.WRITE_MODE)
+    assert len({p_scd2_z.digest, p_append.digest, p_merge.digest}) == 3
+    assert (
+        len({
+            p_scd2_z.component_digest(PlanComponent.WRITE_MODE),
+            p_append.component_digest(PlanComponent.WRITE_MODE),
+            p_merge.component_digest(PlanComponent.WRITE_MODE),
+        })
+        == 3
+    )
+
+    base_col_mode = SCD2(
+        business_keys=('id',),
+        tracked_columns=('tier',),
+        open_valid_to='2099-12-31T00:00:00Z',
+        is_current_column='is_current',
+        effective_at_column='updated_at',
+        duplicate_key_policy='error',
+        late_arrival_policy='error',
+        deduplicate_order_by=None,
+    )
+    base_col_plan = _base_plan(write_mode=base_col_mode)
+    variants = [
+        replace(base_col_mode, tracked_columns=('tier', 'region')),
+        replace(base_col_mode, open_valid_to='9999-12-31T00:00:00Z'),
+        replace(base_col_mode, is_current_column='current_flag'),
+        replace(base_col_mode, duplicate_key_policy='deduplicate_latest'),
+        replace(base_col_mode, late_arrival_policy='ignore'),
+        replace(base_col_mode, business_keys=('id', 'tenant_id')),
+        replace(base_col_mode, deduplicate_order_by=('seq',)),
+    ]
+    for variant in variants:
+        variant_plan = _base_plan(write_mode=variant)
+        assert variant_plan.component_digest(
+            PlanComponent.WRITE_MODE
+        ) != base_col_plan.component_digest(PlanComponent.WRITE_MODE)
+        assert variant_plan.digest != base_col_plan.digest
+
+    other_eff_plan = _base_plan(
+        write_mode=SCD2(
+            business_keys=('id',),
+            tracked_columns=('tier',),
+            effective_at='2026-01-02T00:00:00Z',
+        )
+    )
+    assert other_eff_plan.component_digest(
+        PlanComponent.WRITE_MODE
+    ) != p_scd2_z.component_digest(PlanComponent.WRITE_MODE)
+    assert other_eff_plan.digest != p_scd2_z.digest
+
+    definition = SQLTransformationDefinition(
+        operation='write',
+        provider=StaticSQL(sql="SELECT 1 AS id, 'gold' AS tier"),
+        source_conn='pg_prod',
+        output=Table(conn_id='pg_prod', table_name='analytics.dst', db_type='postgres'),
+        write_mode=scd2_z,
+    )
+    write_mode_dict = definition.to_dict()['write_mode']
+    assert isinstance(write_mode_dict, dict)
+    assert write_mode_dict['type'] == 'SCD2'
+    dict_payload = _canonicalize_write_mode_component(
+        write_mode_dict,
+        engine=EngineKind.POSTGRES,
+        sensitive_policy=SensitiveParameterPolicy.HASH,
+    )
+    assert dict_payload['kind'] == 'scd2'
+    fp_from_def = fingerprint_from_definition(definition)
+    fp_from_dict_mode = _base_plan(write_mode=write_mode_dict)
+    assert fp_from_def.component_digest(
+        PlanComponent.WRITE_MODE
+    ) == fp_from_dict_mode.component_digest(PlanComponent.WRITE_MODE)
+    assert fp_from_dict_mode.component_digest(
+        PlanComponent.WRITE_MODE
+    ) != p_append.component_digest(PlanComponent.WRITE_MODE)
 
 
 def test_unknown_plain_object_has_no_memory_address() -> None:

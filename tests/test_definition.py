@@ -14,6 +14,7 @@ from airflow.sdk.bases.hook import BaseHook
 from airsql import modes
 from airsql.bundles import ActiveBundle, PairedBundleArtifact
 from airsql.definition import (
+    _MODE_TYPES,
     CallableSQL,
     ExecutionPolicy,
     SQLFileSource,
@@ -21,6 +22,7 @@ from airsql.definition import (
     StaticSQL,
     StaticSQLInspection,
     TableInput,
+    _resolve_write_mode,
     collect_table_inputs,
     extract_parameter_names,
     get_sql_definition,
@@ -785,6 +787,33 @@ class TestGetSQLDefinition:
         with pytest.raises(TypeError, match='Unsupported SQL definition target'):
             get_sql_definition(target)
 
+    def test_get_sql_definition_and_resolve_write_mode_support_scd2(self) -> None:
+        assert modes.SCD2 in _MODE_TYPES
+        mode = modes.SCD2(
+            business_keys=('id',),
+            tracked_columns=('tier',),
+            effective_at='2026-01-01T00:00:00Z',
+        )
+        assert _resolve_write_mode(SQLToTableOperator, {'mode': mode}) == mode
+
+        def scd2_sql() -> str:
+            raise AssertionError('function must not be invoked')
+
+        stub = SimpleNamespace(
+            _airflow_is_task_decorator=True,
+            operator_class=SQLToTableOperator,
+            function=scd2_sql,
+            kwargs={
+                'task_id': 'scd2_task',
+                'source_conn': 'postgres_conn',
+                'output_table': _tbl('public.dst'),
+                'mode': mode,
+            },
+        )
+        definition = get_sql_definition(stub)
+        assert definition.operation == 'write'
+        assert definition.write_mode == mode
+
 
 class TestOperatorDefinitionWiring:
     """Verify direct operators expose definitions and lazy SQL sources."""
@@ -1006,3 +1035,44 @@ class TestOperatorDefinitionWiring:
         assert isinstance(provider, SQLFileSource)
         assert provider.file_path == str(sql_path)
         assert provider.append_sql_suffix is True
+
+    def test_operator_scd2_definition_and_json_safe_to_dict(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def boom(*args: object, **kwargs: object) -> object:
+            raise AssertionError('definition serialization must not touch connections')
+
+        monkeypatch.setattr(BaseHook, 'get_connection', boom)
+        monkeypatch.setattr(Table, 'resolve_dialect', boom)
+
+        mode = modes.SCD2(
+            business_keys=('id',),
+            tracked_columns=('tier',),
+            effective_at='2026-01-01T00:00:00Z',
+        )
+        op = SQLToTableOperator(
+            task_id='scd2_op',
+            sql="SELECT 1 AS id, 'gold' AS tier",
+            source_conn='postgres_conn',
+            output_table=_tbl('public.dst'),
+            mode=mode,
+        )
+        monkeypatch.setattr(Table, 'as_asset', boom)
+        assert op.definition.write_mode == mode
+        payload = op.definition.to_dict()
+        encoded = json.dumps(payload)
+        assert encoded
+        assert payload['write_mode'] == {
+            'type': 'SCD2',
+            'business_keys': ['id'],
+            'tracked_columns': ['tier'],
+            'valid_from_column': 'valid_from',
+            'valid_to_column': 'valid_to',
+            'open_valid_to': None,
+            'is_current_column': 'is_current',
+            'effective_at': '2026-01-01T00:00:00+00:00',
+            'effective_at_column': None,
+            'duplicate_key_policy': 'error',
+            'late_arrival_policy': 'error',
+            'deduplicate_order_by': None,
+        }
