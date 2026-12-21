@@ -51,6 +51,7 @@ _ANALYSIS_PACKAGES = frozenset({'sqlglot'})
 _TRINO_PACKAGES = frozenset({'apache-airflow-providers-trino', 'trino'})
 _DUCKDB_PACKAGES = frozenset({'duckdb'})
 _DATAFUSION_PACKAGES = frozenset({'datafusion'})
+_POLARS_PACKAGES = frozenset({'polars'})
 _COMPATIBILITY_DEFAULTS = (
     _POSTGRES_REQUIRED | _BIGQUERY_PACKAGES | _DATAFRAME_PACKAGES
 ) - {'google-cloud-bigquery'}
@@ -376,6 +377,22 @@ def venv_datafusion(
 
 
 @pytest.fixture(scope='module')
+def venv_polars(
+    wheel: Path,
+    constraints_file: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Path:
+    venv_python = _create_venv(tmp_path_factory.mktemp('venv-polars'), 'polars')
+    _install(
+        venv_python,
+        [*CORE_DEPENDENCIES, *OPTIONAL_EXTRAS['polars']],
+        wheel=wheel,
+        constraints=constraints_file,
+    )
+    return venv_python
+
+
+@pytest.fixture(scope='module')
 def venv_default(
     wheel: Path,
     constraints_file: Path,
@@ -427,6 +444,7 @@ class TestExtrasRegistry:
         expected -= _names(OPTIONAL_EXTRAS['trino'])
         expected -= _names(OPTIONAL_EXTRAS['duckdb'])
         expected -= _names(OPTIONAL_EXTRAS['datafusion'])
+        expected -= _names(OPTIONAL_EXTRAS['polars'])
         assert declared == expected
 
     def test_pyproject_optional_dependencies_match_registry(
@@ -464,6 +482,7 @@ class TestExtrasRegistry:
             'trino',
             'duckdb',
             'datafusion',
+            'polars',
             'all',
         }
 
@@ -538,7 +557,8 @@ class TestOfflineDependencyResolution:
                 | _ANALYSIS_PACKAGES
                 | _TRINO_PACKAGES
                 | _DUCKDB_PACKAGES
-                | _DATAFUSION_PACKAGES,
+                | _DATAFUSION_PACKAGES
+                | _POLARS_PACKAGES,
                 id='core',
             ),
             pytest.param(
@@ -550,7 +570,8 @@ class TestOfflineDependencyResolution:
                 | _ANALYSIS_PACKAGES
                 | _TRINO_PACKAGES
                 | _DUCKDB_PACKAGES
-                | _DATAFUSION_PACKAGES,
+                | _DATAFUSION_PACKAGES
+                | _POLARS_PACKAGES,
                 id='core+postgres',
             ),
             pytest.param(
@@ -562,7 +583,8 @@ class TestOfflineDependencyResolution:
                 | _ANALYSIS_PACKAGES
                 | _TRINO_PACKAGES
                 | _DUCKDB_PACKAGES
-                | _DATAFUSION_PACKAGES,
+                | _DATAFUSION_PACKAGES
+                | _POLARS_PACKAGES,
                 id='core+dataframe',
             ),
             pytest.param(
@@ -578,7 +600,8 @@ class TestOfflineDependencyResolution:
                 | _ANALYSIS_PACKAGES
                 | _TRINO_PACKAGES
                 | _DUCKDB_PACKAGES
-                | _DATAFUSION_PACKAGES,
+                | _DATAFUSION_PACKAGES
+                | _POLARS_PACKAGES,
                 id='core+postgres+dataframe',
             ),
             pytest.param(
@@ -593,7 +616,8 @@ class TestOfflineDependencyResolution:
                 | _ANALYSIS_PACKAGES
                 | _TRINO_PACKAGES
                 | _DUCKDB_PACKAGES
-                | _DATAFUSION_PACKAGES,
+                | _DATAFUSION_PACKAGES
+                | _POLARS_PACKAGES,
                 id='core+bigquery',
             ),
             pytest.param(
@@ -605,7 +629,8 @@ class TestOfflineDependencyResolution:
                 | _OPENLINEAGE_PACKAGES
                 | _TRINO_PACKAGES
                 | _DUCKDB_PACKAGES
-                | _DATAFUSION_PACKAGES,
+                | _DATAFUSION_PACKAGES
+                | _POLARS_PACKAGES,
                 id='core+analysis',
             ),
             pytest.param(
@@ -617,7 +642,8 @@ class TestOfflineDependencyResolution:
                 | _OPENLINEAGE_PACKAGES
                 | _ANALYSIS_PACKAGES
                 | _DUCKDB_PACKAGES
-                | _DATAFUSION_PACKAGES,
+                | _DATAFUSION_PACKAGES
+                | _POLARS_PACKAGES,
                 id='core+trino',
             ),
             pytest.param(
@@ -629,7 +655,8 @@ class TestOfflineDependencyResolution:
                 | _OPENLINEAGE_PACKAGES
                 | _ANALYSIS_PACKAGES
                 | _TRINO_PACKAGES
-                | _DATAFUSION_PACKAGES,
+                | _DATAFUSION_PACKAGES
+                | _POLARS_PACKAGES,
                 id='core+duckdb',
             ),
             pytest.param(
@@ -641,8 +668,22 @@ class TestOfflineDependencyResolution:
                 | _OPENLINEAGE_PACKAGES
                 | _ANALYSIS_PACKAGES
                 | _TRINO_PACKAGES
-                | _DUCKDB_PACKAGES,
+                | _DUCKDB_PACKAGES
+                | _POLARS_PACKAGES,
                 id='core+datafusion',
+            ),
+            pytest.param(
+                ('polars',),
+                _POLARS_PACKAGES,
+                _POSTGRES_PACKAGES
+                | _BIGQUERY_PACKAGES
+                | _DATAFRAME_PACKAGES
+                | _OPENLINEAGE_PACKAGES
+                | _ANALYSIS_PACKAGES
+                | _TRINO_PACKAGES
+                | _DUCKDB_PACKAGES
+                | _DATAFUSION_PACKAGES,
+                id='core+polars',
             ),
         ],
     )
@@ -887,6 +928,15 @@ class TestSingleProviderInstalls:
             'errors': [['resolve_backend pg', 'postgres']],
         }
 
+    def test_polars_extra_install(self, venv_polars: Path) -> None:
+        payload = _probe(venv_polars, _POLARS_PROBE)
+        assert payload == {
+            'columns': ['id', 'v'],
+            'height': 2,
+            'xcom_blocked': True,
+            'errors': [['resolve_backend pg', 'postgres']],
+        }
+
     def test_default_install_keeps_compatibility_dependencies(
         self, venv_default: Path
     ) -> None:
@@ -933,6 +983,12 @@ class TestLazyImportBlockers:
         assert payload['package'] == 'datafusion'
         assert 'airsql[datafusion]' in payload['message']
 
+    def test_polars_requires_package(self) -> None:
+        payload = _probe(Path(PYTHON), _BLOCKED_POLARS_PROBE)
+        assert payload['extra'] == 'polars'
+        assert payload['package'] == 'polars'
+        assert 'airsql[polars]' in payload['message']
+
 
 _CORE_PROBE_ABSENT = (
     'psycopg',
@@ -948,9 +1004,11 @@ _CORE_PROBE_ABSENT = (
     'airflow.providers.trino',
     'duckdb',
     'datafusion',
+    'polars',
 )
 _CORE_PROBE_MODULES = (
     'airsql',
+    'airsql._dataframe',
     'airsql._file_checks',
     'airsql.analysis',
     'airsql.checks',
@@ -1043,6 +1101,7 @@ _CORE_PROBE_ERRORS = (
     ('airsql.planner.pushdown.optimize_query_pushdown', 'analysis', 'sqlglot'),
     ('airsql.planner.cross_engine.plan_cross_engine_sql', 'analysis', 'sqlglot'),
     ('SQLCheckOperator file check', 'datafusion', 'datafusion'),
+    ('SQLDataFrameOperator polars', 'polars', 'polars'),
 )
 _DEFAULT_PROBE_MODULES = (
     'airflow.providers.postgres',
@@ -1074,9 +1133,11 @@ ABSENT = (
     'airflow.providers.trino',
     'duckdb',
     'datafusion',
+    'polars',
 )
 MODULES = (
     'airsql',
+    'airsql._dataframe',
     'airsql._file_checks',
     'airsql.analysis',
     'airsql.checks',
@@ -1118,13 +1179,19 @@ for name in MODULES:
 from airflow.sdk import DAG
 from airflow.sdk.bases.hook import BaseHook
 
+from airsql._dataframe import read_backend_dataframe
 from airsql._extras import MissingExtraError
 from airsql._lineage import build_openlineage_facets
 from airsql.analysis import analyze_sql
 from airsql.backends import normalize_dataframe_dtypes, resolve_backend
 from airsql.checks import FileCheckPolicy
 from airsql.decorators import sql
-from airsql.operators import DataFrameLoadOperator, SQLCheckOperator, SQLQueryOperator
+from airsql.operators import (
+    DataFrameLoadOperator,
+    SQLCheckOperator,
+    SQLDataFrameOperator,
+    SQLQueryOperator,
+)
 from airsql.planner.cross_engine import CrossEnginePlanRequest, plan_cross_engine_sql
 from airsql.planner.dialect import guard_dialect_translation
 from airsql.planner.pushdown import optimize_query_pushdown
@@ -1410,6 +1477,29 @@ _capture(
             available_os_memory_mb=1024,
         ),
     ).execute({}),
+)
+
+
+class _StubPolarsBackend:
+    dialect = 'postgres'
+
+    def read_dataframe(self, sql, *, params=None, df_type='pandas'):
+        raise AssertionError('should not execute without polars')
+
+
+_polars_op = SQLDataFrameOperator(
+    task_id='df_polars_missing',
+    sql='SELECT 1',
+    source_conn='pg_conn',
+    df_type='polars',
+)
+assert _polars_op.df_type == 'polars'
+_capture(
+    'SQLDataFrameOperator polars',
+    'polars',
+    lambda: read_backend_dataframe(
+        _StubPolarsBackend(), 'SELECT 1', df_type='polars'
+    ),
 )
 
 print(
@@ -2246,5 +2336,140 @@ except MissingExtraError as exc:
 else:
     raise AssertionError('SQLCheckOperator file check did not raise MissingExtraError')
 assert 'datafusion' not in sys.modules
+print('__AIRSQL_PROBE_RESULT__' + json.dumps(payload))
+"""
+
+_POLARS_PROBE = """
+import importlib.util
+import json
+import sys
+
+assert importlib.util.find_spec('polars') is not None
+for name in (
+    'pandas',
+    'pyarrow',
+    'psycopg',
+    'airflow.providers.postgres',
+    'airflow.providers.google',
+    'google.cloud.bigquery',
+    'db_dtypes',
+    'openlineage',
+    'sqlglot',
+    'trino',
+    'airflow.providers.trino',
+    'duckdb',
+    'datafusion',
+):
+    assert importlib.util.find_spec(name) is None, name
+
+import airsql  # noqa: F401
+import airsql._dataframe  # noqa: F401
+assert 'polars' not in sys.modules, 'polars imported eagerly'
+
+from airflow.sdk.bases.hook import BaseHook
+
+from airsql._dataframe import guard_polars_xcom_handoff, polars_from_rows
+from airsql._extras import MissingExtraError
+from airsql.backends import resolve_backend
+
+frame = polars_from_rows(
+    [(1, 'a'), (2, None)],
+    ['id', 'v'],
+    feature='polars extra probe',
+)
+assert 'polars' in sys.modules
+assert 'pandas' not in sys.modules
+assert frame.columns == ['id', 'v']
+assert frame.height == 2
+
+xcom_blocked = False
+try:
+    guard_polars_xcom_handoff(frame, do_xcom_push=True, context={'ti': object()})
+except TypeError:
+    xcom_blocked = True
+assert xcom_blocked
+
+
+class _ConnType:
+    def __init__(self, conn_type):
+        self.conn_type = conn_type
+
+
+errors = []
+BaseHook.get_connection = classmethod(lambda cls, conn_id: _ConnType('postgres'))
+try:
+    resolve_backend('pg')
+except MissingExtraError as exc:
+    assert exc.extra == 'postgres', exc.extra
+    assert 'airsql[postgres]' in str(exc), str(exc)
+    errors.append(['resolve_backend pg', exc.extra])
+else:
+    raise AssertionError('resolve_backend pg did not raise MissingExtraError')
+
+print(
+    '__AIRSQL_PROBE_RESULT__'
+    + json.dumps(
+        {
+            'columns': list(frame.columns),
+            'height': frame.height,
+            'xcom_blocked': xcom_blocked,
+            'errors': errors,
+        }
+    )
+)
+"""
+
+_BLOCKED_POLARS_PROBE = """
+import json
+import sys
+
+BLOCKED = ('polars',)
+
+
+class _Blocker:
+    def find_spec(self, fullname, path=None, target=None):
+        if any(fullname == name or fullname.startswith(name + '.') for name in BLOCKED):
+            raise ModuleNotFoundError(f'blocked for test: {fullname}', name=fullname)
+        return None
+
+
+sys.meta_path.insert(0, _Blocker())
+for name in list(sys.modules):
+    if any(name == blocked or name.startswith(blocked + '.') for blocked in BLOCKED):
+        del sys.modules[name]
+
+import airsql  # noqa: F401
+import airsql._dataframe  # noqa: F401
+from airsql._dataframe import read_backend_dataframe
+from airsql._extras import MissingExtraError
+from airsql.operators import SQLDataFrameOperator
+
+op = SQLDataFrameOperator(
+    task_id='polars_blocked',
+    sql='SELECT 1',
+    source_conn='pg_conn',
+    df_type='polars',
+)
+assert op.df_type == 'polars'
+assert 'polars' not in sys.modules, 'polars imported while constructing operator'
+
+
+class _StubBackend:
+    dialect = 'postgres'
+
+    def read_dataframe(self, sql, *, params=None, df_type='pandas'):
+        raise AssertionError('should not execute without polars')
+
+
+try:
+    read_backend_dataframe(_StubBackend(), 'SELECT 1', df_type='polars')
+except MissingExtraError as exc:
+    assert exc.extra == 'polars', exc.extra
+    assert exc.package == 'polars', exc.package
+    assert 'airsql[polars]' in str(exc), str(exc)
+    payload = {'extra': exc.extra, 'package': exc.package, 'message': str(exc)}
+else:
+    raise AssertionError('read_backend_dataframe did not raise MissingExtraError')
+assert 'polars' not in sys.modules
 print('__AIRSQL_PROBE_RESULT__' + json.dumps(payload))
 """

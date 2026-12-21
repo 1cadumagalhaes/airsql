@@ -8,11 +8,26 @@ import logging
 import re
 import time
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Literal, LiteralString, assert_never, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Literal,
+    LiteralString,
+    assert_never,
+    cast,
+    overload,
+)
 from uuid import uuid4
 
 from airsql import backends as _bk
 from airsql import modes
+from airsql._dataframe import (
+    DataFrameType,
+    polars_from_rows,
+    require_polars,
+    supports_hook_get_df_polars,
+    validate_df_type,
+)
 from airsql._extras import require_attr, require_module
 from airsql.scd2 import (
     SCD2DuplicateKeyError,
@@ -734,9 +749,43 @@ class PostgresBackend:
             if callable(close):
                 close()
 
+    @overload
     def read_dataframe(
-        self, sql: str, *, params: Mapping[str, Any] | None = None
-    ) -> pd.DataFrame:
+        self,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        df_type: Literal['pandas'] = 'pandas',
+    ) -> pd.DataFrame: ...
+
+    @overload
+    def read_dataframe(
+        self,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        df_type: Literal['polars'],
+    ) -> Any: ...  # noqa: ANN401
+
+    @overload
+    def read_dataframe(
+        self,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        df_type: DataFrameType = 'pandas',
+    ) -> Any: ...  # noqa: ANN401
+
+    def read_dataframe(
+        self,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        df_type: DataFrameType = 'pandas',
+    ) -> Any:
+        validated_df_type = validate_df_type(df_type)
+        if validated_df_type == 'polars':
+            return self._read_polars_dataframe(sql, params=params)
         pd = require_module(
             'pandas', extra='dataframe', feature='PostgresBackend.read_dataframe'
         )
@@ -749,6 +798,26 @@ class PostgresBackend:
                 return pd.DataFrame()
             cols, rows = [d.name for d in cur.description], cur.fetchall()
         return _bk.normalize_dataframe_dtypes(pd.DataFrame(rows, columns=cols))
+
+    def _read_polars_dataframe(
+        self, sql: str, *, params: Mapping[str, Any] | None = None
+    ) -> Any:  # noqa: ANN401
+        pl = require_polars(feature='PostgresBackend.read_dataframe')
+        if (
+            self._session_conn is None
+            and self.lock_timeout is None
+            and self.statement_timeout is None
+            and not params
+        ):
+            hook = self._get_hook()
+            if supports_hook_get_df_polars(hook):
+                return hook.get_df(sql, parameters=None, df_type='polars')
+        with self._cur() as cur:
+            cur.execute(_lit(sql), dict(params) if params else None)
+            if not cur.description:
+                return pl.DataFrame()
+            cols, rows = [d.name for d in cur.description], cur.fetchall()
+        return polars_from_rows(rows, cols, feature='PostgresBackend.read_dataframe')
 
     def read_records(
         self,

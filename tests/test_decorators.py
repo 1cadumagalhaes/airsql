@@ -722,3 +722,22 @@ class TestSQLDecorators:
         assert isinstance(file_op, SQLCheckOperator)
         assert file_op.conn_id is None
         assert 'orders' in file_op.file_sources
+
+    def test_dataframe_decorator_df_type_wiring_and_validation(
+        self, conn_registry: dict[str, str]
+    ) -> None:
+        _ = conn_registry
+
+        @sql.dataframe(source_conn='postgres_conn')
+        def default_df() -> str:
+            return 'SELECT 1'
+
+        @sql.dataframe(source_conn='postgres_conn', df_type='polars')
+        def polars_df() -> str:
+            return 'SELECT 1'
+
+        assert _op(default_df()).df_type == 'pandas'
+        assert _op(polars_df()).df_type == 'polars'
+
+        with pytest.raises(ValueError, match='Unsupported df_type'):
+            sql.dataframe(source_conn='postgres_conn', df_type='spark')  # ty: ignore[invalid-argument-type]

@@ -18,6 +18,7 @@ from airflow.sdk.definitions.context import context_merge
 from airsql import _file_io, modes
 from airsql import operators as _ops
 from airsql._assets import AssetPartitionKeyInput, render_asset_partition_key
+from airsql._dataframe import DataFrameType, validate_df_type
 from airsql._file_checks import FileCheckPolicy
 from airsql.bundles import (
     BundleLookupOptions,
@@ -1880,6 +1881,7 @@ class SQLDecorators:
         sql_file: str | None = None,
         source_table: 'Table | Sequence[Table] | None' = None,
         *,
+        df_type: DataFrameType = 'pandas',
         deferrable: bool = False,
         durable: bool = True,
         poll_interval: float = 4.0,
@@ -1890,6 +1892,32 @@ class SQLDecorators:
         execution_dialect: str | None = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
+        """Execute a SQL query and return a pandas or Polars DataFrame.
+
+        Args:
+            source_conn: Airflow connection ID for the source database.
+            sql_file: Optional path to a SQL file relative to the caller.
+            source_table: Optional source table(s) for lineage tracking.
+            df_type: Target DataFrame engine (``'pandas'`` or ``'polars'``).
+                Selecting ``'polars'`` lazily requires the optional
+                ``airsql[polars]`` extra and is supported on ``postgres``,
+                ``bigquery``, ``trino``, and ``duckdb`` backends. When
+                ``do_xcom_push=True`` in an Airflow task context, a fast
+                XCom/serde probe guards against unserializable Polars payloads.
+            deferrable: Enable deferrable execution for BigQuery queries.
+            durable: Enable durable job checkpointing for BigQuery queries.
+            poll_interval: Polling interval in seconds for deferrable queries.
+            cancel_on_kill: Cancel remote BigQuery jobs when the task is killed.
+            sources: Optional mapping of logical names to source tables.
+            execution_engine: Optional planner execution engine override.
+            authored_dialect: Optional SQL dialect of the authored query.
+            execution_dialect: Optional target SQL dialect override.
+            **template_vars: Template variables rendered into the SQL query.
+
+        Returns:
+            A TaskFlow decorator producing a ``SQLDataFrameOperator`` task.
+        """
+        validated_df_type = validate_df_type(df_type)
         return self._sql_task(
             _SQLDataFrameDecoratedOperator,
             template_vars,
@@ -1897,6 +1925,7 @@ class SQLDecorators:
             source_conn=source_conn,
             sql_file=sql_file,
             fixed=_with_exec_opts(
+                {'df_type': validated_df_type},
                 deferrable=deferrable,
                 durable=durable,
                 poll_interval=poll_interval,

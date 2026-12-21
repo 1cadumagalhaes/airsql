@@ -6,9 +6,16 @@ import inspect
 import math
 import time
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 from airsql import modes
+from airsql._dataframe import (
+    DataFrameType,
+    polars_from_rows,
+    require_polars,
+    supports_hook_get_df_polars,
+    validate_df_type,
+)
 from airsql._extras import optional_exception_types, require_attr, require_module
 
 if TYPE_CHECKING:
@@ -426,13 +433,44 @@ class TrinoBackend:
             row = cur.fetchone()
             return row[0] if row else None
 
+    @overload
     def read_dataframe(
         self,
         sql: str,
         *,
         params: Mapping[str, Any] | None = None,
-    ) -> pd.DataFrame:
-        """Execute a single SQL query and return results as a pandas DataFrame."""
+        df_type: Literal['pandas'] = 'pandas',
+    ) -> pd.DataFrame: ...
+
+    @overload
+    def read_dataframe(
+        self,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        df_type: Literal['polars'],
+    ) -> Any: ...  # noqa: ANN401
+
+    @overload
+    def read_dataframe(
+        self,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        df_type: DataFrameType = 'pandas',
+    ) -> Any: ...  # noqa: ANN401
+
+    def read_dataframe(
+        self,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        df_type: DataFrameType = 'pandas',
+    ) -> Any:
+        """Execute a single SQL query and return results as a DataFrame."""
+        validated = validate_df_type(df_type)
+        if validated == 'polars':
+            return self._read_polars_dataframe(sql, params=params)
         pd = require_module(
             'pandas', extra='dataframe', feature='TrinoBackend.read_dataframe'
         )
@@ -445,6 +483,30 @@ class TrinoBackend:
             cols = [_col_name(item) for item in desc]
             rows = cur.fetchall()
         return pd.DataFrame(rows, columns=cols)
+
+    def _read_polars_dataframe(
+        self,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+    ) -> Any:  # noqa: ANN401
+        pl = require_polars(feature='TrinoBackend.read_dataframe')
+        stmt = _validate_single_statement(sql)
+        hook = self._get_hook()
+        if supports_hook_get_df_polars(hook):
+            return hook.get_df(
+                stmt,
+                parameters=list(params.values()) if params else None,
+                df_type='polars',
+            )
+        with self._cursor() as cur:
+            _exec_cursor(cur, stmt, params)
+            desc = getattr(cur, 'description', None)
+            if not desc:
+                return pl.DataFrame()
+            cols = [_col_name(item) for item in desc]
+            rows = cur.fetchall()
+        return polars_from_rows(rows, cols, feature='TrinoBackend.read_dataframe')
 
     def execute_ddl(
         self,

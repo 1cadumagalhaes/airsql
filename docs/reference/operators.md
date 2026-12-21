@@ -444,6 +444,8 @@ See [Data Quality Checks](../usage/query/check.md) for rule semantics, security 
       show_source: false
       members: false
 
+- **Optional Polars support (`df_type='polars'`):** `SQLDataFrameOperator` defaults to `df_type='pandas'` and lazily requires `airsql[polars]` (`polars>=1.26.0`) when `df_type='polars'` is selected. Supported on `postgres`, `bigquery` (including sync, durable checkpoints, and `deferrable=True` via native `RowIterator.to_arrow()` → `polars.from_arrow()`), `trino`, and `duckdb`; unsupported backends raise `TypeError`. When `do_xcom_push=True` inside an Airflow task context, `guard_polars_xcom_handoff` fails fast with an actionable `TypeError` if the active XCom/serde stack cannot round-trip `polars.DataFrame`. See [Return DataFrame](../usage/query/dataframe.md) for backend behavior and Parquet file-reference handoff.
+
 ## SQLReplaceOperator
 
 ::: airsql.operators.SQLReplaceOperator

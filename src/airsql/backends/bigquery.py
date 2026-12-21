@@ -13,11 +13,17 @@ import string
 import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Literal, assert_never, cast
+from typing import TYPE_CHECKING, Any, Literal, assert_never, cast, overload
 from uuid import uuid4
 
 from airsql import backends as _bk
 from airsql import modes
+from airsql._dataframe import (
+    DataFrameType,
+    polars_from_arrow,
+    require_polars,
+    validate_df_type,
+)
 from airsql._extras import require_attr, require_module
 from airsql._recovery import (
     JobCheckpoint,
@@ -757,8 +763,15 @@ def _meta_bool(
     return value if isinstance(value, bool) else default
 
 
-def _ensure_read_dataframe_deps() -> None:
+def _ensure_read_dataframe_deps(df_type: DataFrameType = 'pandas') -> None:
+    validated = validate_df_type(df_type)
     _ = _bq()
+    if validated == 'polars':
+        _ = require_polars(feature='BigQueryBackend.read_dataframe')
+        _ = require_module(
+            'pyarrow', extra='dataframe', feature='BigQueryBackend.read_dataframe'
+        )
+        return
     _ = require_module(
         'pandas', extra='dataframe', feature='BigQueryBackend.read_dataframe'
     )
@@ -771,6 +784,17 @@ def _ensure_read_dataframe_deps() -> None:
         package='db-dtypes',
         feature='BigQueryBackend.read_dataframe',
     )
+
+
+def _row_iter_to_polars(row_iter: object, *, feature: str) -> Any:  # noqa: ANN401
+    to_arrow = getattr(row_iter, 'to_arrow', None)
+    if not callable(to_arrow):
+        raise TypeError(
+            f"{feature} with df_type='polars' requires a BigQuery RowIterator "
+            f'with a callable to_arrow() method (got {type(row_iter).__name__}). '
+            'AirSQL does not fall back to to_dataframe() for Polars reads.'
+        )
+    return polars_from_arrow(to_arrow(), feature=feature)
 
 
 class _BQReconcileAdapter:
@@ -1225,9 +1249,10 @@ class BigQueryBackend:
         *,
         operation: Literal['dataframe', 'records', 'scalar', 'check'],
         options: BigQuerySubmitOptions | None = None,
+        df_type: DataFrameType = 'pandas',
     ) -> tuple[BigQueryJobHandle, Any]:
         if operation == 'dataframe':
-            _ensure_read_dataframe_deps()
+            _ensure_read_dataframe_deps(df_type)
         opts = options or BigQuerySubmitOptions()
         cl, loc = self._read_ctx(location=opts.location, project=opts.project)
         proj = opts.project or getattr(cl, 'project', None)
@@ -1790,19 +1815,56 @@ class BigQueryBackend:
             raise
         return _sql_summary_from_job(handle, resolved, start)
 
+    @overload
     def finalize_read_dataframe(
         self,
         handle: BigQueryJobHandle,
         *,
         timeout: float | None = None,
         job: object = None,
-    ) -> pd.DataFrame:
+        df_type: Literal['pandas'] = 'pandas',
+    ) -> pd.DataFrame: ...
+
+    @overload
+    def finalize_read_dataframe(
+        self,
+        handle: BigQueryJobHandle,
+        *,
+        timeout: float | None = None,
+        job: object = None,
+        df_type: Literal['polars'],
+    ) -> Any: ...  # noqa: ANN401
+
+    @overload
+    def finalize_read_dataframe(
+        self,
+        handle: BigQueryJobHandle,
+        *,
+        timeout: float | None = None,
+        job: object = None,
+        df_type: DataFrameType = 'pandas',
+    ) -> Any: ...  # noqa: ANN401
+
+    def finalize_read_dataframe(
+        self,
+        handle: BigQueryJobHandle,
+        *,
+        timeout: float | None = None,
+        job: object = None,
+        df_type: DataFrameType = 'pandas',
+    ) -> Any:
+        validated = validate_df_type(df_type)
+        if validated == 'polars':
+            _ensure_read_dataframe_deps('polars')
         tmo = _remaining_timeout_seconds(handle.deadline_iso, timeout)
         resolved = self._resolve_job_for_finalize(handle, job)
         _raise_if_job_error(resolved, handle.job_id)
-        return _bk.normalize_dataframe_dtypes(
-            resolved.result(timeout=tmo).to_dataframe()
-        )
+        row_iter = resolved.result(timeout=tmo)
+        if validated == 'polars':
+            return _row_iter_to_polars(
+                row_iter, feature='BigQueryBackend.finalize_read_dataframe'
+            )
+        return _bk.normalize_dataframe_dtypes(row_iter.to_dataframe())
 
     def finalize_read_records(
         self,
@@ -1913,6 +1975,7 @@ class BigQueryBackend:
         )
         return summary
 
+    @overload
     def read_dataframe(
         self,
         sql: str,
@@ -1920,8 +1983,42 @@ class BigQueryBackend:
         params: Mapping[str, Any] | None = None,
         context: Mapping[str, Any] | None = None,
         durable: bool = True,
-    ) -> pd.DataFrame:
-        _ensure_read_dataframe_deps()
+        df_type: Literal['pandas'] = 'pandas',
+    ) -> pd.DataFrame: ...
+
+    @overload
+    def read_dataframe(
+        self,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        context: Mapping[str, Any] | None = None,
+        durable: bool = True,
+        df_type: Literal['polars'],
+    ) -> Any: ...  # noqa: ANN401
+
+    @overload
+    def read_dataframe(
+        self,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        context: Mapping[str, Any] | None = None,
+        durable: bool = True,
+        df_type: DataFrameType = 'pandas',
+    ) -> Any: ...  # noqa: ANN401
+
+    def read_dataframe(
+        self,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        context: Mapping[str, Any] | None = None,
+        durable: bool = True,
+        df_type: DataFrameType = 'pandas',
+    ) -> Any:
+        validated = validate_df_type(df_type)
+        _ensure_read_dataframe_deps(validated)
         if _is_durable_active(context, durable=durable):
             handle, job = self.submit_read_query(
                 sql,
@@ -1929,17 +2026,25 @@ class BigQueryBackend:
                 options=BigQuerySubmitOptions(
                     params=params, context=context, durable=durable
                 ),
+                df_type=validated,
             )
             return self._run_durable_read(
                 handle,
                 job,
                 context=context,
                 durable=durable,
-                finalize_fn=lambda: self.finalize_read_dataframe(handle, job=job),
+                finalize_fn=lambda: self.finalize_read_dataframe(
+                    handle, job=job, df_type=validated
+                ),
             )
         cl, loc = self._read_ctx()
         job = cl.query(sql, job_config=self._qcfg(_qp(params)), location=loc)
-        return _bk.normalize_dataframe_dtypes(job.result(timeout=_TMO).to_dataframe())
+        row_iter = job.result(timeout=_TMO)
+        if validated == 'polars':
+            return _row_iter_to_polars(
+                row_iter, feature='BigQueryBackend.read_dataframe'
+            )
+        return _bk.normalize_dataframe_dtypes(row_iter.to_dataframe())
 
     def read_records(
         self,

@@ -19,6 +19,8 @@ All 13 SQL decorators (`query`, `append`, `replace`, `truncate`, `merge`, `delet
       show_source: false
       members: false
 
+- **Optional Polars support (`df_type='polars'`):** `@sql.dataframe` defaults to `df_type: Literal['pandas', 'polars'] = 'pandas'`. Selecting `'polars'` lazily requires `airsql[polars]` (`polars>=1.26.0`) and is supported on `postgres`, `bigquery`, `trino`, and `duckdb`. Inside an Airflow task with `do_xcom_push=True`, a runtime XCom/serde guard raises an actionable `TypeError` if the active XCom stack cannot round-trip Polars — set `do_xcom_push=False`, export Parquet file references with `@sql.export`, use `df_type='pandas'`, or configure a Polars-capable XCom backend. See [Return DataFrame](../usage/query/dataframe.md) for backend details and Parquet handoff examples.
+
 ## sql.query
 
 ::: airsql.decorators.SQLDecorators.query
