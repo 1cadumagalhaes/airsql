@@ -846,6 +846,7 @@ def _baseline_from_plan(
     plan: Any,  # noqa: ANN401
     *,
     dialect: AnalysisDialect,
+    known_bindings: frozenset[str] = frozenset(),
 ) -> list[LogicalDatasetRef]:
     """Collect non-transient logical sources from duck-typed ``plan.source_bindings``."""
     if plan is None:
@@ -853,6 +854,9 @@ def _baseline_from_plan(
     refs: list[LogicalDatasetRef] = []
     for sb in getattr(plan, 'source_bindings', ()) or ():
         if not getattr(sb, 'used', True):
+            continue
+        bname = getattr(sb, 'binding_name', None)
+        if isinstance(bname, str) and bname in known_bindings:
             continue
         tname = getattr(sb, 'table_name', None)
         if not isinstance(tname, str) or not tname or is_transient_staging_table(tname):
@@ -874,7 +878,7 @@ def _baseline_from_plan(
                 identifier=ident,
                 conn_id=conn_id if isinstance(conn_id, str) else None,
                 asset_uri=uri,
-                binding_name=getattr(sb, 'binding_name', None),
+                binding_name=bname,
                 engine=engine,
                 staged=placement == _STAGED_MOVE_PLACEMENT,
             )
@@ -904,7 +908,10 @@ def _collect_baseline_sources(
         )
         for entry in bindings
     )
-    raw.extend(_baseline_from_plan(plan, dialect=dialect))
+    known_bindings = frozenset(ref.binding_name for ref in raw if ref.binding_name)
+    raw.extend(
+        _baseline_from_plan(plan, dialect=dialect, known_bindings=known_bindings)
+    )
     known_uris = {ref.asset_uri for ref in raw if ref.asset_uri}
     for uri in getattr(execution_result, 'original_source_uris', ()) or ():
         if not isinstance(uri, str) or uri in known_uris:
@@ -914,6 +921,64 @@ def _collect_baseline_sources(
             raw.append(parsed_ref)
             known_uris.add(uri)
     return _merge_logical_sources(raw, dialect=dialect)
+
+
+def _merge_logical_ref_pair(
+    primary: LogicalDatasetRef,
+    secondary: LogicalDatasetRef,
+    *,
+    inherit_asset_uri: bool = True,
+) -> LogicalDatasetRef:
+    """Merge metadata from ``secondary`` into ``primary``."""
+    return LogicalDatasetRef(
+        identifier=primary.identifier,
+        conn_id=primary.conn_id or secondary.conn_id,
+        asset_uri=(
+            primary.asset_uri or secondary.asset_uri
+            if inherit_asset_uri
+            else primary.asset_uri
+        ),
+        binding_name=primary.binding_name or secondary.binding_name,
+        engine=primary.engine or secondary.engine,
+        staged=primary.staged or secondary.staged,
+        via_staging_tables=_dedup_tuple((
+            *primary.via_staging_tables,
+            *secondary.via_staging_tables,
+        )),
+    )
+
+
+def _collapse_unqualified_refs(
+    merged: dict[tuple[_NormalizedTableKey, str, str], LogicalDatasetRef],
+    *,
+    dialect: AnalysisDialect,
+) -> None:
+    """Fold catalog-less refs into a unique catalog-qualified match when unambiguous."""
+    qualified_by_scope: dict[
+        tuple[str, str, str | None, str], list[tuple[_NormalizedTableKey, str, str]]
+    ] = {}
+    unqualified_keys: list[
+        tuple[tuple[_NormalizedTableKey, str, str], tuple[str, str, str | None, str]]
+    ] = []
+    for key, ref in merged.items():
+        if not ref.conn_id or not ref.binding_name:
+            continue
+        _, sch, name = ref.identifier.normalized_key(dialect)
+        scope_key = (ref.conn_id, ref.binding_name, sch, name)
+        if ref.identifier.catalog is not None:
+            qualified_by_scope.setdefault(scope_key, []).append(key)
+        else:
+            unqualified_keys.append((key, scope_key))
+    for unqual_key, scope_key in unqualified_keys:
+        matches = qualified_by_scope.get(scope_key)
+        if not matches or len(matches) != 1:
+            continue
+        qual_key = matches[0]
+        merged[qual_key] = _merge_logical_ref_pair(
+            merged[qual_key],
+            merged.pop(unqual_key),
+            inherit_asset_uri=False,
+        )
 
 
 def _merge_logical_sources(
@@ -937,18 +1002,8 @@ def _merge_logical_sources(
         if existing is None:
             merged[key] = ref
             continue
-        merged[key] = LogicalDatasetRef(
-            identifier=existing.identifier,
-            conn_id=existing.conn_id or ref.conn_id,
-            asset_uri=existing.asset_uri or ref.asset_uri,
-            binding_name=existing.binding_name or ref.binding_name,
-            engine=existing.engine or ref.engine,
-            staged=existing.staged or ref.staged,
-            via_staging_tables=_dedup_tuple((
-                *existing.via_staging_tables,
-                *ref.via_staging_tables,
-            )),
-        )
+        merged[key] = _merge_logical_ref_pair(existing, ref)
+    _collapse_unqualified_refs(merged, dialect=dialect)
     return tuple(
         sorted(
             merged.values(),
