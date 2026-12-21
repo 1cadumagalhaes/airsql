@@ -469,3 +469,267 @@ def federated_customer_revenue():
 
 Veja o DAG completo (incluindo AlloyDB com `EngineKind.ALLOYDB` + `FederationSourceType.ALLOYDB_POSTGRES`) em `examples/cross_db_join_revenue_dag.py` e todos os detalhes de contrato, tipos e recuperação na [Referência da API do Planejador](../../reference/planner.md).
 
+### Tabelas Externas BigQuery e Fontes BigLake (`#92`)
+
+Para consultar arquivos Parquet/CSV/JSONL/Avro/ORC no GCS sem executar um
+*load job* físico, vincule uma `ExternalTableSpec` temporária Hive-particionada
+em `plan_cross_engine_sql` ou `execute_cross_engine_materialization`. O
+planejador seleciona execução no próprio BigQuery (`avoids_load_job=True`),
+valida `require_partition_filter` pela poda de projeção/predicado e garante
+a limpeza idempotente da tabela externa temporária:
+
+```python
+from airsql import Table, modes
+from airsql.planner import (
+    ConnectorCapabilities,
+    CrossEnginePlanRequest,
+    EngineKind,
+    ExternalTableFormat,
+    ExternalTableKind,
+    ExternalTableSpec,
+    HivePartitionMode,
+    HivePartitioningConfig,
+    MovementMode,
+    PlannerPolicy,
+    execute_cross_engine_materialization,
+    plan_cross_engine_sql,
+)
+
+bq_caps = ConnectorCapabilities(
+    conn_id='bq_analytics', engine=EngineKind.BIGQUERY, region='us-central1'
+)
+raw_events = Table(
+    conn_id='bq_analytics',
+    table_name='analytics.raw_events',
+    project='example-analytics',
+    location='us-central1',
+    db_type='bigquery',
+)
+daily_events = Table(
+    conn_id='bq_analytics',
+    table_name='analytics.daily_events',
+    project='example-analytics',
+    location='us-central1',
+    db_type='bigquery',
+)
+events_ext = ExternalTableSpec(
+    name='analytics.raw_events',
+    kind=ExternalTableKind.TEMP_EXTERNAL,
+    uris=('gs://example-lake/events/*.parquet',),
+    source_format=ExternalTableFormat.PARQUET,
+    location='us-central1',
+    gcs_bucket_region='us-central1',
+    hive_partitioning=HivePartitioningConfig(
+        source_uri_prefix='gs://example-lake/events/',
+        mode=HivePartitionMode.CUSTOM,
+        partition_keys=('dt',),
+        partition_key_types={'dt': 'DATE'},
+        require_partition_filter=True,
+    ),
+    schema={'event_id': 'INT64', 'user_id': 'INT64', 'dt': 'DATE'},
+)
+
+sql_text = "SELECT event_id, user_id FROM raw_events WHERE dt >= DATE '2026-01-01'"
+plan = plan_cross_engine_sql(
+    CrossEnginePlanRequest(
+        sql=sql_text,
+        sources={'raw_events': raw_events},
+        destination=daily_events,
+        execution_engine=bq_caps,
+        endpoint_capabilities={'bq_analytics': bq_caps},
+        external_tables={'raw_events': events_ext},
+        schemas={'raw_events': {'event_id': 'INT64', 'user_id': 'INT64', 'dt': 'DATE'}},
+    )
+)
+assert plan.is_allowed
+assert plan.source_bindings[0].external_table_plan.avoids_load_job
+
+# Na execução, a tabela temporária é registrada antes do CREATE e removida ao final:
+result = execute_cross_engine_materialization(
+    sql=sql_text,
+    sources={'raw_events': raw_events},
+    destination=daily_events,
+    execution_engine=bq_caps,
+    mode=modes.Replace(),
+    planner_policy=PlannerPolicy(movement=MovementMode.ALLOW),
+    endpoint_capabilities={'bq_analytics': bq_caps},
+    external_tables={'raw_events': events_ext},
+)
+```
+
+Para tabelas Iceberg no BigLake, `BIGLAKE_ICEBERG_EXTERNAL` é estritamente
+somente leitura (`READ_ONLY_WRITE_TARGET` em qualquer escrita), enquanto
+`BIGLAKE_MANAGED_ICEBERG` permite escrita (exceto `READER_SAFE_REPLACE` e
+`PARTITION_SWAP`) e gera DDL `CREATE TABLE ... WITH CONNECTION ...`:
+
+```python
+from airsql import modes
+from airsql.planner import (
+    ExternalTableFormat,
+    ExternalTableKind,
+    ExternalTableRejectionCode,
+    ExternalTableSpec,
+    build_create_external_table_sql,
+    validate_bigquery_external_target,
+)
+
+iceberg_ro = ExternalTableSpec(
+    name='analytics.iceberg_ext',
+    kind=ExternalTableKind.BIGLAKE_ICEBERG_EXTERNAL,
+    uris=('gs://example-lake/iceberg/metadata/v1.metadata.json',),
+    source_format=ExternalTableFormat.ICEBERG,
+    connection_id='projects/example-analytics/locations/us-central1/connections/biglake-gcs',
+    location='us-central1',
+)
+ro_check = validate_bigquery_external_target(iceberg_ro, modes.Append())
+assert not ro_check.is_allowed
+assert ro_check.rejections[0].code is ExternalTableRejectionCode.READ_ONLY_WRITE_TARGET
+
+iceberg_managed = ExternalTableSpec(
+    name='analytics.iceberg_managed',
+    kind=ExternalTableKind.BIGLAKE_MANAGED_ICEBERG,
+    uris=('gs://example-lake/managed-iceberg/',),
+    source_format=ExternalTableFormat.ICEBERG,
+    connection_id='projects/example-analytics/locations/us-central1/connections/biglake-gcs',
+    location='us-central1',
+    schema={'event_id': 'INT64', 'dt': 'DATE'},
+    cluster_by=('dt',),
+)
+assert validate_bigquery_external_target(iceberg_managed, modes.Replace()).is_allowed
+ddl = build_create_external_table_sql(iceberg_managed)
+```
+
+### Tabelas Estrangeiras do AlloyDB e BigQuery Sync (`#93`)
+
+No AlloyDB, você pode ler tabelas gerenciadas do BigQuery (ou BigLake/Iceberg)
+via `bigquery_fdw` fornecendo `FederationMapping(mechanism=FederationMechanism.BIGQUERY_FDW)`
+e os metadados da tabela estrangeira em `alloydb_foreign_tables`. O AirSQL
+nunca provisiona extensões nem IAM e nunca aceita `file_fdw`, tabelas externas
+nativas sobre GCS ou `google_columnar_engine` como mecanismos de federação:
+
+```python
+from airsql import Table
+from airsql.planner import (
+    ConnectorCapabilities,
+    CrossEnginePlanRequest,
+    EngineKind,
+    FederationMapping,
+    FederationMechanism,
+    FederationSourceType,
+    ForeignTableMetadata,
+    MovementMode,
+    PlannerPolicy,
+    RelationKind,
+    plan_cross_engine_sql,
+)
+
+bq_orders = Table(
+    conn_id='bq_src',
+    table_name='example-analytics.sales.orders',
+    db_type='bigquery',
+)
+alloydb_summary = Table(
+    conn_id='alloydb_app',
+    table_name='analytics.order_summary',
+    db_type='postgres',
+)
+
+fdw_plan = plan_cross_engine_sql(
+    CrossEnginePlanRequest(
+        sql="SELECT order_id, amount FROM orders WHERE status = 'paid'",
+        sources={'orders': bq_orders},
+        destination=alloydb_summary,
+        execution_engine=ConnectorCapabilities(
+            conn_id='alloydb_app', engine=EngineKind.ALLOYDB, region='us-central1'
+        ),
+        endpoint_capabilities={
+            'bq_src': ConnectorCapabilities(
+                conn_id='bq_src', engine=EngineKind.BIGQUERY, region='us-central1'
+            ),
+        },
+        planner_policy=PlannerPolicy(movement=MovementMode.FEDERATED_ONLY),
+        federation_mappings=(
+            FederationMapping(
+                source_conn_id='bq_src',
+                target_conn_id='alloydb_app',
+                federation_conn_id='bq_fdw_srv',
+                mechanism=FederationMechanism.BIGQUERY_FDW,
+                region='us-central1',
+                approved=True,
+                source_type=FederationSourceType.BIGQUERY_TABLE,
+            ),
+        ),
+        alloydb_foreign_tables={
+            'orders': ForeignTableMetadata(
+                foreign_table_name='fdw.bq_orders',
+                server_name='bq_fdw_srv',
+                extension='bigquery_fdw',
+                remote_table='example-analytics.sales.orders',
+                remote_relation_kind=RelationKind.MANAGED_TABLE,
+                options={
+                    'project_id': 'example-analytics',
+                    'dataset_id': 'sales',
+                    'table': 'orders',
+                },
+                location='us-central1',
+            ),
+        },
+        schemas={
+            'orders': {
+                'order_id': 'INT64',
+                'status': 'STRING',
+                'amount': 'NUMERIC(12, 2)',
+            }
+        },
+    )
+)
+assert fdw_plan.is_allowed
+# fdw_plan.executable_sql reescreve "orders" para fdw.bq_orders
+```
+
+A estratégia `alloydb_sync` exige opt-in explícito (`PlannerPolicy(allow_alloydb_sync=True)`)
+e é rejeitada em modo *fail-closed* por `evaluate_alloydb_sync_strategy` sempre
+que substituição segura para leitores (`#77`, `Replace(reader_safe=True)`) for
+exigida, pois remove e recria a tabela de destino antecipadamente:
+
+```python
+from airsql import modes
+from airsql.planner import (
+    AlloyDBSyncRejectionCode,
+    ConnectorCapabilities,
+    EngineKind,
+    PlannerPolicy,
+    describe_connection,
+    evaluate_alloydb_sync_strategy,
+)
+
+bq_caps = describe_connection(
+    ConnectorCapabilities(
+        conn_id='bq_src', engine=EngineKind.BIGQUERY, region='us-central1'
+    ),
+    check_provider=False,
+)
+alloydb_caps = describe_connection(
+    ConnectorCapabilities(
+        conn_id='alloydb_app', engine=EngineKind.ALLOYDB, region='us-central1'
+    ),
+    check_provider=False,
+)
+
+evaluation = evaluate_alloydb_sync_strategy(
+    source_caps=bq_caps,
+    target_caps=alloydb_caps,
+    write_mode=modes.Replace(reader_safe=True),
+    policy=PlannerPolicy(allow_alloydb_sync=True),
+)
+assert not evaluation.eligible
+assert (
+    evaluation.rejections[0].code
+    is AlloyDBSyncRejectionCode.READER_SAFE_REPLACE_UNSUPPORTED
+)
+# evaluation.recommended_alternative:
+# "bq_to_pg_direct_arrow or bq_to_pg_gcs_staging with Replace(reader_safe=True)"
+```
+
+Veja todos os símbolos e contratos completos na [Referência da API do Planejador](../../reference/planner.md).
+
