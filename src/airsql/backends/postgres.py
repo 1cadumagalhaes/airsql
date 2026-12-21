@@ -36,10 +36,16 @@ if TYPE_CHECKING:
     from psycopg import Connection, Cursor
     from psycopg.sql import SQL, Composable, Composed, Identifier
 
+    from airsql.planner.alloydb_fdw import ForeignTableMetadata
+    from airsql.planner.capabilities import ConnectorCapabilities, EngineKind
     from airsql.schema import SchemaContract, SchemaDiff
     from airsql.table import Table
 
 _DOLLAR_TAG_RE = re.compile(r'\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$')
+_FDW_SECRET_OPTION_KEY_RE = re.compile(
+    r'(?:password|secret|token|key|credential|dsn|private)',
+    re.IGNORECASE,
+)
 _logger = logging.getLogger(__name__)
 _SNAPSHOT_LOCK_NS = 0x4153514C
 _SNAPSHOT_RELKINDS = frozenset({'r', 'p'})
@@ -666,6 +672,107 @@ class PostgresBackend:
     def get_table_schema_spec(self, target: Table) -> SchemaSpec:
         with self._cur() as cur:
             return self._schema_spec(cur, target)
+
+    def is_foreign_table(self, target: Table) -> bool:
+        """Return True when ``target`` is a PostgreSQL/AlloyDB foreign table."""
+        if is_session_temp(target):
+            return False
+        schema_name, table_name = target.effective_postgres_name()
+        with self._cur() as cur:
+            cur.execute(
+                'SELECT EXISTS ('
+                'SELECT 1 FROM pg_class c '
+                'JOIN pg_namespace n ON n.oid = c.relnamespace '
+                "WHERE n.nspname = %s AND c.relname = %s AND c.relkind = 'f'"
+                ')',
+                (schema_name, table_name),
+            )
+            row = cur.fetchone()
+            return bool(row and row[0])
+
+    def get_foreign_table_metadata(self, target: Table) -> ForeignTableMetadata | None:
+        """Introspect foreign table catalog metadata without touching credentials."""
+        if is_session_temp(target):
+            return None
+        schema_name, table_name = target.effective_postgres_name()
+        with self._cur() as cur:
+            cur.execute(
+                'SELECT n.nspname, c.relname, s.srvname, w.fdwname, ft.ftoptions '
+                'FROM pg_foreign_table ft '
+                'JOIN pg_class c ON c.oid = ft.ftrelid '
+                'JOIN pg_namespace n ON n.oid = c.relnamespace '
+                'JOIN pg_foreign_server s ON s.oid = ft.ftserver '
+                'JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw '
+                "WHERE n.nspname = %s AND c.relname = %s AND c.relkind = 'f'",
+                (schema_name, table_name),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return None
+        from airsql.planner.alloydb_fdw import ForeignTableMetadata  # noqa: PLC0415
+        from airsql.planner.capabilities import (  # noqa: PLC0415
+            RelationKind,
+            redact_secrets,
+        )
+
+        nspname, relname, srvname, fdwname, ftoptions = row
+        options: dict[str, str] = {}
+        for entry in ftoptions or ():
+            text = str(entry)
+            if '=' not in text:
+                continue
+            key, value = text.split('=', 1)
+            options[key] = (
+                '[REDACTED]'
+                if _FDW_SECRET_OPTION_KEY_RE.search(key) is not None
+                else redact_secrets(value)
+            )
+        remote_table = options.get('table') or options.get('table_name')
+        if remote_table is not None and options.get('schema_name'):
+            remote_table = f'{options["schema_name"]}.{remote_table}'
+        if not remote_table:
+            remote_table = f'{nspname}.{relname}'
+        return ForeignTableMetadata(
+            foreign_table_name=f'{nspname}.{relname}',
+            server_name=str(srvname),
+            extension=str(fdwname),
+            remote_table=remote_table,
+            remote_relation_kind=RelationKind.MANAGED_TABLE,
+            read_only=True,
+            options=options,
+            schema=str(nspname),
+        )
+
+    def list_installed_fdw_extensions(self) -> tuple[str, ...]:
+        """List installed foreign data wrappers ordered by name."""
+        with self._cur() as cur:
+            cur.execute('SELECT fdwname FROM pg_foreign_data_wrapper ORDER BY fdwname')
+            return tuple(str(row[0]) for row in cur.fetchall())
+
+    def describe_foreign_table_capabilities(
+        self,
+        target: Table,
+        *,
+        engine: EngineKind | str = 'alloydb',
+        region: str | None = None,
+    ) -> ConnectorCapabilities:
+        """Build read-only foreign-table connector capabilities without I/O."""
+        from airsql.planner.capabilities import (  # noqa: PLC0415
+            ConnectorCapabilities,
+            EngineKind,
+            RelationKind,
+        )
+
+        resolved_engine = (
+            engine if isinstance(engine, EngineKind) else EngineKind(engine)
+        )
+        return ConnectorCapabilities(
+            conn_id=target.conn_id,
+            engine=resolved_engine,
+            relation_kind=RelationKind.FOREIGN_TABLE,
+            read_only=True,
+            region=region,
+        )
 
     def _notify_created(self, on_table_created: Callable[[], None] | None) -> None:
         if on_table_created is None:

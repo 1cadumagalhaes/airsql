@@ -67,7 +67,9 @@ if TYPE_CHECKING:
         TableColumnsInput,
     )
     from airsql.modes import WriteMode
+    from airsql.planner.alloydb_fdw import AlloyDBFDWPlan, ForeignTableMetadata
     from airsql.planner.dialect import DialectGuardResult, DialectTranslationPolicy
+    from airsql.planner.external_tables import ExternalTablePlan, ExternalTableSpec
     from airsql.planner.federation import FederatedSourcePlan
     from airsql.planner.pushdown import (
         PushdownOptions,
@@ -245,6 +247,8 @@ class SourceBindingPlan:
     staging_route: StagingRoute | None = None
     federation_mappings: tuple[FederationMapping, ...] = ()
     federation_plan: FederatedSourcePlan | None = None
+    fdw_plan: AlloyDBFDWPlan | None = None
+    external_table_plan: ExternalTablePlan | None = None
     reasons: tuple[str, ...] = ()
     used: bool = True
 
@@ -292,6 +296,14 @@ class SourceBindingPlan:
                 if self.federation_plan is not None
                 else None
             ),
+            'fdw_plan': (
+                self.fdw_plan.to_dict() if self.fdw_plan is not None else None
+            ),
+            'external_table_plan': (
+                self.external_table_plan.to_dict()
+                if self.external_table_plan is not None
+                else None
+            ),
             'reasons': list(self.reasons),
             'used': self.used,
         })
@@ -310,6 +322,7 @@ class DestinationWritePlan:
     selected_strategy: ExecutionStrategyKind | None = None
     movement_required: bool = False
     staging_route: StagingRoute | None = None
+    external_table_plan: ExternalTablePlan | None = None
     reasons: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -342,6 +355,11 @@ class DestinationWritePlan:
             'movement_required': self.movement_required,
             'staging_route': (
                 self.staging_route.to_dict() if self.staging_route is not None else None
+            ),
+            'external_table_plan': (
+                self.external_table_plan.to_dict()
+                if self.external_table_plan is not None
+                else None
             ),
             'reasons': list(self.reasons),
         })
@@ -409,6 +427,28 @@ class StaticCostSummary:
         })
 
 
+def _format_external_table_plan_summary(ext: ExternalTablePlan) -> str:
+    ext_status = 'allowed' if ext.is_allowed else 'rejected'
+    ext_parts = [
+        f'status={ext_status}',
+        f'relation_kind={ext.relation_kind.value}',
+        f'access={ext.access_delegation.value}',
+        f'avoids_load_job={ext.avoids_load_job}',
+        f'is_temporary={ext.is_temporary}',
+    ]
+    if ext.temp_table_name is not None:
+        ext_parts.append(f'temp_table={ext.temp_table_name}')
+    if ext.connection is not None:
+        ext_parts.append(f'connection={ext.connection.resource_name}')
+    if ext.hive_pruning is not None and ext.hive_pruning.partition_keys:
+        ext_parts.append(f'hive_keys={",".join(ext.hive_pruning.partition_keys)}')
+    if ext.hive_pruning is not None and ext.hive_pruning.pruned_partition_keys:
+        ext_parts.append(
+            f'hive_pruned={",".join(ext.hive_pruning.pruned_partition_keys)}'
+        )
+    return ' '.join(ext_parts)
+
+
 def _format_source_line(source: SourceBindingPlan) -> str:
     route = source.selected_route.value if source.selected_route is not None else 'none'
     strategy = (
@@ -443,6 +483,22 @@ def _format_source_line(source: SourceBindingPlan) -> str:
             f'retained={len(fed.retained_predicates)} '
             f'provisions_iam={fed.provisions_iam}'
         )
+    if source.fdw_plan is not None:
+        fdw = source.fdw_plan
+        fdw_status = 'allowed' if fdw.is_allowed else 'rejected'
+        fdw_ext = fdw.extension or 'none'
+        fdw_ref = fdw.foreign_table_ref_sql or 'none'
+        parts.append(
+            f'    fdw_plan: status={fdw_status} extension={fdw_ext} '
+            f'foreign_table_ref={fdw_ref} '
+            f'pushed={len(fdw.pushed_predicates)} '
+            f'retained={len(fdw.retained_predicates)} '
+            f'provisions_extensions={fdw.provisions_extensions} '
+            f'provisions_iam={fdw.provisions_iam}'
+        )
+    if source.external_table_plan is not None:
+        summary = _format_external_table_plan_summary(source.external_table_plan)
+        parts.append(f'    external_table_plan: {summary}')
     parts.extend(f'    reason: {reason}' for reason in source.reasons)
     return '\n'.join(parts)
 
@@ -541,6 +597,9 @@ class SQLExecutionPlan:
                 f'placement={dst.placement.value} route={route} '
                 f'movement={dst.movement_required}'
             )
+            if dst.external_table_plan is not None:
+                summary = _format_external_table_plan_summary(dst.external_table_plan)
+                lines.append(f'  external_table_plan: {summary}')
             lines.extend(f'  reason: {reason}' for reason in dst.reasons)
         lines.append(
             f'Dialect guard: {self.dialect_guard.status.value} '
@@ -623,6 +682,11 @@ class CrossEnginePlanRequest:
     )
     staging_routes: tuple[StagingRoute, ...] = ()
     federation_mappings: tuple[FederationMapping, ...] = ()
+    external_tables: Mapping[str, ExternalTableSpec] = field(default_factory=dict)
+    alloydb_foreign_tables: Mapping[str, ForeignTableMetadata] = field(
+        default_factory=dict
+    )
+    destination_external_table: ExternalTableSpec | None = None
     dry_run: bool = False
     strict_dialect: bool = False
     definition_digest: str | None = None
@@ -636,6 +700,16 @@ class CrossEnginePlanRequest:
         )
         object.__setattr__(self, 'staging_routes', tuple(self.staging_routes))
         object.__setattr__(self, 'federation_mappings', tuple(self.federation_mappings))
+        object.__setattr__(
+            self,
+            'external_tables',
+            MappingProxyType(dict(self.external_tables)),
+        )
+        object.__setattr__(
+            self,
+            'alloydb_foreign_tables',
+            MappingProxyType(dict(self.alloydb_foreign_tables)),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1394,6 +1468,75 @@ def _estimate_source_bytes(
     return stats.total_bytes if stats is not None else None
 
 
+def _evaluate_external_source_placement(
+    common: Mapping[str, Any],
+    *,
+    name: str,
+    spec: ExternalTableSpec,
+    execution_caps: EffectiveCapabilities,
+    policy: PlannerPolicy,
+    request: CrossEnginePlanRequest,
+    optimization: QueryOptimizationPlan | None,
+) -> tuple[SourceBindingPlan, bool]:
+    if execution_caps.engine_kind is not EngineKind.BIGQUERY:
+        return (
+            SourceBindingPlan(
+                **common,
+                placement=PlacementKind.REJECTED,
+                selected_route=None,
+                movement_required=False,
+                reasons=(
+                    'BigQuery external/BigLake tables can only be read in place '
+                    'on BigQuery',
+                ),
+            ),
+            execution_caps.remote_facts_resolved,
+        )
+    from airsql.planner.external_tables import (  # noqa: PLC0415
+        plan_bigquery_external_source,
+    )
+
+    ext_plan = plan_bigquery_external_source(
+        binding_name=name,
+        spec=spec,
+        target_caps=execution_caps,
+        policy=policy,
+        optimization_plans=optimization.sources if optimization is not None else (),
+        plan_digest=request.definition_digest,
+    )
+    if not ext_plan.is_allowed:
+        ext_reasons = tuple(
+            f'{r.code.value}: {r.message}'
+            + (f' (remediation: {r.remediation})' if r.remediation else '')
+            for r in ext_plan.rejections
+        ) or ('BigQuery external/BigLake source plan rejected',)
+        return (
+            SourceBindingPlan(
+                **common,
+                placement=PlacementKind.REJECTED,
+                selected_route=None,
+                movement_required=False,
+                external_table_plan=ext_plan,
+                reasons=ext_reasons,
+            ),
+            execution_caps.remote_facts_resolved,
+        )
+    return (
+        SourceBindingPlan(
+            **common,
+            placement=PlacementKind.IN_PLACE,
+            selected_route=TransferRouteKind.SAME_ENGINE_SQL,
+            selected_strategy=ExecutionStrategyKind.SAME_CONNECTION_SQL,
+            movement_required=False,
+            external_table_plan=ext_plan,
+            reasons=(
+                'BigQuery external/BigLake source read directly without load job',
+            ),
+        ),
+        execution_caps.remote_facts_resolved,
+    )
+
+
 def _evaluate_source_placement(
     name: str,
     table: Table,
@@ -1427,6 +1570,28 @@ def _evaluate_source_placement(
                 reasons=('Source declared but not referenced in query',),
             ),
             False,
+        )
+    if name in request.external_tables:
+        return _evaluate_external_source_placement(
+            common,
+            name=name,
+            spec=request.external_tables[name],
+            execution_caps=execution_caps,
+            policy=policy,
+            request=request,
+            optimization=optimization,
+        )
+    foreign_table = request.alloydb_foreign_tables.get(name)
+    if foreign_table is not None:
+        return _evaluate_fdw_source_placement(
+            common,
+            source_table=table,
+            src_caps=src_caps,
+            execution_caps=execution_caps,
+            foreign_table=foreign_table,
+            policy=policy,
+            request=request,
+            optimization=optimization,
         )
     if src_caps.is_colocated_with(execution_caps):
         return (
@@ -1653,7 +1818,240 @@ def _apply_bq_federation_plan(
     return None
 
 
-def _source_plan_from_decision(
+_FDW_MECHANISMS: frozenset[FederationMechanism] = frozenset({
+    FederationMechanism.BIGQUERY_FDW,
+    FederationMechanism.POSTGRES_FDW,
+})
+
+
+def _matching_fdw_mappings(
+    src_caps: EffectiveCapabilities,
+    execution_caps: EffectiveCapabilities,
+    request: CrossEnginePlanRequest,
+) -> tuple[FederationMapping, ...]:
+    all_mappings = (
+        *request.federation_mappings,
+        *execution_caps.connector.federation_mappings,
+        *src_caps.connector.federation_mappings,
+    )
+    return tuple(
+        mapping
+        for mapping in all_mappings
+        if mapping.source_conn_id == src_caps.conn_id
+        and mapping.target_conn_id == execution_caps.conn_id
+        and mapping.mechanism in _FDW_MECHANISMS
+    )
+
+
+def _pick_fdw_mapping_for_foreign_table(
+    foreign_table: ForeignTableMetadata,
+    *,
+    src_caps: EffectiveCapabilities,
+    execution_caps: EffectiveCapabilities,
+    request: CrossEnginePlanRequest,
+) -> FederationMapping | None:
+    candidates = _matching_fdw_mappings(src_caps, execution_caps, request)
+    if not candidates:
+        return None
+    ext = foreign_table.extension.strip().lower()
+    matching_ext = tuple(m for m in candidates if m.mechanism.value == ext)
+    pool = matching_ext or candidates
+    approved = tuple(m for m in pool if m.approved)
+    return approved[0] if approved else pool[0]
+
+
+def _fdw_source_stats_dict(
+    binding_name: str,
+    source_table: Table,
+    request: CrossEnginePlanRequest,
+    optimization: QueryOptimizationPlan | None,
+    *,
+    src_dialect: AnalysisDialect | None,
+) -> dict[str, int] | None:
+    stats = _lookup_source_stats(
+        binding_name, source_table, request.source_stats, src_dialect=src_dialect
+    )
+    est_bytes = _estimate_source_bytes(
+        binding_name,
+        source_table,
+        stats,
+        optimization,
+        src_dialect=src_dialect,
+    )
+    payload: dict[str, int] = {}
+    if stats is not None and stats.row_count is not None:
+        payload['estimated_rows'] = stats.row_count
+    if est_bytes is not None:
+        payload['estimated_bytes'] = est_bytes
+    return payload or None
+
+
+def _evaluate_fdw_plan(
+    *,
+    binding_name: str,
+    source_table: Table,
+    src_caps: EffectiveCapabilities,
+    execution_caps: EffectiveCapabilities,
+    mapping: FederationMapping | None,
+    policy: PlannerPolicy,
+    request: CrossEnginePlanRequest,
+    optimization: QueryOptimizationPlan | None,
+) -> AlloyDBFDWPlan:
+    from airsql.planner.alloydb_fdw import (  # noqa: PLC0415
+        plan_alloydb_fdw_source,
+    )
+
+    src_dialect = _engine_to_dialect(src_caps.engine_kind)
+    source_schema = _lookup_source_schema(
+        binding_name,
+        source_table,
+        request.schemas,
+        src_dialect=src_dialect,
+    )
+    fdw_stats = _fdw_source_stats_dict(
+        binding_name,
+        source_table,
+        request,
+        optimization,
+        src_dialect=src_dialect,
+    )
+    opt_plans = optimization.sources if optimization is not None else ()
+    return plan_alloydb_fdw_source(
+        binding_name=binding_name,
+        source_table=source_table,
+        source_caps=src_caps,
+        target_caps=execution_caps,
+        mapping=mapping,
+        foreign_table=request.alloydb_foreign_tables.get(binding_name),
+        policy=policy,
+        source_schema=source_schema,
+        optimization_plans=opt_plans,
+        source_stats=fdw_stats,
+    )
+
+
+def _apply_fdw_plan(
+    common: Mapping[str, Any],
+    candidate: CandidateEvaluation | None,
+    route: TransferRouteKind | None,
+    *,
+    mapping: FederationMapping | None,
+    fdw_plan: AlloyDBFDWPlan,
+    require_federated_route: bool = True,
+) -> SourceBindingPlan | None:
+    if not fdw_plan.is_allowed:
+        fdw_reasons: list[str] = []
+        for rejection in fdw_plan.rejections:
+            suffix = (
+                f' (remediation: {rejection.remediation})'
+                if rejection.remediation
+                else ''
+            )
+            fdw_reasons.append(f'{rejection.code.value}: {rejection.message}{suffix}')
+        if not fdw_reasons:
+            fdw_reasons.append('AlloyDB FDW federation plan rejected')
+        fdw_reasons.append(_FEDERATION_STAGING_GUIDANCE)
+        return SourceBindingPlan(
+            **common,
+            placement=PlacementKind.REJECTED,
+            selected_route=None,
+            movement_required=False,
+            federation_mappings=(mapping,) if mapping is not None else (),
+            fdw_plan=fdw_plan,
+            reasons=tuple(fdw_reasons),
+        )
+    if not require_federated_route or (
+        route is TransferRouteKind.FEDERATED_QUERY and candidate is not None
+    ):
+        mappings = (
+            candidate.federation_mappings
+            if candidate is not None and candidate.federation_mappings
+            else ((mapping,) if mapping is not None else ())
+        )
+        return SourceBindingPlan(
+            **common,
+            placement=PlacementKind.FEDERATED_READ,
+            selected_route=TransferRouteKind.FEDERATED_QUERY,
+            movement_required=False,
+            federation_mappings=mappings,
+            fdw_plan=fdw_plan,
+            reasons=(
+                'Cross-engine read satisfied via approved AlloyDB FDW plan '
+                '(no physical staging/copy)',
+            ),
+        )
+    return None
+
+
+def _evaluate_fdw_source_placement(
+    common: Mapping[str, Any],
+    *,
+    source_table: Table,
+    src_caps: EffectiveCapabilities,
+    execution_caps: EffectiveCapabilities,
+    foreign_table: ForeignTableMetadata,
+    policy: PlannerPolicy,
+    request: CrossEnginePlanRequest,
+    optimization: QueryOptimizationPlan | None,
+) -> tuple[SourceBindingPlan, bool]:
+    fdw_mapping = _pick_fdw_mapping_for_foreign_table(
+        foreign_table,
+        src_caps=src_caps,
+        execution_caps=execution_caps,
+        request=request,
+    )
+    fdw_plan = _evaluate_fdw_plan(
+        binding_name=str(common['binding_name']),
+        source_table=source_table,
+        src_caps=src_caps,
+        execution_caps=execution_caps,
+        mapping=fdw_mapping,
+        policy=policy,
+        request=request,
+        optimization=optimization,
+    )
+    resolved = _apply_fdw_plan(
+        common,
+        None,
+        None,
+        mapping=fdw_mapping,
+        fdw_plan=fdw_plan,
+        require_federated_route=False,
+    )
+    assert resolved is not None  # noqa: S101
+    remote_facts = (
+        src_caps.remote_facts_resolved or execution_caps.remote_facts_resolved
+    )
+    return resolved, remote_facts
+
+
+def _select_fdw_mapping(
+    candidate: CandidateEvaluation | None,
+    route: TransferRouteKind | None,
+    *,
+    src_caps: EffectiveCapabilities,
+    execution_caps: EffectiveCapabilities,
+    policy: PlannerPolicy,
+    request: CrossEnginePlanRequest,
+) -> FederationMapping | None:
+    if route is TransferRouteKind.FEDERATED_QUERY and candidate is not None:
+        fdw_candidates = tuple(
+            mapping
+            for mapping in candidate.federation_mappings
+            if mapping.mechanism in _FDW_MECHANISMS
+        )
+        if fdw_candidates:
+            return fdw_candidates[0]
+    if not policy.allow_federation:
+        return None
+    explicit_fdw = _matching_fdw_mappings(src_caps, execution_caps, request)
+    if not explicit_fdw:
+        return None
+    approved = tuple(mapping for mapping in explicit_fdw if mapping.approved)
+    return approved[0] if approved else explicit_fdw[0]
+
+
+def _try_federation_source_plan(
     common: Mapping[str, Any],
     decision: ExecutionPlanDecision,
     *,
@@ -1662,9 +2060,9 @@ def _source_plan_from_decision(
     execution_caps: EffectiveCapabilities,
     policy: PlannerPolicy,
     request: CrossEnginePlanRequest,
-    optimization: QueryOptimizationPlan | None = None,
-) -> SourceBindingPlan:
-    candidate: CandidateEvaluation | None = decision.selected_candidate
+    optimization: QueryOptimizationPlan | None,
+) -> SourceBindingPlan | None:
+    candidate = decision.selected_candidate
     route = decision.selected_route
     selected_bq_mapping = _select_bq_federation_mapping(
         candidate,
@@ -1685,15 +2083,67 @@ def _source_plan_from_decision(
             request=request,
             optimization=optimization,
         )
-        resolved = _apply_bq_federation_plan(
+        return _apply_bq_federation_plan(
             common,
             candidate,
             route,
             mapping=selected_bq_mapping,
             fed_plan=fed_plan,
         )
-        if resolved is not None:
-            return resolved
+    selected_fdw_mapping = _select_fdw_mapping(
+        candidate,
+        route,
+        src_caps=src_caps,
+        execution_caps=execution_caps,
+        policy=policy,
+        request=request,
+    )
+    if selected_fdw_mapping is not None:
+        fdw_plan = _evaluate_fdw_plan(
+            binding_name=str(common['binding_name']),
+            source_table=source_table,
+            src_caps=src_caps,
+            execution_caps=execution_caps,
+            mapping=selected_fdw_mapping,
+            policy=policy,
+            request=request,
+            optimization=optimization,
+        )
+        return _apply_fdw_plan(
+            common,
+            candidate,
+            route,
+            mapping=selected_fdw_mapping,
+            fdw_plan=fdw_plan,
+        )
+    return None
+
+
+def _source_plan_from_decision(
+    common: Mapping[str, Any],
+    decision: ExecutionPlanDecision,
+    *,
+    source_table: Table,
+    src_caps: EffectiveCapabilities,
+    execution_caps: EffectiveCapabilities,
+    policy: PlannerPolicy,
+    request: CrossEnginePlanRequest,
+    optimization: QueryOptimizationPlan | None = None,
+) -> SourceBindingPlan:
+    candidate: CandidateEvaluation | None = decision.selected_candidate
+    route = decision.selected_route
+    federated = _try_federation_source_plan(
+        common,
+        decision,
+        source_table=source_table,
+        src_caps=src_caps,
+        execution_caps=execution_caps,
+        policy=policy,
+        request=request,
+        optimization=optimization,
+    )
+    if federated is not None:
+        return federated
     if candidate is None or route is None:
         return SourceBindingPlan(
             **common,
@@ -1769,6 +2219,34 @@ def _evaluate_destination_placement(
     mode_kind = (
         write_mode_kind(request.write_mode) if request.write_mode is not None else None
     )
+    ext_target_plan: ExternalTablePlan | None = None
+    if request.destination_external_table is not None:
+        from airsql.planner.external_tables import (  # noqa: PLC0415
+            validate_bigquery_external_target,
+        )
+
+        ext_target_plan = validate_bigquery_external_target(
+            request.destination_external_table, mode_kind
+        )
+        if not ext_target_plan.is_allowed:
+            ext_reasons = tuple(
+                f'{r.code.value}: {r.message}'
+                + (f' (remediation: {r.remediation})' if r.remediation else '')
+                for r in ext_target_plan.rejections
+            ) or ('BigQuery external/BigLake destination target rejected',)
+            return (
+                DestinationWritePlan(
+                    table_name=destination.table_name,
+                    conn_id=destination.conn_id,
+                    engine=dst_caps.engine_kind,
+                    write_mode=mode_kind,
+                    placement=PlacementKind.REJECTED,
+                    movement_required=False,
+                    external_table_plan=ext_target_plan,
+                    reasons=ext_reasons,
+                ),
+                dst_caps.remote_facts_resolved,
+            )
     decision = evaluate_execution_plan(
         ExecutionRequest(
             sources=(execution_caps,),
@@ -1789,6 +2267,7 @@ def _evaluate_destination_placement(
         decision=decision,
         policy=policy,
         request=request,
+        external_table_plan=ext_target_plan,
     )
     return plan, decision.remote_facts_used
 
@@ -1802,6 +2281,7 @@ def _destination_plan_from_decision(
     decision: ExecutionPlanDecision,
     policy: PlannerPolicy,
     request: CrossEnginePlanRequest,
+    external_table_plan: ExternalTablePlan | None = None,
 ) -> DestinationWritePlan:
     candidate = decision.selected_candidate
     route = decision.selected_route
@@ -1813,6 +2293,7 @@ def _destination_plan_from_decision(
             write_mode=mode_kind,
             placement=PlacementKind.REJECTED,
             movement_required=False,
+            external_table_plan=external_table_plan,
             reasons=_rejection_messages(decision),
         )
     if route is TransferRouteKind.SAME_ENGINE_SQL:
@@ -1825,6 +2306,7 @@ def _destination_plan_from_decision(
             selected_route=route,
             selected_strategy=ExecutionStrategyKind.SAME_CONNECTION_SQL,
             movement_required=False,
+            external_table_plan=external_table_plan,
             reasons=(f'Colocated with execution engine ({execution_caps.conn_id})',),
         )
     if route is TransferRouteKind.BOUNDED_LOCAL_FALLBACK and not _bounded_local_allowed(
@@ -1837,6 +2319,7 @@ def _destination_plan_from_decision(
             write_mode=mode_kind,
             placement=PlacementKind.REJECTED,
             movement_required=False,
+            external_table_plan=external_table_plan,
             reasons=('Bounded local fallback is disabled or unbounded by policy',),
         )
     strategy, staging_route, strat_notes = _try_transfer_strategy(
@@ -1856,6 +2339,7 @@ def _destination_plan_from_decision(
         selected_strategy=strategy,
         movement_required=True,
         staging_route=staging_route or candidate.staging_route,
+        external_table_plan=external_table_plan,
         reasons=(f'Destination written via {route.value}', *strat_notes),
     )
 
@@ -1924,8 +2408,20 @@ def _build_dependencies(
                 and src.federation_plan.connection is not None
             ):
                 fed_ids.append(src.federation_plan.connection.resource_name)
+            elif src.fdw_plan is not None:
+                if src.fdw_plan.foreign_table is not None:
+                    fed_ids.append(src.fdw_plan.foreign_table.server_name)
+                elif src.fdw_plan.extension:
+                    fed_ids.append(src.fdw_plan.extension)
+                fed_ids.extend(m.federation_conn_id for m in src.federation_mappings)
             else:
                 fed_ids.extend(m.federation_conn_id for m in src.federation_mappings)
+        if (
+            src.used
+            and src.external_table_plan is not None
+            and src.external_table_plan.connection is not None
+        ):
+            fed_ids.append(src.external_table_plan.connection.resource_name)
     if destination is not None and destination.staging_route is not None:
         buckets.append(
             f'{destination.staging_route.scheme}://{destination.staging_route.bucket}'
@@ -2002,6 +2498,29 @@ class _FingerprintContext:
     policy: PlannerPolicy
     dialect_guard: DialectGuardResult
     request: CrossEnginePlanRequest
+
+
+def _external_plan_fingerprint_entry(
+    binding_name: str,
+    ext: ExternalTablePlan,
+) -> dict[str, Any]:
+    return {
+        'binding_name': binding_name,
+        'is_allowed': ext.is_allowed,
+        'kind': ext.spec.kind.value,
+        'relation_kind': ext.relation_kind.value,
+        'uris': list(ext.spec.uris),
+        'source_format': str(ext.spec.source_format),
+        'connection': (
+            ext.connection.resource_name if ext.connection is not None else None
+        ),
+        'is_temporary': ext.is_temporary,
+        'temp_table_name': ext.temp_table_name,
+        'create_sql': ext.create_sql,
+        'hive_pruning': (
+            ext.hive_pruning.to_dict() if ext.hive_pruning is not None else None
+        ),
+    }
 
 
 def _compute_fingerprint(ctx: _FingerprintContext) -> ExecutionPlanFingerprint:
@@ -2100,6 +2619,37 @@ def _compute_fingerprint(ctx: _FingerprintContext) -> ExecutionPlanFingerprint:
     }
     if federation_plans_payload:
         artifacts_payload['federation_plans'] = federation_plans_payload
+    fdw_plans_payload = [
+        {
+            'binding_name': src.binding_name,
+            'is_allowed': src.fdw_plan.is_allowed,
+            'extension': src.fdw_plan.extension,
+            'server_name': (
+                src.fdw_plan.foreign_table.server_name
+                if src.fdw_plan.foreign_table is not None
+                else None
+            ),
+            'foreign_table_ref_sql': src.fdw_plan.foreign_table_ref_sql,
+        }
+        for src in ctx.source_bindings
+        if src.fdw_plan is not None
+    ]
+    if fdw_plans_payload:
+        artifacts_payload['fdw_plans'] = fdw_plans_payload
+    external_table_plans_payload = [
+        _external_plan_fingerprint_entry(src.binding_name, src.external_table_plan)
+        for src in ctx.source_bindings
+        if src.external_table_plan is not None
+    ]
+    if ctx.destination is not None and ctx.destination.external_table_plan is not None:
+        external_table_plans_payload.append(
+            _external_plan_fingerprint_entry(
+                f'destination:{ctx.destination.table_name}',
+                ctx.destination.external_table_plan,
+            )
+        )
+    if external_table_plans_payload:
+        artifacts_payload['external_table_plans'] = external_table_plans_payload
     mode_value = (
         write_mode_kind(ctx.request.write_mode)
         if ctx.request.write_mode is not None
@@ -2208,6 +2758,169 @@ def _apply_external_query_rewrites(
             ]),
         )
     return rewritten, is_allowed, reasons
+
+
+def _apply_temp_external_rewrites(
+    executable_sql: str | None,
+    source_bindings: tuple[SourceBindingPlan, ...],
+    *,
+    sources: Mapping[str, Table],
+    execution_dialect: AnalysisDialect,
+    is_allowed: bool,
+    reasons: tuple[str, ...],
+) -> tuple[str | None, bool, tuple[str, ...]]:
+    if not is_allowed or executable_sql is None:
+        return executable_sql, is_allowed, reasons
+    replacements: list[tuple[str | TableIdentifier | Table, TableIdentifier]] = []
+    for src in source_bindings:
+        ext = src.external_table_plan
+        if (
+            not src.used
+            or src.placement is not PlacementKind.IN_PLACE
+            or ext is None
+            or not ext.is_temporary
+            or not ext.temp_table_name
+        ):
+            continue
+        target_id = TableIdentifier.parse(
+            ext.temp_table_name, dialect=execution_dialect
+        )
+        replacements.append((src.binding_name, target_id))
+        src_table = sources.get(src.binding_name)
+        if src_table is not None:
+            phys_id = _safe_table_identifier(
+                src_table,
+                table_dialect=src.dialect,
+                query_dialect=execution_dialect,
+            )
+            if phys_id is not None and phys_id.normalized_key(
+                execution_dialect
+            ) != target_id.normalized_key(execution_dialect):
+                replacements.append((phys_id, target_id))
+    if not replacements:
+        return executable_sql, is_allowed, reasons
+    from airsql.analysis import rewrite_sql_tables  # noqa: PLC0415
+
+    try:
+        result = rewrite_sql_tables(
+            executable_sql,
+            replacements,
+            dialect=execution_dialect,
+            preserve_implicit_alias=True,
+        )
+    except SQLAnalysisError as exc:
+        return (
+            executable_sql,
+            False,
+            _dedupe_strings([
+                *reasons,
+                redact_secrets(f'BigQuery TEMP EXTERNAL TABLE rewrite failed: {exc}'),
+            ]),
+        )
+    return result.rewritten_sql, is_allowed, reasons
+
+
+def _apply_fdw_table_rewrites(
+    executable_sql: str | None,
+    source_bindings: tuple[SourceBindingPlan, ...],
+    *,
+    sources: Mapping[str, Table],
+    execution_dialect: AnalysisDialect,
+    is_allowed: bool,
+    reasons: tuple[str, ...],
+) -> tuple[str | None, bool, tuple[str, ...]]:
+    if not is_allowed or executable_sql is None:
+        return executable_sql, is_allowed, reasons
+    used_fdw_bindings = [
+        src
+        for src in source_bindings
+        if src.used
+        and src.placement is PlacementKind.FEDERATED_READ
+        and src.fdw_plan is not None
+    ]
+    fdw_plans: dict[str, AlloyDBFDWPlan] = {}
+    for src in used_fdw_bindings:
+        fdw_plan = src.fdw_plan
+        if fdw_plan is None:
+            continue
+        if fdw_plan.foreign_table_ref_sql is None:
+            return (
+                None,
+                False,
+                _dedupe_strings([
+                    *reasons,
+                    redact_secrets(
+                        f'AlloyDB FDW rewrite failed for {src.binding_name!r}: '
+                        'foreign_table_ref_sql is missing '
+                        '(declare ForeignTableMetadata in alloydb_foreign_tables)'
+                    ),
+                ]),
+            )
+        fdw_plans[src.binding_name] = fdw_plan
+    if not fdw_plans:
+        return executable_sql, is_allowed, reasons
+    from airsql.planner.alloydb_fdw import (  # noqa: PLC0415
+        AlloyDBFDWPlanError,
+        rewrite_sql_with_fdw_tables,
+    )
+
+    try:
+        rewritten = rewrite_sql_with_fdw_tables(
+            executable_sql,
+            fdw_plans,
+            sources=sources,
+            execution_dialect=execution_dialect,
+        )
+    except (SQLAnalysisError, AlloyDBFDWPlanError, ValueError) as exc:
+        return (
+            None,
+            False,
+            _dedupe_strings([
+                *reasons,
+                redact_secrets(f'AlloyDB FDW rewrite failed: {exc}'),
+            ]),
+        )
+    return rewritten, is_allowed, reasons
+
+
+def _collect_source_plan_warnings(
+    plan_item: SourceBindingPlan,
+    target: list[str],
+) -> None:
+    if plan_item.federation_plan is not None and plan_item.federation_plan.warnings:
+        target.extend(plan_item.federation_plan.warnings)
+    if plan_item.fdw_plan is not None and plan_item.fdw_plan.warnings:
+        target.extend(plan_item.fdw_plan.warnings)
+    if (
+        plan_item.external_table_plan is not None
+        and plan_item.external_table_plan.warnings
+    ):
+        target.extend(plan_item.external_table_plan.warnings)
+
+
+def _apply_all_query_rewrites(
+    executable_sql: str | None,
+    source_bindings: tuple[SourceBindingPlan, ...],
+    *,
+    sources: Mapping[str, Table],
+    execution_dialect: AnalysisDialect,
+    is_allowed: bool,
+    reasons: tuple[str, ...],
+) -> tuple[str | None, bool, tuple[str, ...]]:
+    for rewriter in (
+        _apply_external_query_rewrites,
+        _apply_temp_external_rewrites,
+        _apply_fdw_table_rewrites,
+    ):
+        executable_sql, is_allowed, reasons = rewriter(
+            executable_sql,
+            source_bindings,
+            sources=sources,
+            execution_dialect=execution_dialect,
+            is_allowed=is_allowed,
+            reasons=reasons,
+        )
+    return executable_sql, is_allowed, reasons
 
 
 def plan_cross_engine_sql(request: CrossEnginePlanRequest) -> SQLExecutionPlan:
@@ -2323,8 +3036,7 @@ def plan_cross_engine_sql(request: CrossEnginePlanRequest) -> SQLExecutionPlan:
             optimization=optimization,
         )
         source_plans.append(plan_item)
-        if plan_item.federation_plan is not None and plan_item.federation_plan.warnings:
-            opt_warnings.extend(plan_item.federation_plan.warnings)
+        _collect_source_plan_warnings(plan_item, opt_warnings)
         remote_facts_used = remote_facts_used or item_remote
     destination_plan, dst_remote = _evaluate_destination_placement(
         request.destination,
@@ -2332,6 +3044,12 @@ def plan_cross_engine_sql(request: CrossEnginePlanRequest) -> SQLExecutionPlan:
         policy=policy,
         request=request,
     )
+    if (
+        destination_plan is not None
+        and destination_plan.external_table_plan is not None
+        and destination_plan.external_table_plan.warnings
+    ):
+        opt_warnings.extend(destination_plan.external_table_plan.warnings)
     remote_facts_used = remote_facts_used or dst_remote
     source_bindings = tuple(source_plans)
     executable_sql = (
@@ -2346,7 +3064,7 @@ def plan_cross_engine_sql(request: CrossEnginePlanRequest) -> SQLExecutionPlan:
             or destination_plan.placement is not PlacementKind.REJECTED
         )
     )
-    executable_sql, is_allowed, reasons = _apply_external_query_rewrites(
+    executable_sql, is_allowed, reasons = _apply_all_query_rewrites(
         executable_sql,
         source_bindings,
         sources=request.sources,

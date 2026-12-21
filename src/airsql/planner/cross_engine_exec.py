@@ -75,6 +75,8 @@ from airsql.table import Table
 if TYPE_CHECKING:
     from airsql._recovery import RecoveryPhase
     from airsql.analysis.types import SchemaCatalogInput
+    from airsql.planner.alloydb_fdw import ForeignTableMetadata
+    from airsql.planner.external_tables import ExternalTableSpec
     from airsql.planner.policies import PlannerPolicy
     from airsql.planner.pushdown import SourceOptimizationPlan, TableStatistics
     from airsql.schema import SchemaContract
@@ -291,6 +293,7 @@ class ActiveStagingRegistry:
         self._lock = threading.Lock()
         self._tables: list[tuple[Any, Table]] = []
         self._uris: list[tuple[str, str | None]] = []
+        self._temp_externals: list[tuple[Any, str, str | None, str | None]] = []
 
     def register_table(self, backend: Any, table: Table) -> None:  # noqa: ANN401
         """Register a staging table for cleanup."""
@@ -302,13 +305,27 @@ class ActiveStagingRegistry:
         with self._lock:
             self._uris.append((uri, conn_id))
 
+    def register_temp_external(
+        self,
+        backend: Any,  # noqa: ANN401
+        table_name: str,
+        *,
+        location: str | None = None,
+        project: str | None = None,
+    ) -> None:
+        """Register a temporary external table for idempotent cleanup."""
+        with self._lock:
+            self._temp_externals.append((backend, table_name, location, project))
+
     def cleanup_all(self, log: object = None) -> tuple[str, ...]:
         """Drop all registered staging tables and delete registered URIs once."""
         with self._lock:
             tables = self._tables
             uris = self._uris
+            temp_externals = self._temp_externals
             self._tables = []
             self._uris = []
+            self._temp_externals = []
         cleaned: list[str] = []
         for backend, table in tables:
             try:
@@ -331,6 +348,27 @@ class ActiveStagingRegistry:
                         log,
                         f'Failed to delete staging URI {uri}: {exc}',
                     )
+        for backend, table_name, location, project in temp_externals:
+            try:
+                drop_method = getattr(backend, 'drop_external_table', None)
+                if callable(drop_method):
+                    drop_method(table_name, location=location, project=project)
+                else:
+                    from airsql.planner.external_tables import (  # noqa: PLC0415
+                        build_drop_temp_external_table_sql,
+                    )
+
+                    backend.execute_ddl(
+                        build_drop_temp_external_table_sql(table_name),
+                        location=location,
+                        project=project,
+                    )
+                cleaned.append(redact_secrets(table_name))
+            except Exception as exc:  # noqa: BLE001
+                _log_warning(
+                    log,
+                    f'Failed to drop temporary external table {table_name}: {exc}',
+                )
         return tuple(cleaned)
 
 
@@ -1017,6 +1055,11 @@ def _build_table_replacements(
                 )
             continue
         if binding.placement is PlacementKind.IN_PLACE:
+            if (
+                binding.external_table_plan is not None
+                and binding.external_table_plan.is_temporary
+            ):
+                continue
             src_table = sources.get(binding.binding_name)
             if src_table is None:
                 continue
@@ -1209,15 +1252,43 @@ def _is_schema_known(
     return False
 
 
+def _merge_discovered_schemas(
+    source_schemas: SchemaCatalogInput | None,
+    discovered: Mapping[str | TableIdentifier, Any],
+) -> SchemaCatalogInput | None:
+    if not discovered:
+        return source_schemas
+    if source_schemas is None:
+        return dict(discovered)
+    if isinstance(source_schemas, Mapping):
+        merged: dict[str | TableIdentifier, Any] = dict(source_schemas)
+        merged.update(discovered)
+        return merged
+    merged_seq: dict[str | TableIdentifier, Any] = {
+        key.table_name if isinstance(key, Table) else key: cols
+        for key, cols in source_schemas
+    }
+    merged_seq.update(discovered)
+    return merged_seq
+
+
 def _introspect_missing_schemas(
     sources: Mapping[str, Table],
     source_schemas: SchemaCatalogInput | None,
     get_backend: Callable[[str], Any],
     log: object,
+    *,
+    external_tables: Mapping[str, ExternalTableSpec] | None = None,
 ) -> SchemaCatalogInput | None:
     raw_keys, norm_keys = _collect_known_schema_keys(source_schemas)
     discovered: dict[str | TableIdentifier, Any] = {}
     for binding_name, table in sources.items():
+        if (
+            external_tables is not None
+            and binding_name in external_tables
+            and external_tables[binding_name].temporary
+        ):
+            continue
         if _is_schema_known(binding_name, table, raw_keys, norm_keys):
             continue
         try:
@@ -1231,22 +1302,7 @@ def _introspect_missing_schemas(
             continue
         if isinstance(schema_map, Mapping) and schema_map:
             discovered[binding_name] = dict(schema_map)
-    if not discovered:
-        return source_schemas
-    if source_schemas is None:
-        return discovered
-    if isinstance(source_schemas, Mapping):
-        merged: dict[str | TableIdentifier, Any] = dict(source_schemas)
-        merged.update(discovered)
-        return merged
-    merged_seq: dict[str | TableIdentifier, Any] = {}
-    for key, cols in source_schemas:
-        if isinstance(key, Table):
-            merged_seq[key.table_name] = cols
-        else:
-            merged_seq[key] = cols
-    merged_seq.update(discovered)
-    return merged_seq
+    return _merge_discovered_schemas(source_schemas, discovered)
 
 
 def _resolve_source_dialect(
@@ -1870,6 +1926,43 @@ def _stage_and_publish(
         task_id=req.task_id,
     )
     all_source_tables = tuple(req.sources.values())
+    for binding in req.plan.source_bindings:
+        ext_plan = binding.external_table_plan
+        if (
+            not binding.used
+            or binding.placement is not PlacementKind.IN_PLACE
+            or ext_plan is None
+            or not ext_plan.is_temporary
+            or not ext_plan.create_sql
+            or not ext_plan.temp_table_name
+        ):
+            continue
+        temp_name = ext_plan.temp_table_name
+        src_table = req.sources.get(binding.binding_name)
+        loc = ext_plan.spec.location or (
+            req.destination.location if req.destination is not None else None
+        )
+        proj = (
+            req.destination.project
+            if req.destination is not None and req.destination.project is not None
+            else (src_table.project if src_table is not None else None)
+        )
+        req.registry.register_temp_external(
+            exec_backend,
+            temp_name,
+            location=loc,
+            project=proj,
+        )
+        _log_info(
+            req.publish_options.log,
+            f'Creating temporary external table {temp_name!r} '
+            f'for source {binding.binding_name!r}',
+        )
+        exec_backend.execute_ddl(
+            ext_plan.create_sql,
+            location=loc,
+            project=proj,
+        )
     staged_specs: list[StagedSourceSpec] = []
     for binding in to_stage:
         source_table = req.sources[binding.binding_name]
@@ -2024,6 +2117,7 @@ def _resolve_planning_inputs(
     execution_engine: str | ConnectorCapabilities | Table,
     endpoint_capabilities: Mapping[str, ConnectorCapabilities] | None,
     source_schemas: SchemaCatalogInput | None,
+    external_tables: Mapping[str, ExternalTableSpec] | None = None,
     get_backend: Callable[[str], Any],
     log: object,
 ) -> tuple[dict[str, ConnectorCapabilities], SchemaCatalogInput | None]:
@@ -2031,7 +2125,11 @@ def _resolve_planning_inputs(
         sources, destination, execution_engine, endpoint_capabilities, get_backend
     )
     resolved_schemas = _introspect_missing_schemas(
-        sources, source_schemas, get_backend, log
+        sources,
+        source_schemas,
+        get_backend,
+        log,
+        external_tables=external_tables,
     )
     return enriched_caps, resolved_schemas
 
@@ -2053,6 +2151,9 @@ def execute_cross_engine_materialization(  # noqa: PLR0913
     staging_routes: Sequence[StagingRoute] = (),
     staging_prefix: str | None = None,
     federation_mappings: Sequence[FederationMapping] = (),
+    external_tables: Mapping[str, ExternalTableSpec] | None = None,
+    destination_external_table: ExternalTableSpec | None = None,
+    alloydb_foreign_tables: Mapping[str, ForeignTableMetadata] | None = None,
     batch_size: int = 50_000,
     timestamp_column: str | None = None,
     schema_contract: SchemaContract | None = None,
@@ -2084,6 +2185,12 @@ def execute_cross_engine_materialization(  # noqa: PLR0913
         staging_routes: Optional object-storage staging routes.
         staging_prefix: Optional object-storage key prefix for staged Parquet.
         federation_mappings: Optional approved federation mappings.
+        external_tables: Optional mapping of binding names to BigQuery external
+            or BigLake table specifications.
+        destination_external_table: Optional destination BigQuery external or
+            BigLake table specification.
+        alloydb_foreign_tables: Optional mapping of binding names to AlloyDB
+            foreign table metadata.
         batch_size: Streaming batch size (positive integer).
         timestamp_column: Optional timestamp column for destination publication.
         schema_contract: Optional schema contract for destination publication.
@@ -2130,6 +2237,7 @@ def execute_cross_engine_materialization(  # noqa: PLR0913
             execution_engine=execution_engine,
             endpoint_capabilities=endpoint_capabilities,
             source_schemas=source_schemas,
+            external_tables=external_tables,
             get_backend=get_backend,
             log=active_log,
         )
@@ -2149,6 +2257,11 @@ def execute_cross_engine_materialization(  # noqa: PLR0913
             endpoint_capabilities=enriched_caps,
             staging_routes=tuple(staging_routes),
             federation_mappings=tuple(federation_mappings),
+            external_tables=dict(external_tables) if external_tables else {},
+            destination_external_table=destination_external_table,
+            alloydb_foreign_tables=(
+                dict(alloydb_foreign_tables) if alloydb_foreign_tables else {}
+            ),
             dry_run=dry_run,
         )
     ).require_allowed()

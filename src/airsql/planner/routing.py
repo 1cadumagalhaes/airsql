@@ -70,6 +70,7 @@ class ExecutionStrategyKind(StrEnum):
     BQ_TO_PG_GCS_STAGING = 'bq_to_pg_gcs_staging'
     PG_TO_BQ_GCS_STAGING = 'pg_to_bq_gcs_staging'
     OBJECT_STORAGE_STAGED = 'object_storage_staged'
+    ALLOYDB_SYNC = 'alloydb_sync'
     BOUNDED_GENERIC = 'bounded_generic'
 
 
@@ -83,6 +84,7 @@ _ROUTE_STRATEGIES: dict[TransferRouteKind, tuple[ExecutionStrategyKind, ...]] = 
         ExecutionStrategyKind.PG_TO_BQ_GCS_STAGING,
         ExecutionStrategyKind.OBJECT_STORAGE_STAGED,
     ),
+    TransferRouteKind.ALLOYDB_SYNC: (ExecutionStrategyKind.ALLOYDB_SYNC,),
     TransferRouteKind.BOUNDED_LOCAL_FALLBACK: (ExecutionStrategyKind.BOUNDED_GENERIC,),
 }
 
@@ -691,6 +693,12 @@ def _bq_to_pg_gcs_staging_eval(
             'BigQuery-to-Postgres GCS staging requires BigQuery source and '
             'PostgreSQL or AlloyDB destination'
         )
+    export_res = request.source.resolve_relation_operation('export_job')
+    if export_res.state.is_unsupported:
+        reasons.append(
+            'BigQuery export jobs are unsupported on read-only external/BigLake '
+            'tables; read via SQL query or materialize from a managed table'
+        )
     staging_route, staging_reasons = _resolve_staging_route(
         ctx.execution_request,
         ctx.policy,
@@ -863,12 +871,54 @@ def _bounded_generic_eval(ctx: _RouteContext) -> StrategyCandidateEvaluation:
     )
 
 
+def _alloydb_sync_eval(ctx: _RouteContext) -> StrategyCandidateEvaluation:
+    from airsql.planner.alloydb_fdw import (  # noqa: PLC0415
+        evaluate_alloydb_sync_strategy,
+    )
+
+    request = ctx.request
+    route = TransferRouteKind.ALLOYDB_SYNC
+    strategy = ExecutionStrategyKind.ALLOYDB_SYNC
+    cap_eval = _route_evaluation(ctx.capability_decision, route)
+    sync_eval = evaluate_alloydb_sync_strategy(
+        source_caps=request.source,
+        target_caps=request.destination,
+        write_mode=request.write_mode,
+        policy=ctx.policy,
+        require_reader_safe_replace=(
+            request.mode_kind is WriteModeKind.READER_SAFE_REPLACE
+        ),
+    )
+    reasons: list[str] = []
+    if cap_eval is None or not cap_eval.eligible:
+        reasons.extend(_capability_reasons(cap_eval))
+    reasons.extend(f'{rej.code.value}: {rej.message}' for rej in sync_eval.rejections)
+    reasons.extend(
+        _feature_reasons(
+            request,
+            reject_query_params=True,
+            reject_timestamp_column=True,
+            reject_session_temp_target=True,
+            reject_deferrable=True,
+            reject_schema_contract=True,
+        )
+    )
+    deduped = tuple(dict.fromkeys(reasons))
+    return StrategyCandidateEvaluation(
+        strategy=strategy,
+        route=route,
+        eligible=not deduped,
+        reasons=deduped,
+    )
+
+
 _STRATEGY_EVALUATORS = {
     ExecutionStrategyKind.SAME_CONNECTION_SQL: _same_connection_eval,
     ExecutionStrategyKind.BQ_TO_PG_DIRECT_ARROW: _bq_to_pg_direct_arrow_eval,
     ExecutionStrategyKind.BQ_TO_PG_GCS_STAGING: _bq_to_pg_gcs_staging_eval,
     ExecutionStrategyKind.PG_TO_BQ_GCS_STAGING: _pg_to_bq_gcs_staging_eval,
     ExecutionStrategyKind.OBJECT_STORAGE_STAGED: _object_storage_staged_eval,
+    ExecutionStrategyKind.ALLOYDB_SYNC: _alloydb_sync_eval,
     ExecutionStrategyKind.BOUNDED_GENERIC: _bounded_generic_eval,
 }
 
@@ -982,24 +1032,36 @@ def plan_transfer_execution(
 ) -> TransferRoutingDecision:
     """Evaluate all configured strategies in policy order without side effects."""
     active_policy = policy or PlannerPolicy()
+    effective_policy = (
+        replace(
+            active_policy,
+            preferred_routes=(
+                *active_policy.preferred_routes,
+                TransferRouteKind.ALLOYDB_SYNC,
+            ),
+        )
+        if active_policy.allow_alloydb_sync
+        and TransferRouteKind.ALLOYDB_SYNC not in active_policy.preferred_routes
+        else active_policy
+    )
     mode_kind = request.mode_kind
     exec_request = _build_execution_request(request, mode_kind)
     # plan_decision keeps request.dry_run while capability_decision validates
     # non-dry-run eligibility, so dry_run=True fails closed on missing
     # staging/unsupported modes while will_move_data stays False.
-    plan_decision = evaluate_execution_plan(exec_request, active_policy)
-    capability_request = _capability_request(request, exec_request, active_policy)
+    plan_decision = evaluate_execution_plan(exec_request, effective_policy)
+    capability_request = _capability_request(request, exec_request, effective_policy)
     capability_decision = (
         plan_decision
         if capability_request is exec_request
-        else evaluate_execution_plan(capability_request, active_policy)
+        else evaluate_execution_plan(capability_request, effective_policy)
     )
     checker = module_checker or _module_available
     readiness = _direct_arrow_readiness(request, module_checker)
     ctx = _RouteContext(
         request=request,
         execution_request=capability_request,
-        policy=active_policy,
+        policy=effective_policy,
         plan_decision=plan_decision,
         capability_decision=capability_decision,
         module_checker=checker,
@@ -1007,7 +1069,7 @@ def plan_transfer_execution(
     )
     evaluations = tuple(
         _STRATEGY_EVALUATORS[strategy](ctx)
-        for strategy in _ordered_strategy_candidates(active_policy.preferred_routes)
+        for strategy in _ordered_strategy_candidates(effective_policy.preferred_routes)
     )
     selected = next((item for item in evaluations if item.eligible), None)
     return _decision_from_evaluations(
