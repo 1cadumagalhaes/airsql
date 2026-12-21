@@ -20,8 +20,10 @@ from airsql._assets import (
     WriteMetrics,
     init_auto_outlets,
     publish_write_metrics,
+    render_with_partition_key_guard,
     resolve_target_assets,
     suppress_auto_outlets,
+    validate_asset_partition_key_spec,
 )
 from airsql._extras import optional_exception_types, require_module
 from airsql._lineage import (
@@ -53,6 +55,7 @@ if TYPE_CHECKING:
     from airflow.providers.google.cloud.hooks.bigquery import BigQueryHook
     from airflow.sdk import Context
 
+    from airsql._assets import AssetPartitionKeyInput
     from airsql._recovery import ExternalJobState, ReconciledJob, RecoveryPhase
 else:
     BigQueryHook: Any = None
@@ -67,6 +70,7 @@ _TF = [
     'schema_filename',
     'source_table_check_sql',
     'write_disposition',
+    'asset_partition_key',
 ]
 _HINT_KEYS = (
     'dag_id',
@@ -382,10 +386,12 @@ class PostgresToBigQueryOperator(BaseOperator):
         cancel_on_kill: bool = True,
         durable: bool = True,
         job_timeout_ms: int | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         user_supplied_outlets = 'outlets' in kwargs
         super().__init__(**kwargs)
+        validate_asset_partition_key_spec(asset_partition_key)
         self._init_deferral(
             deferrable=deferrable,
             poll_interval=poll_interval,
@@ -407,29 +413,33 @@ class PostgresToBigQueryOperator(BaseOperator):
             partition_type=pt,
             cluster_fields=cf,
         )
+        self._init_extract_options(
+            sql=sql,
+            where=where,
+            source_project_dataset_table=source_project_dataset_table,
+            export_format=fmt,
+            schema_filename=schema_filename,
+            schema_overrides=schema_overrides,
+            batch_size=bsz,
+            pandas_chunksize=pandas_chunksize,
+            shard_size_mb=shard_size_mb,
+            use_copy=use_copy,
+            use_temp_file=use_temp_file,
+            check_source_exists=check_source_exists,
+            source_table_check_sql=source_table_check_sql,
+            normalize_types=normalize_types,
+        )
         self.postgres_conn_id = postgres_conn_id
-        self.sql = sql
-        self.where = where
-        self.source_project_dataset_table = source_project_dataset_table
         self.destination_project_dataset_table = destination_project_dataset_table
         self.destination_table = destination_project_dataset_table
         self.gcp_conn_id = gcp_conn_id
         self.gcs_bucket = gcs_bucket
         self.gcs_temp_path = gcs_temp_path
         self._explicit_gcs_temp_path = gcs_temp_path is not None
-        self.export_format = fmt
-        self.schema_filename = schema_filename
-        self.schema_overrides: dict[str, str] = dict(schema_overrides or {})
-        self.batch_size = bsz
-        self.pandas_chunksize = pandas_chunksize
-        self.shard_size_mb = shard_size_mb
-        self.use_copy = use_copy
-        self.use_temp_file = use_temp_file
-        self.check_source_exists = check_source_exists
-        self.source_table_check_sql = source_table_check_sql
         self.write_disposition = write_disposition
         self.create_disposition = create_disposition
         self.emit_asset = emit_asset
+        self.asset_partition_key: AssetPartitionKeyInput = asset_partition_key
         self.cleanup_temp_files = cleanup_temp_files
         self.partition_by = partition_by
         self.partition_type = pt
@@ -439,11 +449,43 @@ class PostgresToBigQueryOperator(BaseOperator):
         self.location: str | None = resolved_loc
         self.create_if_empty = create_if_empty
         self._dry_run = dry_run
-        self.normalize_types = normalize_types
         self._render_hints: dict[str, Any] = {}
         self._last_schema: dict[str, str] = {}
         self.last_summary: modes.OperationSummary | None = None
         self._init_assets(emit_asset, user_supplied_outlets=user_supplied_outlets)
+
+    def _init_extract_options(
+        self,
+        *,
+        sql: str | None,
+        where: str | None,
+        source_project_dataset_table: str | None,
+        export_format: str,
+        schema_filename: str | None,
+        schema_overrides: Mapping[str, str] | None,
+        batch_size: int,
+        pandas_chunksize: int | None,
+        shard_size_mb: float | None,
+        use_copy: bool,
+        use_temp_file: bool,
+        check_source_exists: bool,
+        source_table_check_sql: str | None,
+        normalize_types: bool,
+    ) -> None:
+        self.sql = sql
+        self.where = where
+        self.source_project_dataset_table = source_project_dataset_table
+        self.export_format = export_format
+        self.schema_filename = schema_filename
+        self.schema_overrides: dict[str, str] = dict(schema_overrides or {})
+        self.batch_size = batch_size
+        self.pandas_chunksize = pandas_chunksize
+        self.shard_size_mb = shard_size_mb
+        self.use_copy = use_copy
+        self.use_temp_file = use_temp_file
+        self.check_source_exists = check_source_exists
+        self.source_table_check_sql = source_table_check_sql
+        self.normalize_types = normalize_types
 
     def _init_deferral(
         self,
@@ -516,6 +558,7 @@ class PostgresToBigQueryOperator(BaseOperator):
                 summary=summary,
                 target_assets=target_assets,
                 metrics=WriteMetrics(rows_measured=rows_measured),
+                partition_key=self.asset_partition_key,
             )
 
     def _publish_cached_outcome(
@@ -539,6 +582,7 @@ class PostgresToBigQueryOperator(BaseOperator):
                 rows_measured=False,
                 duration_measured=False,
             ),
+            partition_key=self.asset_partition_key,
         )
 
     def render_template_fields(
@@ -549,7 +593,9 @@ class PostgresToBigQueryOperator(BaseOperator):
         """Capture template context hints before rendering template fields."""
         if isinstance(context, Mapping):
             self._render_hints = {k: v for k, v in context.items() if k in _HINT_KEYS}
-        super().render_template_fields(context, jinja_env)
+        render_with_partition_key_guard(
+            self, super().render_template_fields, context, jinja_env
+        )
 
     def _openlineage_schemas(self) -> dict[str, dict[str, str]]:
         col_map = dict(self._last_schema)

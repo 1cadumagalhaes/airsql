@@ -19,11 +19,15 @@ from airflow.sdk.definitions._internal.types import SET_DURING_EXECUTION
 
 from airsql import _file_io, modes
 from airsql._assets import (
+    AssetPartitionKeyInput,
     WriteMetrics,
     init_auto_outlets,
     publish_write_metrics,
+    render_asset_partition_key,
+    render_with_partition_key_guard,
     resolve_target_assets,
     suppress_auto_outlets,
+    validate_asset_partition_key_spec,
 )
 from airsql._extras import require_module
 from airsql._lineage import (
@@ -1727,6 +1731,7 @@ class SQLToTableOperator(BaseSQLOperator):
     template_fields: Collection[str] = (
         *BaseSQLOperator.template_fields,
         'staging_path',
+        'asset_partition_key',
     )
 
     def __init__(
@@ -1751,10 +1756,12 @@ class SQLToTableOperator(BaseSQLOperator):
         schema_contract: 'SchemaContract | None' = None,
         estimated_rows: int | None = None,
         estimated_bytes: int | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         _airsql_auto_outlets: Sequence[Asset] | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         _validate_batch_size(batch_size)
+        validate_asset_partition_key_spec(asset_partition_key)
         if staging_path is not None and not _has_jinja_template(staging_path):
             parse_storage_path(staging_path)
         mode_value: modes.WriteMode = mode if mode is not None else modes.Append()
@@ -1800,6 +1807,8 @@ class SQLToTableOperator(BaseSQLOperator):
         self.schema_contract: SchemaContract | None = schema_contract
         self.estimated_rows = estimated_rows
         self.estimated_bytes = estimated_bytes
+        self.asset_partition_key: AssetPartitionKeyInput = asset_partition_key
+        self._asset_partition_key_template: AssetPartitionKeyInput = asset_partition_key
         self.last_summary: modes.OperationSummary | None = None
         self.last_routing_decision: TransferRoutingDecision | None = None
         self.definition = self._build_definition(
@@ -1834,23 +1843,30 @@ class SQLToTableOperator(BaseSQLOperator):
             summary=summary,
             target_assets=self._target_assets(),
             metrics=WriteMetrics(rows_measured=rows_measured),
+            partition_key=self.asset_partition_key,
         )
 
     def render_template_fields(
         self, context: Mapping[str, Any], jinja_env: object = None
     ) -> None:
-        """Render SQL template fields and the staging path."""
+        """Render SQL template fields, staging path, and asset partition key."""
         super().render_template_fields(context, jinja_env)
-        if self.staging_path is None:
+        raw_pk = getattr(
+            self, '_asset_partition_key_template', self.asset_partition_key
+        )
+        if self.staging_path is None and raw_pk is None:
             return
         rctx = dict(context)
         if 'params' in rctx:
             rctx['params'] = _sanitize_template_values(rctx['params'])
         rctx.update(self.template_vars)
         render_fn = _make_renderer(self, rctx, jinja_env)
-        self.staging_path = cast(
-            'StoragePathLike', _render_storage_path(self.staging_path, render_fn)
-        )
+        if self.staging_path is not None:
+            self.staging_path = cast(
+                'StoragePathLike', _render_storage_path(self.staging_path, render_fn)
+            )
+        if raw_pk is not None:
+            self.asset_partition_key = render_asset_partition_key(raw_pk, render_fn)
 
     def _staging_routes_and_prefix(
         self,
@@ -2933,7 +2949,12 @@ class SQLScalarOperator(BaseSQLOperator):
 class DataFrameToTableOperator(BaseOperator):
     """Unified operator writing a pandas DataFrame to a destination table."""
 
-    template_fields: Collection[str] = ('dataframe', 'op_args', 'op_kwargs')
+    template_fields: Collection[str] = (
+        'dataframe',
+        'op_args',
+        'op_kwargs',
+        'asset_partition_key',
+    )
 
     def __init__(
         self,
@@ -2952,11 +2973,13 @@ class DataFrameToTableOperator(BaseOperator):
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
         job_timeout_ms: int | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         _airsql_auto_outlets: Sequence[Asset] | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         if dataframe is None and dataframe_callable is None:
             raise ValueError('Either dataframe or dataframe_callable must be provided.')
+        validate_asset_partition_key_spec(asset_partition_key)
         op_kw, extra = split_operator_kwargs(kwargs)
         auto_list, user_supplied = _resolve_table_auto_outlets(
             op_kw, output_table, _airsql_auto_outlets
@@ -2976,10 +2999,23 @@ class DataFrameToTableOperator(BaseOperator):
         self.poll_interval = poll_interval
         self.cancel_on_kill = cancel_on_kill
         self.job_timeout_ms = job_timeout_ms
+        self.asset_partition_key: AssetPartitionKeyInput = asset_partition_key
+        self._asset_partition_key_template: AssetPartitionKeyInput = asset_partition_key
         self._active_bq_job: tuple[str, str | None, str | None] | None = None
         self._last_df_schema: dict[str, str] = {}
         self.last_summary: modes.OperationSummary | None = None
         self.dynamic_params = _attach_dyn(self, extra, dynamic_params)
+
+    def render_template_fields(
+        self, context: Mapping[str, Any], jinja_env: object = None
+    ) -> None:
+        """Render template fields while preserving 1-arg partition key callables."""
+        raw_pk = getattr(self, '_asset_partition_key_template', None)
+        if raw_pk is not None and not callable(raw_pk):
+            self.asset_partition_key = raw_pk
+        render_with_partition_key_guard(
+            self, super().render_template_fields, context, jinja_env
+        )
 
     def _publish_outcome(
         self,
@@ -2996,6 +3032,7 @@ class DataFrameToTableOperator(BaseOperator):
             summary=summary,
             target_assets=target_assets,
             dry_run=dry or summary.dry_run,
+            partition_key=self.asset_partition_key,
         )
 
     def _resolve_df_backend(self) -> Backend:
@@ -4343,7 +4380,11 @@ class _SQLExportOperator(BaseSQLOperator):
     """Private operator backing ``@sql.export``."""
 
     _operation_kind: ClassVar[OperationKind] = 'export'
-    template_fields: Collection[str] = (*BaseSQLOperator.template_fields, 'path')
+    template_fields: Collection[str] = (
+        *BaseSQLOperator.template_fields,
+        'path',
+        'asset_partition_key',
+    )
 
     def __init__(
         self,
@@ -4360,6 +4401,7 @@ class _SQLExportOperator(BaseSQLOperator):
         dry_run_flag: bool = False,
         template_vars: dict[str, Any] | None = None,
         dynamic_params: dict[str, Any] | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         eff_source_conn = source_conn or (
@@ -4382,6 +4424,7 @@ class _SQLExportOperator(BaseSQLOperator):
                 dry_run=dry_run_flag,
             )
         )
+        validate_asset_partition_key_spec(asset_partition_key)
         user_supplied = 'outlets' in kwargs
         auto_outlets: list[Asset] = []
         if not user_supplied:
@@ -4403,6 +4446,8 @@ class _SQLExportOperator(BaseSQLOperator):
         self.max_rows_per_file = max_rows_per_file
         self.shard_size_mb = shard_size_mb
         self.compression = compression
+        self.asset_partition_key: AssetPartitionKeyInput = asset_partition_key
+        self._asset_partition_key_template: AssetPartitionKeyInput = asset_partition_key
         self.is_dry_run = dry_run_flag or self.is_dry_run
         self.last_summary: modes.OperationSummary | None = None
         self.definition = self._build_definition(operation='export')
@@ -4410,7 +4455,7 @@ class _SQLExportOperator(BaseSQLOperator):
     def render_template_fields(
         self, context: Mapping[str, Any], jinja_env: object = None
     ) -> None:
-        """Render SQL template fields and the destination storage path."""
+        """Render SQL template fields, storage path, and asset partition key."""
         super().render_template_fields(context, jinja_env)
         rctx = dict(context)
         if 'params' in rctx:
@@ -4418,6 +4463,11 @@ class _SQLExportOperator(BaseSQLOperator):
         rctx.update(self.template_vars)
         render_fn = _make_renderer(self, rctx, jinja_env)
         self.path = _render_storage_path(self.path, render_fn)
+        raw_pk = getattr(
+            self, '_asset_partition_key_template', self.asset_partition_key
+        )
+        if raw_pk is not None:
+            self.asset_partition_key = render_asset_partition_key(raw_pk, render_fn)
 
     def execute(self, context: 'Context') -> dict[str, Any]:
         """Run the SQL query and stream results to Parquet destination(s)."""
@@ -4451,6 +4501,7 @@ class _SQLExportOperator(BaseSQLOperator):
             target_assets=resolve_target_assets(self, _storage_asset_list(self.path)),
             dry_run=self.is_dry_run,
             metrics=WriteMetrics(prefer_extracted_rows=True),
+            partition_key=self.asset_partition_key,
         )
         self.log.info(result.summary.to_log_summary())
         return result.ref
@@ -4460,7 +4511,13 @@ class _SQLLoadOperator(BaseOperator):
     """Private operator backing ``@sql.load``."""
 
     _operation_kind: ClassVar[OperationKind] = 'load'
-    template_fields: Collection[str] = ('path', 'template_vars', 'op_args', 'op_kwargs')
+    template_fields: Collection[str] = (
+        'path',
+        'template_vars',
+        'op_args',
+        'op_kwargs',
+        'asset_partition_key',
+    )
 
     def __init__(
         self,
@@ -4485,6 +4542,7 @@ class _SQLLoadOperator(BaseOperator):
         dynamic_params: dict[str, Any] | None = None,
         op_args: Sequence[Any] | None = None,
         op_kwargs: Mapping[str, Any] | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         _sql_provider: SQLProvider | None = None,
         _airsql_auto_outlets: Sequence[Asset] | None = None,
         **kwargs: Any,  # noqa: ANN401
@@ -4505,6 +4563,7 @@ class _SQLLoadOperator(BaseOperator):
                 dry_run=dry_run_flag,
             )
         )
+        validate_asset_partition_key_spec(asset_partition_key)
         mode = _IF_EXISTS_MODES[if_exists]
         stored_path: Any = path
         if isinstance(path, Path):
@@ -4539,8 +4598,7 @@ class _SQLLoadOperator(BaseOperator):
                 op_kw['inlets'] = inlets
         super().__init__(**op_kw)
         init_auto_outlets(self, auto_list, user_supplied=user_supplied)
-        self.output_table = output_table
-        self.path = stored_path
+        self.output_table, self.path = output_table, stored_path
         self.if_exists = if_exists
         self.mode = mode
         self.storage_conn_id = storage_conn_id
@@ -4549,6 +4607,9 @@ class _SQLLoadOperator(BaseOperator):
         self.create_if_empty = create_if_empty
         self.evolve_schema = evolve_schema
         self.timestamp_column = timestamp_column
+        self.asset_partition_key = self._asset_partition_key_template = (
+            asset_partition_key
+        )
         self.is_dry_run = dry_run_flag or dry_leg
         self.location = location
         self.lock_timeout = lock_timeout
@@ -4661,6 +4722,11 @@ class _SQLLoadOperator(BaseOperator):
                 self.path = resolved
             else:
                 self.path = _render_storage_path(resolved, render_fn)
+        raw_pk = getattr(
+            self, '_asset_partition_key_template', self.asset_partition_key
+        )
+        if raw_pk is not None:
+            self.asset_partition_key = render_asset_partition_key(raw_pk, render_fn)
 
     def render_template_fields(
         self, context: Mapping[str, Any], jinja_env: object = None
@@ -4704,6 +4770,7 @@ class _SQLLoadOperator(BaseOperator):
             summary=result.summary,
             target_assets=resolve_target_assets(self, [self.output_table.as_asset()]),
             dry_run=self.is_dry_run,
+            partition_key=self.asset_partition_key,
         )
         self.log.info(result.summary.to_log_summary())
         return str(self.output_table)

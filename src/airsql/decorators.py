@@ -16,6 +16,7 @@ from airflow.sdk.definitions.context import context_merge
 
 from airsql import _file_io, modes
 from airsql import operators as _ops
+from airsql._assets import AssetPartitionKeyInput, render_asset_partition_key
 from airsql.definition import (
     CallableSQL,
     SQLFileSource,
@@ -102,6 +103,7 @@ _OP_EXEC_KEYS = (
 _TABLE_WRITE_POP_KEYS = (
     'staging_routes',
     'staging_path',
+    'asset_partition_key',
     'planner_policy',
     'source_capabilities',
     'target_capabilities',
@@ -275,14 +277,24 @@ class _SQLCallableMixin(DecoratedOperator):
             skip_sql=True,
         )
         staging_path = getattr(self, 'staging_path', None)
-        if staging_path is not None:
+        asset_partition_key = getattr(
+            self,
+            '_asset_partition_key_template',
+            getattr(self, 'asset_partition_key', None),
+        )
+        if staging_path is not None or asset_partition_key is not None:
             rctx = _render_context(
                 context, {}, self.template_vars, bound_args, self.source_table
             )
             render_fn = _ops._make_renderer(self, rctx, jinja_env)
-            cast('Any', self).staging_path = _ops._render_storage_path(
-                staging_path, render_fn
-            )
+            if staging_path is not None:
+                cast('Any', self).staging_path = _ops._render_storage_path(
+                    staging_path, render_fn
+                )
+            if asset_partition_key is not None:
+                cast('Any', self).asset_partition_key = render_asset_partition_key(
+                    asset_partition_key, render_fn
+                )
         self._fields_rendered = True
 
     def execute(self, context: 'Context') -> Any:  # noqa: ANN401
@@ -561,6 +573,11 @@ class _SQLExportDecoratedOperator(_SQLCallableMixin, _ops._SQLExportOperator):
         self.sql = cast('str', _ops._rv(raw_sql, render_fn))
         if not fields_rendered or _ops._contains_jinja_template(self.path):
             self.path = _ops._render_storage_path(self.path, render_fn)
+        raw_pk = getattr(
+            self, '_asset_partition_key_template', self.asset_partition_key
+        )
+        if not fields_rendered and raw_pk is not None:
+            self.asset_partition_key = render_asset_partition_key(raw_pk, render_fn)
         return _ops._SQLExportOperator.execute(self, context)
 
 
@@ -568,7 +585,7 @@ class _SQLLoadDecoratedOperator(DecoratedOperator, _ops._SQLLoadOperator):
     """``@sql.load`` TaskFlow operator."""
 
     overwrite_rtif_after_execution: bool = True
-    template_fields: Any = ('path', 'template_vars', 'op_args', 'op_kwargs')
+    template_fields: Any = (*_ops._SQLLoadOperator.template_fields,)
     custom_operator_name = '@sql.load'
 
     def __init__(
@@ -806,6 +823,7 @@ class SQLDecorators:
         execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
         authored_dialect: str | None = None,
         execution_dialect: str | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         if output_table is None:
@@ -818,7 +836,10 @@ class SQLDecorators:
             sql_file=sql_file,
             dry_run=dry_run,
             fixed=_with_exec_opts(
-                {'pre_truncate': pre_truncate},
+                {
+                    'pre_truncate': pre_truncate,
+                    'asset_partition_key': asset_partition_key,
+                },
                 deferrable=deferrable,
                 durable=durable,
                 poll_interval=poll_interval,
@@ -846,6 +867,7 @@ class SQLDecorators:
         execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
         authored_dialect: str | None = None,
         execution_dialect: str | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         return self._sql_task(
@@ -856,6 +878,7 @@ class SQLDecorators:
             sql_file=sql_file,
             dry_run=dry_run,
             fixed=_with_exec_opts(
+                {'asset_partition_key': asset_partition_key},
                 deferrable=deferrable,
                 durable=durable,
                 poll_interval=poll_interval,
@@ -886,6 +909,7 @@ class SQLDecorators:
         execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
         authored_dialect: str | None = None,
         execution_dialect: str | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         if method not in {'replace', 'truncate', 'reader_safe'}:
@@ -905,13 +929,13 @@ class SQLDecorators:
             if method == 'truncate'
             else _SQLReplaceDecoratedOperator
         )
-        base_fixed: dict[str, Any] = {}
+        base_fixed: dict[str, Any] = {'asset_partition_key': asset_partition_key}
         if method == 'reader_safe':
-            base_fixed = {
+            base_fixed.update({
                 'replace_mode': 'reader_safe',
                 'replace_writer_lock': writer_lock,
                 'allow_empty_snapshot': allow_empty_snapshot,
-            }
+            })
         return self._sql_task(
             cls,
             template_vars,
@@ -948,6 +972,7 @@ class SQLDecorators:
         execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
         authored_dialect: str | None = None,
         execution_dialect: str | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         return self._sql_task(
@@ -958,6 +983,7 @@ class SQLDecorators:
             sql_file=sql_file,
             dry_run=dry_run,
             fixed=_with_exec_opts(
+                {'asset_partition_key': asset_partition_key},
                 deferrable=deferrable,
                 durable=durable,
                 poll_interval=poll_interval,
@@ -989,6 +1015,7 @@ class SQLDecorators:
         execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
         authored_dialect: str | None = None,
         execution_dialect: str | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         fixed = _with_exec_opts(
@@ -997,6 +1024,7 @@ class SQLDecorators:
                 'update_columns': update_columns,
                 'pre_truncate': pre_truncate,
                 'update_where': update_where,
+                'asset_partition_key': asset_partition_key,
             },
             deferrable=deferrable,
             durable=durable,
@@ -1034,6 +1062,7 @@ class SQLDecorators:
         execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
         authored_dialect: str | None = None,
         execution_dialect: str | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         return self._sql_task(
@@ -1044,7 +1073,10 @@ class SQLDecorators:
             sql_file=sql_file,
             dry_run=dry_run,
             fixed=_with_exec_opts(
-                {'delete_where': delete_where},
+                {
+                    'delete_where': delete_where,
+                    'asset_partition_key': asset_partition_key,
+                },
                 deferrable=deferrable,
                 durable=durable,
                 poll_interval=poll_interval,
@@ -1072,6 +1104,7 @@ class SQLDecorators:
         execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
         authored_dialect: str | None = None,
         execution_dialect: str | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         fixed = _with_exec_opts(
@@ -1079,6 +1112,7 @@ class SQLDecorators:
                 'output_table': None,
                 'ddl_output_table': output_table,
                 'mode': modes.ExecuteDDL(),
+                'asset_partition_key': asset_partition_key,
             },
             deferrable=deferrable,
             durable=durable,
@@ -1119,10 +1153,15 @@ class SQLDecorators:
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
         job_timeout_ms: int | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **extra_kwargs: object,
     ) -> Callable[..., Any]:
         fx = _with_exec_opts(
-            {'timestamp_column': timestamp_column, 'if_exists': if_exists},
+            {
+                'timestamp_column': timestamp_column,
+                'if_exists': if_exists,
+                'asset_partition_key': asset_partition_key,
+            },
             deferrable=deferrable,
             durable=durable,
             poll_interval=poll_interval,
@@ -1154,6 +1193,7 @@ class SQLDecorators:
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
         job_timeout_ms: int | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **extra_kwargs: object,
     ) -> Callable[..., Any]:
         fx = _with_exec_opts(
@@ -1163,6 +1203,7 @@ class SQLDecorators:
                 'timestamp_column': timestamp_column,
                 'pre_truncate': pre_truncate,
                 'update_where': update_where,
+                'asset_partition_key': asset_partition_key,
             },
             deferrable=deferrable,
             durable=durable,
@@ -1342,6 +1383,7 @@ class SQLDecorators:
         execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
         authored_dialect: str | None = None,
         execution_dialect: str | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         mode = modes.Merge(
@@ -1357,7 +1399,11 @@ class SQLDecorators:
             sql_file=sql_file,
             dry_run=dry_run,
             fixed=_with_exec_opts(
-                {'mode': mode, 'timestamp_column': timestamp_column},
+                {
+                    'mode': mode,
+                    'timestamp_column': timestamp_column,
+                    'asset_partition_key': asset_partition_key,
+                },
                 deferrable=deferrable,
                 durable=durable,
                 poll_interval=poll_interval,
@@ -1387,6 +1433,7 @@ class SQLDecorators:
         execution_engine: 'str | ConnectorCapabilities | Table | None' = None,
         authored_dialect: str | None = None,
         execution_dialect: str | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         if (mode := _ops._IF_EXISTS_MODES.get(if_exists)) is None:
@@ -1401,7 +1448,11 @@ class SQLDecorators:
             sql_file=sql_file,
             dry_run=dry_run,
             fixed=_with_exec_opts(
-                {'mode': mode, 'timestamp_column': timestamp_column},
+                {
+                    'mode': mode,
+                    'timestamp_column': timestamp_column,
+                    'asset_partition_key': asset_partition_key,
+                },
                 deferrable=deferrable,
                 durable=durable,
                 poll_interval=poll_interval,
@@ -1426,6 +1477,7 @@ class SQLDecorators:
         shard_size_mb: float | None = None,
         compression: str | None = 'snappy',
         dry_run: bool = False,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **template_vars: object,
     ) -> 'TaskDecorator':
         """Stream SQL query results from Postgres or BigQuery into Parquet files.
@@ -1475,6 +1527,7 @@ class SQLDecorators:
                 'max_rows_per_file': max_rows_per_file,
                 'shard_size_mb': shard_size_mb,
                 'compression': compression,
+                'asset_partition_key': asset_partition_key,
             },
             source_table=source_table,
             no_out=True,
@@ -1493,6 +1546,7 @@ class SQLDecorators:
         evolve_schema: bool = False,
         timestamp_column: str | None = None,
         dry_run: bool = False,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **extra_kwargs: object,
     ) -> 'TaskDecorator':
         """Stream Parquet object(s) into a PostgreSQL or BigQuery table.
@@ -1549,6 +1603,7 @@ class SQLDecorators:
             'evolve_schema': evolve_schema,
             'timestamp_column': timestamp_column,
             'dry_run_flag': eff_dry,
+            'asset_partition_key': asset_partition_key,
             '_airsql_auto_outlets': auto_outlets,
         }
         for key in _LOAD_EXEC_KEYS:

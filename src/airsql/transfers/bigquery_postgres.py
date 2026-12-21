@@ -22,8 +22,10 @@ from airsql._assets import (
     WriteMetrics,
     init_auto_outlets,
     publish_write_metrics,
+    render_with_partition_key_guard,
     resolve_target_assets,
     suppress_auto_outlets,
+    validate_asset_partition_key_spec,
 )
 from airsql._extras import optional_exception_types, require_attr, require_module
 from airsql._lineage import build_openlineage_facets, is_transient_staging_uri
@@ -56,6 +58,7 @@ if TYPE_CHECKING:
     )
     from airflow.sdk import Context
 
+    from airsql._assets import AssetPartitionKeyInput
     from airsql._recovery import ReconciledJob, RecoveryPhase
     from airsql.schema import SchemaContract
 else:
@@ -83,6 +86,7 @@ _TF = [
     'delete_where',
     'update_where',
     'source_table_check_sql',
+    'asset_partition_key',
 ]
 _GCS_BUCKET_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,220}[A-Za-z0-9])?$')
 _FORBIDDEN_OPTION_CHARS = frozenset({"'", '"', '`', ';', '\\', '\n', '\r', '\t', '\0'})
@@ -562,10 +566,12 @@ class BigQueryToPostgresOperator(BaseOperator):
         max_queue_bytes: int = 64 * 1024 * 1024,
         allow_query_fallback: bool = True,
         schema_contract: SchemaContract | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         user_supplied_outlets = 'outlets' in kwargs
         super().__init__(**kwargs)
+        validate_asset_partition_key_spec(asset_partition_key)
         fmt = export_format.lower()
         self._init_deferral(
             deferrable=deferrable,
@@ -642,6 +648,7 @@ class BigQueryToPostgresOperator(BaseOperator):
         )
         self.grant_table_privileges = grant_table_privileges
         self.emit_asset = emit_asset
+        self.asset_partition_key: AssetPartitionKeyInput = asset_partition_key
         self.cleanup_temp_files = cleanup_temp_files
         self._dry_run = dry_run
         self.batch_size: int = batch_size or 50_000
@@ -800,6 +807,7 @@ class BigQueryToPostgresOperator(BaseOperator):
                 context,
                 summary=summary,
                 target_assets=target_assets,
+                partition_key=self.asset_partition_key,
             )
 
     def _publish_cached_outcome(
@@ -822,6 +830,7 @@ class BigQueryToPostgresOperator(BaseOperator):
                 rows_measured=False,
                 duration_measured=False,
             ),
+            partition_key=self.asset_partition_key,
         )
 
     def render_template_fields(
@@ -832,7 +841,9 @@ class BigQueryToPostgresOperator(BaseOperator):
         """Capture template context hints before rendering template fields."""
         if isinstance(context, Mapping):
             self._render_hints = {k: v for k, v in context.items() if k in _HINT_KEYS}
-        super().render_template_fields(context, jinja_env)
+        render_with_partition_key_guard(
+            self, super().render_template_fields, context, jinja_env
+        )
 
     def _openlineage_schemas(self) -> dict[str, dict[str, str]]:
         schemas: dict[str, dict[str, str]] = {}

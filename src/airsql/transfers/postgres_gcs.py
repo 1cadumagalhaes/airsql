@@ -12,8 +12,10 @@ from airsql._assets import (
     WriteMetrics,
     init_auto_outlets,
     publish_write_metrics,
+    render_with_partition_key_guard,
     resolve_target_assets,
     suppress_auto_outlets,
+    validate_asset_partition_key_spec,
 )
 from airsql._lineage import build_openlineage_facets, is_transient_staging_uri
 from airsql.enums import PostgresExportFormat
@@ -30,8 +32,10 @@ from airsql.transfers import _common as cmn
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Mapping, Sequence
 
+    import jinja2
     from airflow.sdk import Context
 
+    from airsql._assets import AssetPartitionKeyInput
     from airsql.storage import StoragePathLike
     from airsql.transfers._pg_copy import ExportResult
 
@@ -44,6 +48,7 @@ _TF = [
     'schema_filename',
     'destination_path',
     'schema_path',
+    'asset_partition_key',
 ]
 
 
@@ -135,10 +140,12 @@ class PostgresToGCSOperator(BaseOperator):
         destination_path: StoragePathLike | None = None,
         schema_path: StoragePathLike | None = None,
         storage_conn_id: str | None = None,
+        asset_partition_key: AssetPartitionKeyInput = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         user_supplied_outlets = 'outlets' in kwargs
         super().__init__(**kwargs)
+        validate_asset_partition_key_spec(asset_partition_key)
         if destination_path is not None and any(
             v is not None for v in (bucket_name, bucket, object_name, filename)
         ):
@@ -170,6 +177,7 @@ class PostgresToGCSOperator(BaseOperator):
         self.quote, self.escape, self.null = quote, escape, null
         self.emit_asset, self.normalize_types = emit_asset, normalize_types
         self.create_only = create_only
+        self.asset_partition_key: AssetPartitionKeyInput = asset_partition_key
         self.last_summary: modes.OperationSummary | None = None
         self.last_uploaded_objects: dict[str, object] = {}
         self._validate()
@@ -190,6 +198,16 @@ class PostgresToGCSOperator(BaseOperator):
             self,
             [o for o in (self.outlets or ()) if isinstance(o, Asset)],
             user_supplied=user_supplied_outlets or not emit_asset,
+        )
+
+    def render_template_fields(
+        self,
+        context: Context,
+        jinja_env: jinja2.Environment | None = None,
+    ) -> None:
+        """Render template fields while preserving callable asset partition keys."""
+        render_with_partition_key_guard(
+            self, super().render_template_fields, context, jinja_env
         )
 
     def _openlineage_schemas(self) -> dict[str, dict[str, str]]:
@@ -292,6 +310,7 @@ class PostgresToGCSOperator(BaseOperator):
             summary=self.last_summary,
             target_assets=target_assets,
             metrics=WriteMetrics(prefer_extracted_rows=True),
+            partition_key=self.asset_partition_key,
         )
 
     def _execute_destination_path(

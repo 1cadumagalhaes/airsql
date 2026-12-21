@@ -2,20 +2,29 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
 from airflow.sdk import Asset
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from airsql.modes import OperationSummary
 
 AUTO_OUTLETS_ATTR: Final[str] = '_airsql_auto_outlets'
+MIN_AIRFLOW_PARTITION_VERSION: Final[str] = '3.4.0'
+MIN_TASK_SDK_PARTITION_VERSION: Final[str] = '1.4.0'
+MAX_PARTITION_KEY_LENGTH: Final[int] = 250
+
+type AssetPartitionKeyInput = (
+    str
+    | Sequence[str]
+    | Callable[[Mapping[str, Any]], str | Sequence[str] | None]
+    | None
+)
 
 _BYTES_PER_MB: Final[int] = 1024 * 1024
 _DURATION_DECIMALS: Final[int] = 4
@@ -55,15 +64,231 @@ _CONTROL_CHARS_RE: Final[re.Pattern[str]] = re.compile(r'[\x00-\x1f\x7f]+')
 
 __all__ = [
     'AUTO_OUTLETS_ATTR',
+    'MAX_PARTITION_KEY_LENGTH',
+    'MIN_AIRFLOW_PARTITION_VERSION',
+    'MIN_TASK_SDK_PARTITION_VERSION',
+    'AssetPartitionKeyInput',
+    'UnsupportedAirflowPartitioningError',
     'WriteMetrics',
     'build_write_metrics_extra',
     'init_auto_outlets',
+    'installed_airflow_version',
     'publish_write_metrics',
     'redact_secret_text',
+    'render_asset_partition_key',
+    'render_with_partition_key_guard',
+    'require_asset_partition_keys',
+    'resolve_asset_partition_keys',
     'resolve_target_assets',
     'restore_auto_outlets',
+    'supports_asset_partition_keys',
     'suppress_auto_outlets',
+    'validate_asset_partition_key_spec',
 ]
+
+
+class UnsupportedAirflowPartitioningError(RuntimeError):
+    """Raised when the installed Airflow version lacks required partitioning APIs."""
+
+    def __init__(
+        self,
+        *,
+        feature: str,
+        minimum_airflow_version: str = MIN_AIRFLOW_PARTITION_VERSION,
+        installed_airflow_version: str | None = None,
+        missing_api: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        self.feature = feature
+        self.minimum_airflow_version = minimum_airflow_version
+        self.installed_airflow_version = installed_airflow_version
+        self.missing_api = missing_api
+        installed = installed_airflow_version or 'unknown'
+        parts = [
+            f'{feature} requires Apache Airflow >= {minimum_airflow_version} '
+            f'(apache-airflow-task-sdk >= {MIN_TASK_SDK_PARTITION_VERSION}); '
+            f'installed version is {installed}.',
+        ]
+        if missing_api:
+            parts.append(f'Missing API: {missing_api}.')
+        if detail:
+            parts.append(detail)
+        super().__init__(' '.join(parts))
+
+
+def installed_airflow_version() -> str | None:
+    """Return the installed ``apache-airflow`` distribution version, if available."""
+    try:
+        return importlib.metadata.version('apache-airflow')
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def supports_asset_partition_keys() -> bool:
+    """Return True when Airflow supports ``OutletEventAccessor.add_partitions``."""
+    try:
+        from airflow.sdk.execution_time.context import (  # noqa: PLC0415
+            OutletEventAccessor,
+        )
+    except (ImportError, AttributeError):
+        return False
+    return callable(getattr(OutletEventAccessor, 'add_partitions', None))
+
+
+def require_asset_partition_keys(
+    *,
+    feature: str = 'Logical asset partition keys',
+) -> None:
+    """Raise ``UnsupportedAirflowPartitioningError`` if partition keys are unavailable."""
+    if not supports_asset_partition_keys():
+        raise UnsupportedAirflowPartitioningError(
+            feature=feature,
+            installed_airflow_version=installed_airflow_version(),
+            missing_api='airflow.sdk.execution_time.context.OutletEventAccessor.add_partitions',
+        )
+
+
+def _has_jinja_markers(text: str) -> bool:
+    return '{{' in text or '{%' in text or '{#' in text
+
+
+def _is_key_sequence(value: object) -> TypeGuard[Sequence[object]]:
+    return isinstance(value, Sequence) and not isinstance(
+        value, (str, bytes, bytearray)
+    )
+
+
+def _validate_concrete_key(key: object, *, allow_template: bool = False) -> str:
+    if not isinstance(key, str):
+        raise TypeError(f'Asset partition key must be a str, got {type(key).__name__}.')
+    if not key.strip():
+        raise ValueError('Asset partition key must not be empty or whitespace-only.')
+    if not (allow_template and _has_jinja_markers(key)):
+        if _CONTROL_CHARS_RE.search(key):
+            raise ValueError('Asset partition key must not contain control characters.')
+        if len(key) > MAX_PARTITION_KEY_LENGTH:
+            raise ValueError(
+                f'Asset partition key exceeds maximum length of '
+                f'{MAX_PARTITION_KEY_LENGTH} characters (got {len(key)}).'
+            )
+    return key
+
+
+def validate_asset_partition_key_spec(value: AssetPartitionKeyInput) -> None:
+    """Validate a parse-time ``asset_partition_key`` specification."""
+    if value is None:
+        return
+    require_asset_partition_keys(feature='asset_partition_key')
+    if callable(value):
+        return
+    if isinstance(value, str):
+        _validate_concrete_key(value, allow_template=True)
+        return
+    if _is_key_sequence(value):
+        if len(value) == 0:
+            raise ValueError('asset_partition_key sequence must not be empty.')
+        for item in value:
+            _validate_concrete_key(item, allow_template=True)
+        return
+    raise TypeError(
+        'asset_partition_key must be a str, sequence of str, callable, or None, '
+        f'got {type(value).__name__}.'
+    )
+
+
+def render_asset_partition_key(
+    value: AssetPartitionKeyInput,
+    render_fn: Callable[[Any], Any],
+) -> AssetPartitionKeyInput:
+    """Render templated ``asset_partition_key`` strings while preserving callables."""
+    if value is None or callable(value):
+        return value
+    if isinstance(value, str):
+        return render_fn(value)
+    if _is_key_sequence(value):
+        return tuple(render_fn(item) for item in value)
+    return value
+
+
+def render_with_partition_key_guard(
+    op: Any,  # noqa: ANN401
+    super_render: Callable[[Any, Any], None],
+    context: Any,  # noqa: ANN401
+    jinja_env: Any = None,  # noqa: ANN401
+) -> None:
+    """Call ``super_render`` without Airflow invoking 1-arg partition key callables."""
+    raw = getattr(op, 'asset_partition_key', None)
+    if not callable(raw):
+        super_render(context, jinja_env)
+        return
+    op.asset_partition_key = None
+    try:
+        super_render(context, jinja_env)
+    finally:
+        op.asset_partition_key = raw
+
+
+def resolve_asset_partition_keys(
+    value: AssetPartitionKeyInput,
+    context: Mapping[str, Any] | None,
+) -> tuple[str, ...]:
+    """Resolve and validate concrete partition keys from a spec and task context."""
+    if value is None:
+        return ()
+    if callable(value):
+        ctx: Mapping[str, Any] = context if isinstance(context, Mapping) else {}
+        raw: object = value(ctx)
+        if raw is None:
+            return ()
+    else:
+        raw = value
+    if isinstance(raw, str):
+        items: tuple[object, ...] = (raw,)
+    elif _is_key_sequence(raw):
+        if len(raw) == 0:
+            raise ValueError('Resolved asset_partition_key sequence must not be empty.')
+        items = tuple(raw)
+    else:
+        raise TypeError(
+            'Resolved asset_partition_key must be a str, sequence of str, or None, '
+            f'got {type(raw).__name__}.'
+        )
+    seen: set[str] = set()
+    resolved: list[str] = []
+    for item in items:
+        key = _validate_concrete_key(item, allow_template=False)
+        if key not in seen:
+            seen.add(key)
+            resolved.append(key)
+    return tuple(resolved)
+
+
+def _attach_outlet_partition_keys(
+    outlet_events: Any,  # noqa: ANN401
+    matched: Sequence[Asset],
+    keys: Sequence[str],
+) -> None:
+    if not keys:
+        return
+    require_asset_partition_keys(feature='asset_partition_key')
+    if not callable(getattr(outlet_events, '__getitem__', None)):
+        return
+    payload: str | list[str] = list(keys) if len(keys) > 1 else keys[0]
+    for asset in matched:
+        try:
+            accessor = outlet_events[asset]
+        except (KeyError, TypeError):
+            continue
+        if accessor is None:
+            continue
+        add_partitions = getattr(accessor, 'add_partitions', None)
+        if not callable(add_partitions):
+            raise UnsupportedAirflowPartitioningError(
+                feature='asset_partition_key',
+                installed_airflow_version=installed_airflow_version(),
+                missing_api='OutletEventAccessor.add_partitions',
+            )
+        add_partitions(payload)
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,8 +532,9 @@ def publish_write_metrics(
     target_assets: Sequence[Asset] | None = None,
     dry_run: bool = False,
     metrics: WriteMetrics | None = None,
+    partition_key: AssetPartitionKeyInput = None,
 ) -> dict[str, Any]:
-    """Publish measured write metrics to matching Airflow outlet_events accessors."""
+    """Publish write metrics and partition keys to matching Airflow outlet_events."""
     if dry_run or bool(_summary_field(summary, 'dry_run')):
         suppress_auto_outlets(op, target_assets)
         return {}
@@ -324,7 +550,8 @@ def publish_write_metrics(
         rows_measured=cfg.rows_measured,
         duration_measured=cfg.duration_measured,
     )
-    if not extra or not isinstance(context, Mapping):
+    resolved_keys = resolve_asset_partition_keys(partition_key, context)
+    if (not extra and not resolved_keys) or not isinstance(context, Mapping):
         return extra
     outlet_events = context.get('outlet_events')
     if outlet_events is None or not callable(
@@ -336,12 +563,19 @@ def publish_write_metrics(
         if target_assets is not None
         else {asset.uri for asset in _get_auto_outlets(op)}
     )
-    if not target_uris:
-        return extra
-    matched = [
+    outlets = [
         outlet
         for outlet in (getattr(op, 'outlets', None) or ())
-        if isinstance(outlet, Asset) and outlet.uri in target_uris
+        if isinstance(outlet, Asset)
     ]
-    _attach_outlet_extra(outlet_events, matched, extra)
+    matched = (
+        [outlet for outlet in outlets if outlet.uri in target_uris]
+        if target_uris
+        else []
+    )
+    if extra and matched:
+        _attach_outlet_extra(outlet_events, matched, extra)
+    if resolved_keys:
+        pk_targets = matched or outlets
+        _attach_outlet_partition_keys(outlet_events, pk_targets, resolved_keys)
     return extra
