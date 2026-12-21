@@ -1,0 +1,93 @@
+{
+  "metadata": {
+    "dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json",
+    "dbt_version": "1.9.0",
+    "generated_at": "2026-12-21T00:00:00Z",
+    "invocation_id": "22222222-3333-4444-5555-666666666666",
+    "project_name": "airsql_cross",
+    "project_id": "airsql_cross_project",
+    "adapter_type": "bigquery",
+    "bundle_version": "v1.0.0"
+  },
+  "sources": {
+    "source.airsql_cross.crm.customers": {
+      "resource_type": "source",
+      "unique_id": "source.airsql_cross.crm.customers",
+      "package_name": "airsql_cross",
+      "source_name": "crm",
+      "name": "customers",
+      "identifier": "customers",
+      "database": "example-analytics",
+      "schema": "crm_external",
+      "relation_name": "`example-analytics`.`crm_external`.`customers`",
+      "meta": {}
+    },
+    "source.airsql_cross.analytics.orders": {
+      "resource_type": "source",
+      "unique_id": "source.airsql_cross.analytics.orders",
+      "package_name": "airsql_cross",
+      "source_name": "analytics",
+      "name": "orders",
+      "identifier": "orders",
+      "database": "example-analytics",
+      "schema": "analytics",
+      "relation_name": "`example-analytics`.`analytics`.`orders`",
+      "meta": {}
+    }
+  },
+  "nodes": {
+    "model.airsql_cross.fct_customer_revenue": {
+      "resource_type": "model",
+      "unique_id": "model.airsql_cross.fct_customer_revenue",
+      "language": "sql",
+      "package_name": "airsql_cross",
+      "name": "fct_customer_revenue",
+      "alias": "fct_customer_revenue",
+      "database": "example-analytics",
+      "schema": "analytics",
+      "relation_name": "`example-analytics`.`analytics`.`fct_customer_revenue`",
+      "original_file_path": "models/marts/fct_customer_revenue.sql",
+      "compiled_path": "target/compiled/airsql_cross/models/marts/fct_customer_revenue.sql",
+      "compiled": true,
+      "config": {
+        "enabled": true,
+        "materialized": "table",
+        "pre-hook": [],
+        "post-hook": []
+      },
+      "depends_on": {
+        "macros": [],
+        "nodes": [
+          "source.airsql_cross.crm.customers",
+          "source.airsql_cross.analytics.orders"
+        ]
+      },
+      "tags": [],
+      "meta": {},
+      "raw_code": "{{ config(materialized='table') }}\n\nSELECT\n    c.customer_id,\n    c.segment,\n    SUM(o.amount_usd) AS total_revenue_usd,\n    COUNT(*) AS order_count\nFROM {{ source('crm', 'customers') }} AS c\nINNER JOIN {{ source('analytics', 'orders') }} AS o\n    ON c.customer_id = o.customer_id\nWHERE c.country = 'BR'\n  AND o.status = 'paid'\nGROUP BY c.customer_id, c.segment\n",
+      "compiled_code": "SELECT\n    c.customer_id,\n    c.segment,\n    SUM(o.amount_usd) AS total_revenue_usd,\n    COUNT(*) AS order_count\nFROM `example-analytics.crm_external.customers` AS c\nINNER JOIN `example-analytics.analytics.orders` AS o\n    ON c.customer_id = o.customer_id\nWHERE c.country = 'BR'\n  AND o.status = 'paid'\nGROUP BY c.customer_id, c.segment\n",
+      "checksum": {
+        "name": "sha256",
+        "checksum": "0974c50a0d03eb235369fab4751ae39861aa5be9428bb76635c2a61d307674f2"
+      }
+    }
+  },
+  "macros": {},
+  "parent_map": {
+    "source.airsql_cross.crm.customers": [],
+    "source.airsql_cross.analytics.orders": [],
+    "model.airsql_cross.fct_customer_revenue": [
+      "source.airsql_cross.crm.customers",
+      "source.airsql_cross.analytics.orders"
+    ]
+  },
+  "child_map": {
+    "source.airsql_cross.crm.customers": [
+      "model.airsql_cross.fct_customer_revenue"
+    ],
+    "source.airsql_cross.analytics.orders": [
+      "model.airsql_cross.fct_customer_revenue"
+    ],
+    "model.airsql_cross.fct_customer_revenue": []
+  }
+}
