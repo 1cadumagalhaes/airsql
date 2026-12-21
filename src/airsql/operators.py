@@ -7,6 +7,7 @@ import re
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Protocol, cast
@@ -53,6 +54,13 @@ from airsql.bundles import (
     load_bundle_manifest,
     resolve_active_bundle,
 )
+from airsql.cursors import (
+    CursorCommitContext,
+    CursorManager,
+    CursorSession,
+    IncrementalCursor,
+    WatermarkObservation,
+)
 from airsql.definition import (
     CallableSQL,
     ExecutionPolicy,
@@ -94,7 +102,7 @@ from airsql.storage import parse_storage_path, resolve_storage_path, to_asset_ur
 from airsql.table import Table
 
 if TYPE_CHECKING:
-    from datetime import datetime, timedelta
+    from datetime import datetime
 
     import pandas as pd
     from airflow.sdk import Context
@@ -102,6 +110,13 @@ if TYPE_CHECKING:
     from airsql.analysis.types import SchemaCatalogInput
     from airsql.backends.bigquery import BigQueryJobHandle, BigQuerySubmitOptions
     from airsql.bundles import ActiveBundle, PairedBundleArtifact
+    from airsql.cursors import (
+        BackfillRange,
+        CursorRunResult,
+        CursorSpec,
+        CursorStore,
+        CursorWindow,
+    )
     from airsql.planner.capabilities import FederationMapping
     from airsql.planner.cross_engine import SQLExecutionPlan
     from airsql.planner.cross_engine_exec import (
@@ -1964,6 +1979,253 @@ def _merge_endpoint_capabilities(
     return None
 
 
+_SAFE_PG_PART_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+_SAFE_BQ_PART_RE = re.compile(r'^[A-Za-z0-9_-]+$')
+_VALID_CURSOR_DIALECTS = frozenset({'postgres', 'bigquery'})
+
+
+def _build_cursor_render_context(
+    op: object,
+    context: Mapping[str, Any],
+    extra_vars: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    rctx = dict(context)
+    if 'params' in rctx:
+        rctx['params'] = _sanitize_template_values(rctx['params'])
+    rctx.update(getattr(op, 'template_vars', {}) or {})
+    if extra_vars:
+        rctx.update(extra_vars)
+    return rctx
+
+
+def _render_cursor_deferred_fields(
+    op: 'SQLToTableOperator',
+    context: Mapping[str, Any],
+    jinja_env: object = None,
+    *,
+    extra_vars: Mapping[str, Any] | None = None,
+) -> None:
+    """Render non-SQL declarative fields without touching CursorStore."""
+    base_render_fn = _make_renderer(op, context, jinja_env)
+    rv = _rv(getattr(op, 'template_vars', {}) or {}, base_render_fn)
+    op.template_vars = cast('dict[str, Any]', _sanitize_template_values(rv))
+    raw_pk = getattr(op, '_asset_partition_key_template', op.asset_partition_key)
+    if op.staging_path is None and raw_pk is None:
+        return
+    rctx = _build_cursor_render_context(op, context, extra_vars)
+    render_fn = _make_renderer(op, rctx, jinja_env)
+    if op.staging_path is not None:
+        op.staging_path = cast(
+            'StoragePathLike', _render_storage_path(op.staging_path, render_fn)
+        )
+    if raw_pk is not None:
+        op.asset_partition_key = render_asset_partition_key(raw_pk, render_fn)
+
+
+def _render_optional_cursor_bound(
+    value: object, render_fn: Callable[[str], str]
+) -> Any:  # noqa: ANN401
+    if isinstance(value, str) and '{{' in value:
+        return render_fn(value)
+    return value
+
+
+def _render_cursor_backfill(
+    backfill: 'BackfillRange | None',
+    render_fn: Callable[[str], str],
+) -> 'BackfillRange | None':
+    if backfill is None:
+        return None
+    start = _render_optional_cursor_bound(backfill.start, render_fn)
+    end = _render_optional_cursor_bound(backfill.end, render_fn)
+    if start == backfill.start and end == backfill.end:
+        return backfill
+    return replace(backfill, start=start, end=end)
+
+
+def _is_nonzero_cursor_lookback(lookback: timedelta | int | None) -> bool:
+    if lookback is None or isinstance(lookback, bool):
+        return False
+    if isinstance(lookback, timedelta):
+        return lookback > timedelta(0)
+    return lookback > 0
+
+
+def _safe_cursor_table_ref(dst: Table, dialect: Literal['postgres', 'bigquery']) -> str:
+    if dialect == 'bigquery':
+        tid = dst.bigquery_table_id()
+        parts = tid.split('.')
+        if not parts or any(not _SAFE_BQ_PART_RE.fullmatch(p) for p in parts):
+            raise ValueError(
+                f'Invalid BigQuery table identifier for cursor watermark query: {tid!r}'
+            )
+        return f'`{tid}`'
+    pg_name = _pg_dest_name(dst)
+    parts = pg_name.split('.')
+    if not parts or any(not _SAFE_PG_PART_RE.fullmatch(p) for p in parts):
+        raise ValueError(
+            f'Invalid PostgreSQL table identifier for cursor watermark query: {pg_name!r}'
+        )
+    return '.'.join(f'"{p}"' for p in parts)
+
+
+def _parse_watermark_sql_row(
+    first: Sequence[Any],
+    spec: 'CursorSpec',
+    row_count: int | None,
+) -> WatermarkObservation:
+    if len(first) == 1:
+        return WatermarkObservation(max_value=first[0], row_count=row_count)
+    if len(first) == 2:  # noqa: PLR2004
+        if spec.tie_policy == 'composite':
+            return WatermarkObservation(
+                max_value=first[0], max_tie_value=first[1], row_count=row_count
+            )
+        return WatermarkObservation(
+            min_value=first[0], max_value=first[1], row_count=row_count
+        )
+    if len(first) >= 3:  # noqa: PLR2004
+        return WatermarkObservation(
+            min_value=first[0],
+            max_value=first[1],
+            max_tie_value=first[2],
+            row_count=row_count,
+        )
+    return WatermarkObservation(row_count=0)
+
+
+def _query_target_max_observation(
+    dst_bk: Backend,
+    dst: Table,
+    spec: 'CursorSpec',
+    *,
+    dialect: Literal['postgres', 'bigquery'],
+    row_count: int | None,
+) -> WatermarkObservation:
+    if row_count == 0:
+        return WatermarkObservation(row_count=0)
+    from airsql.transfers._predicates import _quote_col  # noqa: PLC0415
+
+    col = _quote_col(spec.column, dialect)
+    tbl_ref = _safe_cursor_table_ref(dst, dialect)
+    if spec.tie_policy == 'composite' and spec.tie_column is not None:
+        tie_col = _quote_col(spec.tie_column, dialect)
+        query = (
+            f'SELECT {col}, {tie_col} FROM {tbl_ref} '  # noqa: S608
+            f'WHERE {col} IS NOT NULL '
+            f'ORDER BY {col} DESC, {tie_col} DESC LIMIT 1'
+        )
+        rows = dst_bk.read_records(query, as_dict=False)
+        first = cast('Sequence[Any]', rows[0]) if rows else ()
+        if not first or first[0] is None:
+            return WatermarkObservation(row_count=0)
+        return WatermarkObservation(
+            max_value=first[0], max_tie_value=first[1], row_count=row_count
+        )
+    query = f'SELECT MIN({col}), MAX({col}) FROM {tbl_ref} WHERE {col} IS NOT NULL'  # noqa: S608
+    rows = dst_bk.read_records(query, as_dict=False)
+    first = cast('Sequence[Any]', rows[0]) if rows else ()
+    if not first or first[1] is None:
+        return WatermarkObservation(row_count=0)
+    return WatermarkObservation(
+        min_value=first[0], max_value=first[1], row_count=row_count
+    )
+
+
+def _init_cursor_state(
+    op: 'SQLToTableOperator',
+    cursor: 'CursorSpec | IncrementalCursor | None',
+    cursor_store: 'CursorStore | None',
+) -> None:
+    op.cursor = (
+        IncrementalCursor.from_input(cursor, store=cursor_store)
+        if cursor is not None
+        else None
+    )
+    op.last_cursor_window = None
+    op.last_cursor_result = None
+    op._active_cursor_session = None
+    op._active_cursor_vars = {}
+    op._cursor_rendered_watermark_sql = None
+    op._cursor_sql_rendered = False
+    op._jinja_env = None
+
+
+def _run_cursor_extractor(
+    cursor: IncrementalCursor,
+    *,
+    op: 'SQLToTableOperator',
+    src: Backend | None,
+    dst_bk: Backend | None,
+    dst: Table | None,
+    context: Mapping[str, Any],
+    session: CursorSession,
+    summary: modes.OperationSummary | None,
+    row_count: int | None,
+) -> WatermarkObservation | None:
+    if cursor.watermark_extractor is None:
+        raise ValueError(
+            'watermark_extractor is required for watermark_strategy="extractor"'
+        )
+    commit_ctx = CursorCommitContext(
+        summary=summary,
+        window=session.window,
+        context=context,
+        source_backend=src,
+        target_backend=dst_bk,
+        output_table=dst,
+        sql=cast('str', op.sql),
+    )
+    raw = cursor.watermark_extractor(commit_ctx)
+    if raw is None or isinstance(raw, WatermarkObservation):
+        return raw
+    return WatermarkObservation(max_value=raw, row_count=row_count)
+
+
+def _run_cursor_watermark_sql(
+    cursor: IncrementalCursor,
+    *,
+    op: 'SQLToTableOperator',
+    src: Backend | None,
+    dst_bk: Backend | None,
+    watermark_sql: str | None,
+    row_count: int | None,
+) -> WatermarkObservation:
+    if watermark_sql is None:
+        raise ValueError('watermark_sql is required for watermark_strategy="sql"')
+    bk = dst_bk if cursor.watermark_conn == 'target' else src
+    if bk is None:
+        raise ValueError(
+            f'Backend unavailable for watermark_conn={cursor.watermark_conn!r}'
+        )
+    rows = bk.read_records(watermark_sql, params=op.query_params, as_dict=False)
+    if not rows or not rows[0]:
+        return WatermarkObservation(row_count=0)
+    return _parse_watermark_sql_row(
+        cast('Sequence[Any]', rows[0]), cursor.spec, row_count
+    )
+
+
+def _cursor_needs_target_backend(
+    cursor: IncrementalCursor,
+    session: CursorSession,
+    *,
+    is_dry_run: bool,
+) -> bool:
+    if is_dry_run or session.is_backfill or session.already_committed_for_run:
+        return False
+    strategy = cursor.watermark_strategy
+    if cursor.watermark_extractor is not None or strategy == 'extractor':
+        return True
+    if cursor.watermark_sql is not None or strategy == 'sql':
+        return cursor.watermark_conn == 'target'
+    if strategy == 'upper_bound' or (
+        strategy == 'auto' and session.window.upper_bound is not None
+    ):
+        return False
+    return strategy in {'auto', 'target_max'}
+
+
 class SQLToTableOperator(BaseSQLOperator):
     """Unified operator executing SQL server-side or across databases into a table."""
 
@@ -1973,6 +2235,14 @@ class SQLToTableOperator(BaseSQLOperator):
         'staging_path',
         'asset_partition_key',
     )
+    cursor: IncrementalCursor | None
+    last_cursor_window: 'CursorWindow | None'
+    last_cursor_result: 'CursorRunResult | None'
+    _active_cursor_session: CursorSession | None
+    _active_cursor_vars: dict[str, Any]
+    _cursor_rendered_watermark_sql: str | None
+    _cursor_sql_rendered: bool
+    _jinja_env: object
 
     def __init__(
         self,
@@ -2006,6 +2276,8 @@ class SQLToTableOperator(BaseSQLOperator):
         approval_token: 'ApprovalTokenInput' = None,
         approval_secret_key: bytes | None = None,
         staged_validation: 'StagedValidationConfig | None' = None,
+        cursor: 'CursorSpec | IncrementalCursor | None' = None,
+        cursor_store: 'CursorStore | None' = None,
         _airsql_auto_outlets: Sequence[Asset] | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
@@ -2013,8 +2285,14 @@ class SQLToTableOperator(BaseSQLOperator):
         validate_asset_partition_key_spec(asset_partition_key)
         if staging_path is not None and not _has_jinja_template(staging_path):
             parse_storage_path(staging_path)
+        if cursor is None and cursor_store is not None:
+            raise ValueError('cursor_store requires cursor to be configured')
         mode_value: modes.WriteMode = mode if mode is not None else modes.Append()
         is_ddl = isinstance(mode_value, modes.ExecuteDDL)
+        if cursor is not None and is_ddl:
+            raise ValueError(
+                'Incremental cursors are not supported with ExecuteDDL mode'
+            )
         operation: OperationKind
         def_output: Table | None
         if is_ddl:
@@ -2075,6 +2353,7 @@ class SQLToTableOperator(BaseSQLOperator):
             )
         )
         self.last_staged_result: StagedPublishResult | None = None
+        _init_cursor_state(self, cursor, cursor_store)
         self.definition = self._build_definition(
             operation=operation,
             output=def_output,
@@ -2114,6 +2393,10 @@ class SQLToTableOperator(BaseSQLOperator):
         self, context: Mapping[str, Any], jinja_env: object = None
     ) -> None:
         """Render SQL template fields, staging path, and asset partition key."""
+        if self.cursor is not None:
+            self._jinja_env = jinja_env
+            _render_cursor_deferred_fields(self, context, jinja_env)
+            return
         super().render_template_fields(context, jinja_env)
         raw_pk = getattr(
             self, '_asset_partition_key_template', self.asset_partition_key
@@ -2131,6 +2414,257 @@ class SQLToTableOperator(BaseSQLOperator):
             )
         if raw_pk is not None:
             self.asset_partition_key = render_asset_partition_key(raw_pk, render_fn)
+
+    def _resolve_cursor_dialect(
+        self, src_dialect: str | None = None
+    ) -> Literal['postgres', 'bigquery']:
+        raw: str | None = None
+        if self.cursor is not None and self.cursor.spec.dialect is not None:
+            raw = self.cursor.spec.dialect
+        elif src_dialect is not None:
+            raw = src_dialect
+        elif self.source_conn is not None:
+            raw = _check_conn_dialect(self.source_conn)
+        if raw is None and self.output_table is not None:
+            raw = self.output_table.resolve_dialect()
+        if raw is None:
+            return 'postgres'
+        if raw not in _VALID_CURSOR_DIALECTS:
+            raise ValueError(
+                f'Unsupported cursor SQL dialect {raw!r}; '
+                "expected 'postgres' or 'bigquery'"
+            )
+        return cast("Literal['postgres', 'bigquery']", raw)
+
+    def _clear_active_cursor_state(self) -> None:
+        self._active_cursor_session = None
+        self._active_cursor_vars = {}
+        self._cursor_rendered_watermark_sql = None
+
+    def _render_cursor_watermark_sql(
+        self,
+        rctx: Mapping[str, Any],
+        cursor_vars: Mapping[str, Any],
+    ) -> str | None:
+        if self.cursor is None or self.cursor.watermark_sql is None:
+            return None
+        wm_ctx = {**rctx, **cursor_vars, 'output_table': self.output_table}
+        wm_render_fn = _make_renderer(self, wm_ctx, self._jinja_env)
+        return wm_render_fn(self.cursor.watermark_sql)
+
+    def _prepare_cursor_for_execution(
+        self, context: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        if self.cursor is None:
+            return {}
+        if self._active_cursor_session is not None:
+            return dict(self._active_cursor_vars)
+        spec = self.cursor.spec
+        rctx = _build_cursor_render_context(self, context)
+        render_fn = _make_renderer(self, rctx, self._jinja_env)
+        eff_upper = _render_optional_cursor_bound(self.cursor.upper_bound, render_fn)
+        eff_backfill = _render_cursor_backfill(self.cursor.backfill, render_fn)
+        if isinstance(self.mode, modes.Append) and (
+            _is_nonzero_cursor_lookback(spec.lookback) or spec.tie_policy == 'inclusive'
+        ):
+            self.log.warning(
+                'Cursor %r uses Append mode with lookback=%r and tie_policy=%r; '
+                'overlapping windows or inclusive ties may insert duplicate rows. '
+                'Prefer Merge/DeleteInsert mode or downstream deduplication.',
+                spec.name,
+                spec.lookback,
+                spec.tie_policy,
+            )
+        session = CursorManager(store=self.cursor.store).begin_run(
+            spec,
+            context=context,
+            upper_bound=eff_upper,
+            backfill=eff_backfill,
+            detect_airflow_backfill=self.cursor.detect_airflow_backfill,
+            dry_run=self.is_dry_run,
+        )
+        self._active_cursor_session = session
+        self.last_cursor_window = session.window
+        cursor_vars = session.window.to_template_vars(
+            dialect=self._resolve_cursor_dialect()
+        )
+        self._active_cursor_vars = dict(cursor_vars)
+        self._cursor_rendered_watermark_sql = self._render_cursor_watermark_sql(
+            rctx, cursor_vars
+        )
+        return dict(cursor_vars)
+
+    def _is_duplicate_noop_cursor(self) -> bool:
+        session = self._active_cursor_session
+        return (
+            session is not None
+            and session.already_committed_for_run
+            and session.fencing_token == 0
+        )
+
+    def _finish_duplicate_noop_retry(self) -> str:
+        session = self._active_cursor_session
+        cursor = self.cursor
+        if session is None or cursor is None:
+            raise RuntimeError('No active duplicate no-op cursor session to finish')
+        self.last_cursor_result = CursorManager(store=cursor.store).commit_run(session)
+        suppress_auto_outlets(self, self._target_assets() or None)
+        self._clear_active_cursor_state()
+        return str(self.output_table)
+
+    def _abort_active_cursor(self, reason: str) -> None:
+        session = self._active_cursor_session
+        cursor = self.cursor
+        if session is None or cursor is None:
+            self._clear_active_cursor_state()
+            return
+        try:
+            CursorManager(store=cursor.store).abort_run(session, reason=reason)
+        finally:
+            self._clear_active_cursor_state()
+
+    def _render_with_cursor_vars(
+        self,
+        context: Mapping[str, Any],
+        cursor_vars: Mapping[str, Any],
+    ) -> None:
+        _render_sql(
+            self,
+            context,
+            self._jinja_env,
+            extra_vars=cursor_vars,
+            skip_sql=self._cursor_sql_rendered,
+        )
+        if (
+            self.cursor is not None
+            and self.cursor.watermark_sql is not None
+            and self._cursor_rendered_watermark_sql is None
+        ):
+            rctx = _build_cursor_render_context(self, context)
+            self._cursor_rendered_watermark_sql = self._render_cursor_watermark_sql(
+                rctx, cursor_vars
+            )
+
+    def _resolve_cursor_observation(
+        self,
+        *,
+        src: Backend | None,
+        dst_bk: Backend | None,
+        dst: Table | None,
+        context: Mapping[str, Any],
+        session: CursorSession,
+        summary: modes.OperationSummary | None,
+        watermark_sql: str | None,
+    ) -> WatermarkObservation | None:
+        cursor = self.cursor
+        if cursor is None:
+            return None
+        strategy = cursor.watermark_strategy
+        row_count = summary.rows_loaded if summary is not None else None
+        if cursor.watermark_extractor is not None or strategy == 'extractor':
+            return _run_cursor_extractor(
+                cursor,
+                op=self,
+                src=src,
+                dst_bk=dst_bk,
+                dst=dst,
+                context=context,
+                session=session,
+                summary=summary,
+                row_count=row_count,
+            )
+        if watermark_sql is not None or strategy == 'sql':
+            return _run_cursor_watermark_sql(
+                cursor,
+                op=self,
+                src=src,
+                dst_bk=dst_bk,
+                watermark_sql=watermark_sql,
+                row_count=row_count,
+            )
+        if strategy == 'upper_bound' or (
+            strategy == 'auto' and session.window.upper_bound is not None
+        ):
+            return WatermarkObservation(
+                max_value=session.window.upper_bound, row_count=row_count
+            )
+        if (
+            strategy in {'auto', 'target_max'}
+            and dst is not None
+            and dst_bk is not None
+        ):
+            bk_dialect = getattr(dst_bk, 'dialect', None)
+            eff_dialect = self._resolve_cursor_dialect(
+                bk_dialect if isinstance(bk_dialect, str) else None
+            )
+            return _query_target_max_observation(
+                dst_bk, dst, cursor.spec, dialect=eff_dialect, row_count=row_count
+            )
+        return None
+
+    def _commit_active_cursor(
+        self,
+        context: Mapping[str, Any],
+        *,
+        src: Backend | None,
+        dst_bk: Backend | None,
+        dst: Table | None,
+        summary: modes.OperationSummary | None,
+    ) -> None:
+        session = self._active_cursor_session
+        cursor = self.cursor
+        if session is None or cursor is None:
+            return
+        if self.is_dry_run or session.is_backfill or session.already_committed_for_run:
+            self.last_cursor_result = CursorManager(store=cursor.store).commit_run(
+                session
+            )
+        else:
+            obs = self._resolve_cursor_observation(
+                src=src,
+                dst_bk=dst_bk,
+                dst=dst,
+                context=context,
+                session=session,
+                summary=summary,
+                watermark_sql=self._cursor_rendered_watermark_sql,
+            )
+            self.last_cursor_result = CursorManager(store=cursor.store).commit_run(
+                session, observation=obs
+            )
+        self._clear_active_cursor_state()
+
+    def _commit_deferred_cursor(
+        self,
+        context: Mapping[str, Any],
+        *,
+        bk: Backend,
+        summary: modes.OperationSummary,
+        session: CursorSession | None,
+        state: Mapping[str, Any],
+    ) -> None:
+        cursor = self.cursor
+        if session is None or cursor is None:
+            return
+        if session.dry_run or session.is_backfill or session.already_committed_for_run:
+            self.last_cursor_result = CursorManager(store=cursor.store).commit_run(
+                session
+            )
+            return
+        raw_wm_sql = state.get('cursor_watermark_sql')
+        wm_sql = raw_wm_sql if isinstance(raw_wm_sql, str) else None
+        obs = self._resolve_cursor_observation(
+            src=bk,
+            dst_bk=bk,
+            dst=self.output_table,
+            context=context,
+            session=session,
+            summary=summary,
+            watermark_sql=wm_sql,
+        )
+        self.last_cursor_result = CursorManager(store=cursor.store).commit_run(
+            session, observation=obs
+        )
 
     def _staging_routes_and_prefix(
         self,
@@ -2317,7 +2851,7 @@ class SQLToTableOperator(BaseSQLOperator):
                 and handle.claimed_table_created is not None
             )
             if handle.state == 'active':
-                extra_state = {
+                extra_state: dict[str, Any] = {
                     'return_value': str(dst),
                     'conn_id': self.source_conn,
                     **_temp_extra_state(
@@ -2327,6 +2861,13 @@ class SQLToTableOperator(BaseSQLOperator):
                         created_by_us=created_by_us,
                     ),
                 }
+                if self._active_cursor_session is not None:
+                    extra_state['cursor_session'] = (
+                        self._active_cursor_session.to_deferred_dict()
+                    )
+                    extra_state['cursor_watermark_sql'] = (
+                        self._cursor_rendered_watermark_sql
+                    )
                 _defer_bq_job(
                     self,
                     src,
@@ -3023,21 +3564,40 @@ class SQLToTableOperator(BaseSQLOperator):
     def _validate_deferrable_write(self, src: Backend, dst: Table) -> None:
         if self.staged_validation is not None:
             raise ValueError('deferrable=True is not supported with staged validation')
+        if self.cursor is not None and self.cursor.watermark_extractor is not None:
+            raise ValueError(
+                'deferrable=True is not supported with callable watermark_extractor'
+            )
         if not _is_bigquery_backend(src) or self.source_conn != dst.conn_id:
             raise ValueError(
                 'deferrable=True is only supported for same-connection '
                 'BigQuery operations.'
             )
 
-    def execute(self, context: 'Context') -> str:
-        _resolve_exec_sql(self, context)
+    def _dispatch_table_operation(
+        self, context: 'Context'
+    ) -> tuple[str, Backend | None, Backend | None, Table | None]:
         if self.sources and not isinstance(self.mode, modes.ExecuteDDL):
             if self.staged_validation is not None:
                 raise ValueError(
                     'Staged validation is not supported with cross-engine '
                     'sources=... execution'
                 )
-            return self._execute_cross_engine_sources(context)
+            ret = self._execute_cross_engine_sources(context)
+            dst = self.output_table
+            dst_bk: Backend | None = None
+            if (
+                dst is not None
+                and self.cursor is not None
+                and self._active_cursor_session is not None
+                and _cursor_needs_target_backend(
+                    self.cursor,
+                    self._active_cursor_session,
+                    is_dry_run=self.is_dry_run,
+                )
+            ):
+                dst_bk = self._resolve_conn_backend(dst.conn_id)
+            return ret, None, dst_bk, dst
         if not self.source_conn:
             raise ValueError(f'source_conn is required for {self.__class__.__name__}.')
         src, m, dry = (
@@ -3052,8 +3612,8 @@ class SQLToTableOperator(BaseSQLOperator):
                         'deferrable=True is only supported for BigQuery connections '
                         f'(got {src.dialect}).'
                     )
-                return self._execute_deferrable_ddl(src, context)
-            return self._run_sync_ddl(src, context, dry=dry)
+                return self._execute_deferrable_ddl(src, context), src, None, None
+            return self._run_sync_ddl(src, context, dry=dry), src, None, None
         if self.output_table is None:
             raise ValueError(f'output_table is required for {self.__class__.__name__}.')
         dst = self.output_table
@@ -3064,8 +3624,49 @@ class SQLToTableOperator(BaseSQLOperator):
         )
         if self.deferrable and not dry:
             self._validate_deferrable_write(src, dst)
-            return self._execute_deferrable_write(src, dst_bk, dst, m, context)
-        return self._run_sync_write(src, dst_bk, dst, m, context, dry=dry)
+            return (
+                self._execute_deferrable_write(src, dst_bk, dst, m, context),
+                src,
+                dst_bk,
+                dst,
+            )
+        return (
+            self._run_sync_write(src, dst_bk, dst, m, context, dry=dry),
+            src,
+            dst_bk,
+            dst,
+        )
+
+    def _execute_with_cursor(self, context: 'Context') -> str:
+        ctx = cast('Mapping[str, Any]', context)
+        try:
+            cursor_vars = self._prepare_cursor_for_execution(ctx)
+            if self._is_duplicate_noop_cursor():
+                return self._finish_duplicate_noop_retry()
+            if not self._cursor_sql_rendered:
+                self._render_with_cursor_vars(ctx, cursor_vars)
+            self._cursor_sql_rendered = False
+            _resolve_exec_sql(self, context)
+            self.last_summary = None
+            result, src, dst_bk, dst = self._dispatch_table_operation(context)
+            self._commit_active_cursor(
+                ctx, src=src, dst_bk=dst_bk, dst=dst, summary=self.last_summary
+            )
+        except _DEFERRED_CLS:
+            self._clear_active_cursor_state()
+            raise
+        except BaseException as exc:
+            self._abort_active_cursor(type(exc).__name__)
+            raise
+        else:
+            return result
+
+    def execute(self, context: 'Context') -> str:
+        if self.cursor is not None:
+            return self._execute_with_cursor(context)
+        _resolve_exec_sql(self, context)
+        result, _, _, _ = self._dispatch_table_operation(context)
+        return result
 
     def execute_complete(
         self,
@@ -3080,7 +3681,13 @@ class SQLToTableOperator(BaseSQLOperator):
         )
         handle: BigQueryJobHandle | None = None
         bk: Any = None
+        deferred_cursor_session: CursorSession | None = None
         try:
+            raw_cs = state.get('cursor_session')
+            if self.cursor is not None and isinstance(raw_cs, Mapping):
+                deferred_cursor_session = CursorSession.from_deferred_dict(
+                    raw_cs, self.cursor.spec
+                )
             handle, state = _recover_bq_handle(
                 context,
                 event,
@@ -3088,6 +3695,14 @@ class SQLToTableOperator(BaseSQLOperator):
                 conn_id=self.source_conn,
                 durable=self.durable,
             )
+            if (
+                deferred_cursor_session is None
+                and self.cursor is not None
+                and isinstance((post_cs := state.get('cursor_session')), Mapping)
+            ):
+                deferred_cursor_session = CursorSession.from_deferred_dict(
+                    post_cs, self.cursor.spec
+                )
             conn_id = _require_conn_id(
                 state.get('conn_id') or handle.conn_id or self.source_conn, self
             )
@@ -3115,11 +3730,27 @@ class SQLToTableOperator(BaseSQLOperator):
                 timeout=timeout_s,
             )
             self._publish_outcome(context, summary)
+            self._commit_deferred_cursor(
+                cast('Mapping[str, Any]', context),
+                bk=bk,
+                summary=summary,
+                session=deferred_cursor_session,
+                state=state,
+            )
             self.log.info(summary.to_log_summary())
             default_ret = 'ddl' if self.output_table is None else str(self.output_table)
             return str(state.get('return_value') or default_ret)
-        except Exception:
-            _cleanup_claimed_shell_best_effort(bk, self.source_conn, handle, state)
+        except BaseException as exc:
+            if (
+                deferred_cursor_session is not None
+                and self.cursor is not None
+                and not deferred_cursor_session.committed
+            ):
+                CursorManager(store=self.cursor.store).abort_run(
+                    deferred_cursor_session, reason=type(exc).__name__
+                )
+            if isinstance(exc, Exception):
+                _cleanup_claimed_shell_best_effort(bk, self.source_conn, handle, state)
             raise
         finally:
             _cleanup_deferred_temp(self.log, bk, self.source_conn, handle, state)

@@ -151,6 +151,8 @@ See the [Transfers Guide](../usage/transfers/index.md) and [Core Concepts](../co
 
 ## lookback_where
 
+Prefer stateless interval-based `lookback_where(column, start_date=..., end_date=...)` or `lookback_days=...` whenever source data aligns with Airflow intervals. When cross-run watermark state is needed, pass opt-in cursor parameters (`cursor` as a `CursorWindow`, `CursorRecord`, or `CursorSpec`, plus optional `store`, `tie_column`, `tie_value`, and `inclusive`)—see [Core Concepts](../core-concepts.md#durable-incremental-cursors-and-lookback) and [Operators API Reference](operators.md#durable-incremental-cursors-airsqlcursors).
+
 ::: airsql.transfers._common.lookback_where
     options:
       show_root_heading: false

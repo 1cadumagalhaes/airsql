@@ -684,6 +684,117 @@ Each execution computes an `AttemptStagingIdentity` from `(dag_id, run_id, task_
 
 See [Replace Usage Guide](usage/query/replace.md#staged-validation-before-publishing), [Check Usage Guide](usage/query/check.md#reusing-sqlcheck-in-staged-replacements), and [Operators API Reference](reference/operators.md#staged-validation-before-publishing-airsqlstaging).
 
+## Durable Incremental Cursors and Lookback
+
+AirSQL provides durable, fenced incremental cursors in `airsql.cursors` alongside stateless predicate helpers in `lookback_where` (`airsql.transfers`). Both integrate directly with `SQLToTableOperator` and the 8 write `@sql.*` decorators without adding any new decorator (the `@sql.*` inventory remains at **17**).
+
+### 1. Stateless-First Rule
+
+Prefer stateless interval-based `lookback_where` whenever source data aligns cleanly with Airflow intervals and no cross-run watermark state is needed:
+
+```python
+from airsql.transfers import lookback_where
+
+where_sql = lookback_where(
+    'updated_at',
+    start_date='{{ data_interval_start }}',
+    end_date='{{ data_interval_end }}',
+    dialect='postgres',
+)
+# Or sliding window: lookback_where('event_date', lookback_days=3, dialect='bigquery')
+```
+
+Use durable `CursorSpec` / `IncrementalCursor` only when runs must remember the last committed watermark across runs (for example, monotonically increasing IDs, uneven arrival cadences, composite tie-breakers, or append-only tables without reliable schedule intervals).
+
+!!! note "Why XCom and `task_state_store` are not shared incremental cursors"
+    Airflow XComs and Airflow 3's `task_state_store` (`airsql._recovery.TaskStateCheckpointStore`) are scoped to a single `(dag_id, run_id, task_id, map_index)` task instance / `DagRun` for intra-run handoff and external job recovery. Neither provides a cross-run, owner-scoped, monotonically fenced watermark across sequential `DagRun`s.
+
+### 2. Explicit Ownership and Schema Contract
+
+- **`CursorOwnership` and `CursorSpec`:** Every `CursorSpec(name=..., column=..., owner=...)` binds the cursor to an explicit owner (`str` or `CursorOwnership(dag_id=..., task_id=..., target=..., owner_id=...)`, also constructed via `CursorOwnership.for_task(...)` or `CursorOwnership.from_context(...)`). `CursorOwnership.canonical()` produces a deterministic canonical JSON string (`json.dumps(..., sort_keys=True, separators=(',', ':'))`) so distinct DAGs, tasks, or targets cannot silently share or clobber a cursor; ownership mismatches raise `CursorOwnershipError`.
+- **Typed value contract (`value_type`):** Cursors support `'timestamp'` (normalized to UTC ISO-8601 strings), `'date'` (`YYYY-MM-DD`), `'int'` (non-boolean integers), and `'string'` (non-empty safe strings; `lookback` and `max_lateness` are unsupported for `'string'`).
+- **Bootstrap (`initial_value`):** When no persisted value exists yet, `initial_value` sets an inclusive lower bound (`>=`) on the first run.
+- **Schema drift rejection:** Persisted `CursorRecord`s store `(column, value_type)`. Any mismatch against `CursorSpec` raises `CursorConfigurationError` rather than reading or advancing under an incompatible schema.
+
+### 3. Lookback Overlap, Tie Handling, and Late-Arrival Policies
+
+| Policy / Field | Behavior |
+|----------------|----------|
+| **`lookback`** | Optional overlap subtracted from the stored watermark (`timedelta` for `'timestamp'`, non-negative whole-day `timedelta` or `int` days for `'date'`, non-negative `int` for `'int'`). Lower bounds are clamped at `initial_value`, and persisted watermarks advance monotonically without regressing. |
+| **`tie_policy='inclusive'`** | Default (`>=`). Re-reads boundary ties safely when paired with idempotent `Merge`, `DeleteInsert`, or `Replace` modes. (Combining non-zero `lookback` or `'inclusive'` with `Append` logs a warning.) |
+| **`tie_policy='strict'`** | Uses strict `>` on `column`. Rejects non-zero `lookback` with `CursorConfigurationError`. |
+| **`tie_policy='composite'`** | Requires `tie_column` (distinct from `column`) and emits `(col > v OR (col = v AND tie_col > tv))` for PostgreSQL and BigQuery. Applied **only** to steady-state forward runs when `previous_tie_value` is present—never leaked onto `is_backfill`, `lookback_applied`, `is_initial`, or `is_duplicate_retry` windows. |
+| **`late_arrival_policy` + `max_lateness`** | Evaluates `observation.min_value` against `current_value - max_lateness` (defaulting `max_lateness` to `lookback`): `'reprocess_window'` (default) and `'warn'` log a warning; `'ignore'` is silent; `'fail'` aborts the lease without advancing and raises `LateArrivalError`. |
+| **`advance_on_empty`** | Defaults to `False`, leaving the stored watermark and `last_run_id`/`last_window_*` unchanged when a run loads 0 rows or observes no `max_value`. Setting `advance_on_empty=True` advances to `window.upper_bound` only when an explicit `upper_bound` is set. |
+
+### 4. Confirmed-Publication Advancement, Concurrency Protection, and CAS Fencing
+
+- **Confirmed publication only:** Forward cursors advance **only** after the write succeeds (or after `execute_complete()` finalizes a deferred BigQuery job). Cursors never advance on `dry_run=True`, write failures, staged-validation failures (including `post_publish_checks`), or `AirflowSkipException`—active leases are aborted cleanly instead.
+- **Leases and fencing tokens:** `CursorManager.begin_run()` acquires a time-bounded `CursorLease` (`lease_ttl`, default 1 hour) and increments both `version` and a monotonic `fencing_token`. Concurrent runs while an unexpired lease is held raise `CursorConcurrencyError`; compare-and-swap (CAS) version or fencing mismatches raise `CursorConflictError` (preventing zombie writers from committing after lease loss or reset). A retry of the **same** `run_id` and owner with a higher `try_number` can reclaim its prior attempt's lease after a worker crash.
+- **Stores (`CursorStore`):** `InMemoryCursorStore` provides a thread-safe in-memory store for tests and single-process runs. `AirflowVariableCursorStore` persists canonical JSON records in Airflow Variables using a process-local lock and read-after-write verification. Because Airflow 3 Task SDK `Variable` RPC does not expose atomic server-side compare-and-swap across independent worker processes, `AirflowVariableCursorStore` provides **best-effort CAS**; configure `max_active_runs=1` on the DAG or supply a database-backed `CursorStore` when strict multi-writer distributed linearizability is required.
+- **Duplicate retry policies (`duplicate_retry_policy`):** When `record.last_run_id` matches the incoming `run_id`: `'replay_window'` (default) acquires a lease and replays `last_window_lower..last_window_upper`; `'noop'` skips the duplicate write, suppresses AirSQL auto-outlets, and completes without advancing; `'fail'` raises `DuplicateCursorRunError`.
+
+```python
+from datetime import timedelta
+
+from airflow.sdk import DAG
+
+from airsql import Table, sql
+from airsql.cursors import CursorOwnership, CursorSpec, IncrementalCursor
+
+orders_spec = CursorSpec(
+    name='orders_pg_to_bq',
+    column='updated_at',
+    owner=CursorOwnership.for_task(
+        dag_id='orders_sync',
+        task_id='merge_orders',
+        target='analytics.orders',
+    ),
+    value_type='timestamp',
+    initial_value='2026-01-01T00:00:00Z',
+    lookback=timedelta(minutes=15),
+    tie_policy='composite',
+    tie_column='order_id',
+)
+
+orders_cursor = IncrementalCursor(
+    spec=orders_spec,
+    upper_bound='{{ data_interval_end }}',
+)
+
+
+@sql.merge(
+    output_table=Table(conn_id='postgres_conn', table_name='analytics.orders'),
+    conflict_columns=['order_id'],
+    source_conn='postgres_conn',
+    cursor=orders_cursor,
+)
+def merge_orders():
+    return """
+    SELECT order_id, updated_at, total_amount
+    FROM raw.orders
+    WHERE {{ cursor_where }}
+    """
+```
+
+### 5. Isolated Backfills and Explicit Reset
+
+- **Backfill isolation (`BackfillRange` and `detect_backfill_range`):** Passing `IncrementalCursor(..., backfill=BackfillRange(...))` or running an Airflow backfill (`run_type == 'backfill'` or `run_id` starting with `'backfill__'` when `detect_airflow_backfill=True`) resolves an isolated `CursorWindow(is_backfill=True)` without acquiring a forward lease (`fencing_token=0`), without conflicting with active forward runs, and without modifying the stored forward watermark. `detect_backfill_range()` fails closed with `CursorConfigurationError` if `data_interval_start` or `data_interval_end` is missing or if `value_type` is `'int'` or `'string'` (pass an explicit `BackfillRange` instead).
+- **Explicit reset (`reset_cursor` / `CursorManager.reset`):** Rewinding or clearing a cursor requires a non-empty `reason`, verifies ownership and ensures no unexpired lease is held (unless `force=True`), clears `last_run_id` / `last_window_*` / `active_lease`, increments `reset_count`, and bumps both `version` and `fencing_token` for anti-ABA zombie fencing.
+
+### 6. Recovery Playbook for Non-Atomic Destinations
+
+Because warehouse writes and `CursorStore` commits live in separate systems without two-phase commit (2PC), two failure windows can occur:
+
+1. **Crash before cursor commit (partial or full destination write, cursor not advanced):** The lease remains until `lease_ttl` expires (or is reclaimed by the next `try_number` of the same `run_id`). On retry, the cursor re-processes the unadvanced window—safe and at-least-once with `Merge`, `DeleteInsert`, or `Replace`. For non-idempotent `Append`, deduplicate downstream or delete the partial window before retrying.
+2. **Crash after cursor commit (destination write and cursor commit succeeded, worker died before Airflow marked the task `SUCCESS`):** Detected because `record.last_run_id == run_id`. Choose `duplicate_retry_policy` to match your target: `'replay_window'` for idempotent `Merge`/`DeleteInsert`/`Replace`, `'noop'` to skip the duplicate write on `Append` (suppressing duplicate auto-outlets), or `'fail'` (`DuplicateCursorRunError`) to require manual reconciliation.
+
+**Operator reconciliation checklist:**
+
+1. Inspect the persisted state via `record = store.get(cursor_name)` (`value`, `last_run_id`, `last_window_lower`, `last_window_upper`, `last_rows_loaded`, `active_lease`, `version`, `fencing_token`).
+2. Compare `last_window_lower`..`last_window_upper` against the destination table (deduplicate or delete any duplicate/partial rows on `Append` targets).
+3. Run an isolated `BackfillRange(start=..., end=...)` to repair missing historical slices without touching the forward cursor, or call `reset_cursor(spec, store=store, to_value=..., reason='...')` to move the forward watermark explicitly (wait for `active_lease.expires_at` or pass `force=True` only after confirming the previous worker is dead).
+
 ## Files and Templates
 
 AirSQL uses `File` objects for managing SQL files with Jinja templating support.
@@ -998,7 +1109,7 @@ Per Airflow's `DecoratedOperator`, parameters named after Airflow context keys (
 
 ### SQL Trust Boundary
 
-Raw SQL predicates (`where`, `delete_where`, `update_where`) are trusted DAG-authored SQL fragments rather than end-user inputs. By contrast, `lookback_where` restricts templated date and timestamp macros to an explicit allowlist (`ds`, `prev_ds`, `next_ds`, `yesterday_ds`, `tomorrow_ds`, `ds_nodash`, `prev_ds_nodash`, `next_ds_nodash`, `ts`, `ts_nodash`, `logical_date`, `data_interval_start`, `data_interval_end`, and `macros.ds_add(ds, <offset>)`).
+Raw SQL predicates (`where`, `delete_where`, `update_where`) are trusted DAG-authored SQL fragments rather than end-user inputs. By contrast, `lookback_where` restricts templated date and timestamp macros to an explicit allowlist (`ds`, `prev_ds`, `next_ds`, `yesterday_ds`, `tomorrow_ds`, `ds_nodash`, `prev_ds_nodash`, `next_ds_nodash`, `ts`, `ts_nodash`, `logical_date`, `data_interval_start`, `data_interval_end`, and `macros.ds_add(ds, <offset>)`), and cursor-aware `lookback_where` applies the same strict column identifier validation while rejecting SQL injection syntax (`'`, `"`, `` ` ``, `;`, `--`, `/*`) and control characters in string cursor literals.
 
 ### Cross-Database Memory Considerations
 
