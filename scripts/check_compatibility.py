@@ -56,6 +56,7 @@ TRACKED_PACKAGES: tuple[str, ...] = (
     'db-dtypes',
     'sqlglot',
     'duckdb',
+    'datafusion',
 )
 
 DOCUMENTED_INCOMPATIBILITIES: tuple[dict[str, str], ...] = (
@@ -174,6 +175,7 @@ PROFILES: tuple[str, ...] = (
     'analysis',
     'trino',
     'duckdb',
+    'datafusion',
 )
 
 _CORE_REQUIRED: tuple[str, ...] = (
@@ -259,6 +261,15 @@ _PROFILE_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'openlineage_facets',
         ),
     ),
+    'datafusion': (
+        _CORE_REQUIRED,
+        (
+            'upstream_kwargs_postgres',
+            'upstream_kwargs_google',
+            'xcom_serde_dataframe',
+            'openlineage_facets',
+        ),
+    ),
 }
 
 _EXTRAS_MODULES: dict[str, str] = {
@@ -274,6 +285,7 @@ _EXTRAS_MODULES: dict[str, str] = {
     'trino': 'airflow.providers.trino',
     'trino_client': 'trino',
     'duckdb': 'duckdb',
+    'datafusion': 'datafusion',
 }
 _ALL_EXTRAS_PRESENT: tuple[str, ...] = tuple(_EXTRAS_MODULES)
 _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -290,7 +302,7 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'google',
             'bigquery_client',
         ),
-        ('openlineage', 'trino', 'trino_client', 'duckdb'),
+        ('openlineage', 'trino', 'trino_client', 'duckdb', 'datafusion'),
     ),
     'core': ((), _ALL_EXTRAS_PRESENT),
     'postgres': (
@@ -306,6 +318,7 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'trino',
             'trino_client',
             'duckdb',
+            'datafusion',
         ),
     ),
     'bigquery': (
@@ -318,6 +331,7 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'trino',
             'trino_client',
             'duckdb',
+            'datafusion',
         ),
     ),
     'dataframe': (
@@ -333,6 +347,7 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'trino',
             'trino_client',
             'duckdb',
+            'datafusion',
         ),
     ),
     'openlineage': (
@@ -349,6 +364,7 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'trino',
             'trino_client',
             'duckdb',
+            'datafusion',
         ),
     ),
     'analysis': (
@@ -365,6 +381,7 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'trino',
             'trino_client',
             'duckdb',
+            'datafusion',
         ),
     ),
     'trino': (
@@ -379,6 +396,7 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'openlineage',
             'sqlglot',
             'duckdb',
+            'datafusion',
         ),
     ),
     'duckdb': (
@@ -395,6 +413,23 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'sqlglot',
             'trino',
             'trino_client',
+            'datafusion',
+        ),
+    ),
+    'datafusion': (
+        ('datafusion', 'pyarrow'),
+        (
+            'psycopg',
+            'pandas',
+            'db_dtypes',
+            'postgres',
+            'google',
+            'bigquery_client',
+            'openlineage',
+            'sqlglot',
+            'trino',
+            'trino_client',
+            'duckdb',
         ),
     ),
 }
@@ -856,6 +891,38 @@ def _check_example_dags_parse(repo_root: Path) -> str:
     else:
         details.append(f'docs example absent at {docs}')
     details.append(_verify_representative_dag())
+    preload_dag_path = repo_root / 'examples' / 'file_check_preload_dag.py'
+    if preload_dag_path.is_file():
+        spec = importlib.util.spec_from_file_location(
+            'airsql_compat_file_check_preload_dag', preload_dag_path
+        )
+        _assert_condition(
+            spec is not None and spec.loader is not None,
+            f'Could not create import spec for {preload_dag_path}',
+        )
+        assert spec is not None  # noqa: S101
+        assert spec.loader is not None  # noqa: S101
+        before_df = 'datafusion' in sys.modules
+        before_pa = 'pyarrow' in sys.modules
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _assert_condition(
+            before_df or 'datafusion' not in sys.modules,
+            'file_check_preload_dag.py eagerly imported datafusion',
+        )
+        _assert_condition(
+            before_pa or 'pyarrow' not in sys.modules,
+            'file_check_preload_dag.py eagerly imported pyarrow',
+        )
+        preload_dag = getattr(module, 'dag', None)
+        preload_tasks = set(getattr(preload_dag, 'task_ids', ()))
+        _assert_condition(
+            bool(preload_tasks),
+            'file_check_preload_dag.py did not expose a DAG with tasks',
+        )
+        details.append(
+            f'file_check_preload_dag.py parsed with {len(preload_tasks)} tasks'
+        )
     return '; '.join(details)
 
 
@@ -2175,6 +2242,7 @@ def _verify_extras_contract() -> None:
             'analysis',
             'trino',
             'duckdb',
+            'datafusion',
         },
         f'CANONICAL_EXTRAS keys changed: {sorted(CANONICAL_EXTRAS)}',
     )
@@ -2196,6 +2264,10 @@ def _verify_extras_contract() -> None:
         f'duckdb floor changed: {CANONICAL_EXTRAS["duckdb"]}',
     )
     _assert_condition(
+        CANONICAL_EXTRAS['datafusion'] == ('datafusion>=50.0.0',),
+        f'datafusion floor changed: {CANONICAL_EXTRAS["datafusion"]}',
+    )
+    _assert_condition(
         EXTRA_ALIASES == {'google': 'bigquery', 'pandas': 'dataframe'},
         f'EXTRA_ALIASES changed: {EXTRA_ALIASES}',
     )
@@ -2211,6 +2283,7 @@ def _verify_extras_contract() -> None:
             'analysis',
             'trino',
             'duckdb',
+            'datafusion',
             'all',
         },
         f'OPTIONAL_EXTRAS keys changed: {sorted(OPTIONAL_EXTRAS)}',
@@ -2299,6 +2372,26 @@ def _verify_extras_contract() -> None:
     ):
         _assert_condition(
             token in str(duckdb_error),
+            f'MissingExtraError guidance missing {token!r}',
+        )
+    datafusion_error = MissingExtraError(
+        package='datafusion',
+        extra='datafusion',
+        feature='File @sql.check DataFusion execution',
+    )
+    _assert_condition(
+        isinstance(datafusion_error, ImportError)
+        and datafusion_error.package == 'datafusion'
+        and datafusion_error.extra == 'datafusion',
+        'MissingExtraError attributes changed for datafusion extra',
+    )
+    for token in (
+        'airsql[datafusion]',
+        'uv add "airsql[datafusion]"',
+        'pip install "airsql[datafusion]"',
+    ):
+        _assert_condition(
+            token in str(datafusion_error),
             f'MissingExtraError guidance missing {token!r}',
         )
 
@@ -2474,6 +2567,25 @@ def _verify_absent_extra_entrypoints(profile: str) -> None:
                 'duckdb',
                 f'{profile}: DuckDBBackend.read_records',
             )
+    if 'datafusion' in absent:
+        from airflow.sdk import ObjectStoragePath  # noqa: PLC0415
+
+        from airsql.operators import SQLCheckOperator  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as tmp:
+            op = SQLCheckOperator(
+                task_id='compat_missing_datafusion',
+                sql='SELECT COUNT(*) > 0 FROM orders',
+                file_sources={
+                    'orders': ObjectStoragePath(f'file://{tmp}/orders.parquet')
+                },
+                allowed_directories=(Path(tmp),),
+            )
+            _expect_missing_extra(
+                lambda: op.execute({}),
+                'datafusion',
+                f'{profile}: SQLCheckOperator file check',
+            )
 
 
 def _assert_no_sqlglot_types(value: object) -> None:
@@ -2530,8 +2642,9 @@ def _verify_optional_engines_lazy_import() -> None:
         'import sys\n'
         'import airsql.backends.trino, airsql.backends.duckdb\n'
         'import airsql.planner.trino_catalog, airsql.planner.local_duckdb\n'
+        'import airsql._file_checks, airsql.checks, airsql.operators, airsql.decorators\n'
         # Airflow 3's providers_discovery loads get_provider_info while the hook and client modules stay lazy.
-        "for mod in ('trino', 'airflow.providers.trino.hooks', 'airflow.providers.trino.hooks.trino', 'duckdb'):\n"
+        "for mod in ('trino', 'airflow.providers.trino.hooks', 'airflow.providers.trino.hooks.trino', 'duckdb', 'datafusion', 'airflow.providers.common.sql.datafusion', 'airflow.providers.common.sql.datafusion.engine'):\n"
         "    assert mod not in sys.modules, f'eagerly imported {mod}'\n"
         "sys.stdout.write('OPTIONAL_ENGINES_LAZY_OK')\n"
     )
@@ -2670,6 +2783,86 @@ def _verify_duckdb_smoke() -> None:
         else:
             raise AssertionError(
                 'DuckDB smoke did not reject outside-root file with PermissionError'
+            )
+
+
+def _verify_datafusion_smoke() -> None:
+    import pyarrow as pa  # noqa: PLC0415
+    import pyarrow.parquet as pq  # noqa: PLC0415
+    from airflow.exceptions import AirflowException  # noqa: PLC0415
+    from airflow.sdk import ObjectStoragePath  # noqa: PLC0415
+
+    from airsql.operators import SQLCheckOperator  # noqa: PLC0415
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        approved_dir = tmp_path / 'approved'
+        approved_dir.mkdir()
+        parquet_path = approved_dir / 'orders.parquet'
+        outside_path = tmp_path / 'outside.parquet'
+        amounts = [10] * 125 + [-5] + [10] * 24
+        table = pa.table({'id': list(range(150)), 'amount': amounts})
+        pq.write_table(table, parquet_path)
+        pq.write_table(table, outside_path)
+
+        pass_op = SQLCheckOperator(
+            task_id='compat_df_pass',
+            sql='SELECT COUNT(*) = 150 FROM orders',
+            file_sources={'orders': ObjectStoragePath(f'file://{parquet_path}')},
+            allowed_directories=(approved_dir,),
+        )
+        pass_op.execute({})
+        stats = pass_op.last_file_check_stats
+        _assert_condition(
+            stats is not None
+            and stats.residual_spill_files == 0
+            and stats.residual_spill_bytes == 0,
+            f'DataFusion smoke left residual spill files: {stats!r}',
+        )
+
+        fail_op = SQLCheckOperator(
+            task_id='compat_df_fail',
+            sql='SELECT COUNT(*) = 0 FROM orders WHERE amount < 0',
+            file_sources={'orders': ObjectStoragePath(f'file://{parquet_path}')},
+            allowed_directories=(approved_dir,),
+        )
+        try:
+            fail_op.execute({})
+        except AirflowException:
+            pass
+        else:
+            raise AssertionError(
+                'DataFusion smoke did not fail on violation past row 100'
+            )
+
+        ddl_op = SQLCheckOperator(
+            task_id='compat_df_ddl',
+            sql=(
+                f"CREATE EXTERNAL TABLE bad STORED AS PARQUET LOCATION '{parquet_path}'"
+            ),
+            file_sources={'orders': ObjectStoragePath(f'file://{parquet_path}')},
+            allowed_directories=(approved_dir,),
+        )
+        ddl_rejected = False
+        try:
+            ddl_op.execute({})
+        except Exception as exc:  # noqa: BLE001
+            ddl_rejected = bool(str(exc))
+        _assert_condition(ddl_rejected, 'DataFusion smoke did not reject DDL query')
+
+        outside_op = SQLCheckOperator(
+            task_id='compat_df_outside',
+            sql='SELECT COUNT(*) > 0 FROM orders',
+            file_sources={'orders': ObjectStoragePath(f'file://{outside_path}')},
+            allowed_directories=(approved_dir,),
+        )
+        try:
+            outside_op.execute({})
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError(
+                'DataFusion smoke did not reject outside-root file with PermissionError'
             )
 
 
@@ -2951,6 +3144,13 @@ def _check_optional_extras_boundaries(profile: str) -> str:
         _verify_trino_smoke()
     if 'duckdb' in present and profile in {'duckdb', 'minimum', 'current', 'all'}:
         _verify_duckdb_smoke()
+    if 'datafusion' in present and profile in {
+        'datafusion',
+        'minimum',
+        'current',
+        'all',
+    }:
+        _verify_datafusion_smoke()
     return (
         f'{profile}: {len(present)} module(s) present, '
         f'{len(absent)} module(s) absent; extras contract valid'
