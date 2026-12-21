@@ -146,3 +146,8 @@ All 13 SQL decorators (`query`, `append`, `replace`, `truncate`, `merge`, `delet
       show_root_heading: false
       show_source: false
       members: false
+
+### File Check Parameters & Reusable Quality Rules
+
+- **Object-storage file checks (`airsql[datafusion]`):** `@sql.check` accepts keyword-only `file_sources`, `file_check_policy` (`FileCheckPolicy`), `allowed_directories`, and `storage_conn_id` to evaluate read-only SQL assertions over local or `ObjectStoragePath` files with DataFusion (`datafusion` is optional and lazily imported). `file_sources` is mutually exclusive with database `conn_id` / `source_conn` and `deferrable=True`, and populates `.operator.last_file_check_stats` (`FileCheckExecutionStats`) at runtime.
+- **Reusable quality rule namespace (`@sql.check.not_null`, `@sql.check.unique`, `@sql.check.freshness`):** Exposed as methods on `sql.check` while preserving `inspect.signature(sql.check)` and keeping the top-level `@sql.*` decorator inventory at **17**. Uncalled rule-decorated functions work directly in `@sql.replace(..., checks=[...])` and support dynamic task mapping via `.expand(...)` (alongside the same file-check keyword arguments and `timeout_seconds`). See [Data Quality Checks](../usage/query/check.md) for rule semantics and examples.

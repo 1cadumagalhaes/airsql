@@ -275,6 +275,130 @@ Consulte [Conceitos Fundamentais](../core-concepts.md#cursores-incrementais-dura
       show_source: false
       members: false
 
+## Regras de Qualidade Reutilizáveis e Verificações de Arquivos (airsql.checks)
+
+O `SQLCheckOperator` (e o `@sql.check`) suporta tanto definições reutilizáveis `QualityRule` (`NotNullRule`, `UniqueRule`, `FreshnessRule` ou as funções auxiliares `not_null`, `unique`, `freshness`) quanto verificações de arquivos via DataFusion sobre `ObjectStoragePath` / caminhos locais quando o extra opcional `airsql[datafusion]` está instalado:
+
+- `file_sources: Mapping[str, Any] | None = None` — entradas nomeadas de arquivo ou object storage (`FileCheckSource`, `ObjectStoragePath`, `str` ou `Path`); mutuamente exclusivo com `conn_id` / `source_conn` e `deferrable=True`.
+- `file_check_policy: FileCheckPolicy | None = None` — política de execução limitada no DataFusion (`memory_limit_mb`, `max_spill_mb`, `threads`, headroom de memória do SO, `strict_single_column`, `allow_remote_object_stores`, `parquet_pruning`).
+- `allowed_directories: Sequence[str | Path] | None = None` — diretórios locais aprovados aplicados por `validate_approved_path()`.
+- `storage_conn_id: str | None = None` — ID de conexão padrão do Airflow para origens em object storage remoto.
+- `last_file_check_stats: FileCheckExecutionStats | None` — telemetria preenchida no `SQLCheckOperator` após a execução de um check de arquivo.
+
+Veja [Verificações de Qualidade de Dados](../usage/query/check.md) para semântica das regras, guardas de segurança e exemplos de DAG pré-carga.
+
+### QualityRule
+
+::: airsql.checks.QualityRule
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### NotNullRule
+
+::: airsql.checks.NotNullRule
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### UniqueRule
+
+::: airsql.checks.UniqueRule
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### FreshnessRule
+
+::: airsql.checks.FreshnessRule
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### not_null
+
+::: airsql.checks.not_null
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### unique
+
+::: airsql.checks.unique
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### freshness
+
+::: airsql.checks.freshness
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### FileCheckSource
+
+::: airsql.checks.FileCheckSource
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### FileCheckPolicy
+
+::: airsql.checks.FileCheckPolicy
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### FileCheckExecutionStats
+
+::: airsql.checks.FileCheckExecutionStats
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### SpillCapExceededError
+
+::: airsql.checks.SpillCapExceededError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### BulkMaterializationError
+
+::: airsql.checks.BulkMaterializationError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### SpillDirectoryGuard
+
+::: airsql.checks.SpillDirectoryGuard
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### validate_approved_path
+
+::: airsql.checks.validate_approved_path
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
 ## BaseSQLOperator
 
 ::: airsql.operators.BaseSQLOperator
