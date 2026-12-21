@@ -2320,3 +2320,37 @@ class TestDurableCursorOperatorWiring:
             if not name.startswith('_') and callable(getattr(SQLDecorators, name))
         ]
         assert len(public_methods) == 17
+
+    def test_sql_check_operator_nan_failure_and_rule_file_parity(
+        self, tmp_path: Path, conn_registry: dict[str, str]
+    ) -> None:
+        from decimal import Decimal  # noqa: PLC0415
+
+        from airsql.checks import not_null  # noqa: PLC0415
+
+        _ = conn_registry
+        for nan_val in (float('nan'), Decimal('NaN')):
+            op = SQLCheckOperator(
+                task_id='nan_check',
+                sql='SELECT 1',
+                source_conn='postgres_conn',
+            )
+            with pytest.raises(AirflowException, match='Test failed'):
+                op._evaluate_check_rows([(nan_val,)], sql_label='SELECT 1')
+
+        orders = Table(conn_id='postgres_conn', table_name='public.orders')
+        rule_op = SQLCheckOperator(
+            task_id='rule_op',
+            sql=not_null(orders, ['id']),
+        )
+        assert rule_op.conn_id == 'postgres_conn'
+        assert rule_op._quality_rule is not None
+
+        file_op = SQLCheckOperator(
+            task_id='file_op',
+            sql='SELECT TRUE',
+            file_sources={'orders': tmp_path / 'orders.parquet'},
+            allowed_directories=[tmp_path],
+        )
+        assert file_op.conn_id is None
+        assert 'orders' in file_op.file_sources
