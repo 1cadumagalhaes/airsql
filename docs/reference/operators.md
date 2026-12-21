@@ -40,6 +40,24 @@ See the [Planner API Reference](planner.md#cross-database-join-materialization-w
 
 See [Core Concepts](../core-concepts.md#asset-lineage-write-metrics-and-dry-run-semantics) for the full canonical URI contract, legacy migration notes, and OpenLineage details.
 
+## DAG Bundle Resolution and Paired Artifacts
+
+`BaseSQLOperator` (and subclasses), `SQLCheckOperator`, `_SQLExportOperator`, and the 14 SQL `@sql.*` decorators (`@sql.query`, `@sql.append`, `@sql.replace`, `@sql.truncate`, `@sql.merge`, `@sql.delete_insert`, `@sql.ddl`, `@sql.dataframe`, `@sql.records`, `@sql.scalar`, `@sql.check`, `@sql.extract_and_load`, `@sql.extract_and_merge`, `@sql.export` — total decorator count unchanged at 17; `@sql.load_dataframe`, `@sql.merge_dataframe`, and `@sql.load` do not execute SQL files or manifests) accept:
+
+- `bundle_manifest: str | Path | None = None` — optional path to a JSON manifest file inside the active Airflow 3 DAG bundle.
+- `require_manifest_version: bool = False` — when `True`, reject manifests that omit `bundle_version`.
+- `prefer_compiled_sql: bool = False` — when `True`, execute `compiled_path` from the matching manifest entry when present instead of raw SQL.
+
+Runtime behavior:
+
+- **Inspection attributes:** `last_active_bundle: ActiveBundle | None` and `last_bundle_artifact: PairedBundleArtifact | None` are `None` at parse time, populated at task render/execute time for bundle-resolved SQL, and cleared when switching to inline SQL.
+- **Manifest conflict check:** When both `File.manifest_path` and `bundle_manifest` are supplied, paths are normalized via `Path` and mismatched values raise `ValueError`.
+- **Templated manifest rendering:** `bundle_manifest` is rendered with Jinja before lookup even when `context` is empty, as long as `template_vars` or bound function arguments supply the template values.
+- **Fail-closed inline validation:** Setting `bundle_manifest` with inline SQL (or a string returned from a decorated callable) fails closed with `BundleResolutionError` when no active DAG bundle is available.
+- **Zero parse-time I/O:** No `BaseHook.get_connection()`, warehouse/database queries, `DagBundlesManager` calls, or disk reads happen at DAG parse time.
+
+See [Core Concepts](../core-concepts.md#dag-bundle-version-resolution) for bundle lookup order, versioned vs. unversioned semantics, manifest schema, and exception reference.
+
 ## BaseSQLOperator
 
 ::: airsql.operators.BaseSQLOperator

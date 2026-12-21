@@ -17,17 +17,23 @@ from airflow.sdk.definitions.context import context_merge
 from airsql import _file_io, modes
 from airsql import operators as _ops
 from airsql._assets import AssetPartitionKeyInput, render_asset_partition_key
+from airsql.bundles import (
+    BundleLookupOptions,
+    resolve_active_bundle,
+    resolve_paired_bundle_artifacts,
+)
 from airsql.definition import (
     CallableSQL,
     SQLFileSource,
-    materialize_callable_sql,
-    resolve_file_sql,
+    resolve_file_artifact,
 )
+from airsql.file import File
 
 if TYPE_CHECKING:
     from airflow.sdk import Asset, Context
     from airflow.sdk.bases.decorator import TaskDecorator
 
+    from airsql.bundles import ActiveBundle, PairedBundleArtifact
     from airsql.definition import SQLProvider, SQLTransformationDefinition
     from airsql.planner.capabilities import ConnectorCapabilities
     from airsql.storage import StoragePathLike
@@ -117,6 +123,13 @@ _PLANNING_METADATA_POP_KEYS = (
     'source_stats',
     'endpoint_capabilities',
     'federation_mappings',
+)
+
+
+_BUNDLE_POP_KEYS = (
+    'bundle_manifest',
+    'require_manifest_version',
+    'prefer_compiled_sql',
 )
 
 
@@ -215,6 +228,11 @@ class _SQLCallableMixin(DecoratedOperator):
     definition: 'SQLTransformationDefinition'
     template_vars: dict[str, Any]
     source_table: object
+    bundle_manifest: str | None
+    require_manifest_version: bool
+    prefer_compiled_sql: bool
+    last_active_bundle: 'ActiveBundle | None'
+    last_bundle_artifact: 'PairedBundleArtifact | None'
 
     def __init__(
         self,
@@ -225,6 +243,9 @@ class _SQLCallableMixin(DecoratedOperator):
         sql_file: str | None = None,
         sql_search_dirs: Sequence[str] = (),
         sql_caller_dir: str | None = None,
+        bundle_manifest: str | Path | None = None,
+        require_manifest_version: bool = False,
+        prefer_compiled_sql: bool = False,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         args = tuple(op_args or ())
@@ -236,6 +257,11 @@ class _SQLCallableMixin(DecoratedOperator):
                 caller_dir=None if sql_caller_dir is None else str(sql_caller_dir),
                 search_dirs=tuple(str(entry) for entry in sql_search_dirs),
                 append_sql_suffix=True,
+                manifest_path=(
+                    str(bundle_manifest) if bundle_manifest is not None else None
+                ),
+                require_manifest_version=require_manifest_version,
+                prefer_compiled=prefer_compiled_sql,
             )
         super().__init__(
             python_callable=python_callable,
@@ -244,6 +270,9 @@ class _SQLCallableMixin(DecoratedOperator):
             sql=SET_DURING_EXECUTION,
             _sql_provider=provider,
             _extra_input_containers=(args, call_kwargs),
+            bundle_manifest=bundle_manifest,
+            require_manifest_version=require_manifest_version,
+            prefer_compiled_sql=prefer_compiled_sql,
             **kwargs,
         )
         self._fields_rendered: bool = False
@@ -324,11 +353,79 @@ class _SQLCallableMixin(DecoratedOperator):
         call_context: dict[str, Any] = {**op_kwargs, **dict(context)}
         context_merge(cast('Context', call_context), op_kwargs)
         call_kwargs = determine_kwargs(self.python_callable, args, call_context)
-        raw_sql, file_vars = materialize_callable_sql(
-            self.python_callable, args, call_kwargs
-        )
         bound = _bound_args(self.python_callable, args, call_kwargs)
+        result = self.python_callable(*args, **call_kwargs)
+        raw_sql, file_vars = self._materialize_callable_result(result, context, bound)
         return raw_sql, file_vars, bound
+
+    def _path_renderer(
+        self,
+        context: Mapping[str, Any],
+        bound: Mapping[str, Any],
+    ) -> Callable[[str], str]:
+        path_rctx: dict[str, Any] = {**dict(context), **self.template_vars, **bound}
+        if 'params' in path_rctx:
+            path_rctx['params'] = _ops._sanitize_template_values(path_rctx['params'])
+        return _ops._make_renderer(self, path_rctx, self._jinja_env)
+
+    def _materialize_callable_result(
+        self,
+        result: object,
+        context: Mapping[str, Any],
+        bound: Mapping[str, Any],
+    ) -> tuple[str, dict[str, Any]]:
+        render_fn = self._path_renderer(context, bound)
+        if isinstance(result, str):
+            self.last_active_bundle = None
+            self.last_bundle_artifact = None
+            _ops._validate_inline_bundle_manifest(self, context, render_fn)
+            return result, {}
+        if isinstance(result, File):
+            return self._read_returned_file(result, context, render_fn)
+        raise ValueError(
+            f'Decorated function {getattr(self.python_callable, "__name__", "unknown")} '
+            'must return a SQL string or airsql.File.'
+        )
+
+    def _read_returned_file(
+        self,
+        sql_file: File,
+        context: Mapping[str, Any],
+        render_fn: Callable[[str], str] | None,
+    ) -> tuple[str, dict[str, Any]]:
+        merged_manifest = _ops._merge_manifest_opt(
+            sql_file.manifest_path, self.bundle_manifest
+        )
+        effective_manifest = (
+            render_fn(merged_manifest)
+            if merged_manifest is not None and render_fn is not None
+            else merged_manifest
+        )
+        req_version = sql_file.require_manifest_version or self.require_manifest_version
+        prefer_compiled = sql_file.prefer_compiled or self.prefer_compiled_sql
+        if effective_manifest is not None:
+            paired = resolve_paired_bundle_artifacts(
+                sql_file.file_path,
+                context=context,
+                manifest_path=effective_manifest,
+                options=BundleLookupOptions(
+                    base_path=sql_file.base_path,
+                    caller_dir=sql_file._caller_dir,
+                    require_manifest_version=req_version,
+                    prefer_compiled=prefer_compiled,
+                ),
+            )
+            sql_file._last_bundle_artifact = paired
+            self.last_active_bundle = paired.bundle
+            self.last_bundle_artifact = paired
+            return paired.select_sql(prefer_compiled=prefer_compiled), dict(
+                sql_file.variables
+            )
+        active = resolve_active_bundle(context) if context else None
+        raw_sql = sql_file.read_content(context=context, bundle=active)
+        self.last_active_bundle = active
+        self.last_bundle_artifact = None
+        return raw_sql, dict(sql_file.variables)
 
     def _read_sql_file(
         self,
@@ -336,13 +433,15 @@ class _SQLCallableMixin(DecoratedOperator):
         context: Mapping[str, Any],
         bound: Mapping[str, Any],
     ) -> str:
-        path_rctx: dict[str, Any] = {**dict(context), **self.template_vars, **bound}
-        if 'params' in path_rctx:
-            path_rctx['params'] = _ops._sanitize_template_values(path_rctx['params'])
-        render_fn = (
-            _ops._make_renderer(self, path_rctx, self._jinja_env) if path_rctx else None
+        render_fn = self._path_renderer(context, bound)
+        raw_sql, active_bundle, paired_artifact = resolve_file_artifact(
+            provider,
+            render_fn=render_fn,
+            context=context,
         )
-        return resolve_file_sql(provider, render_fn=render_fn)
+        self.last_active_bundle = active_bundle
+        self.last_bundle_artifact = paired_artifact
+        return raw_sql
 
 
 class _SQLQueryDecoratedOperator(_SQLCallableMixin, _ops.SQLQueryOperator):
@@ -676,7 +775,7 @@ def _apply_operator_kwarg_splits(
 ) -> None:
     """Move planning metadata and table-write options out of template vars."""
     if issubclass(cls, (_ops.BaseSQLOperator, _ops.SQLCheckOperator)):
-        for key in _PLANNING_METADATA_POP_KEYS:
+        for key in (*_PLANNING_METADATA_POP_KEYS, *_BUNDLE_POP_KEYS):
             if key in clean:
                 init_kwargs[key] = clean.pop(key)
     if issubclass(cls, _ops.SQLToTableOperator):

@@ -680,6 +680,126 @@ def daily_report(date_param):  # Available in template as {{ date_param }}
     pass
 ```
 
+### DAG Bundle Version Resolution
+
+AirSQL resolves SQL files, Jinja templates, and optional compiled manifests/artifacts relative to the active Airflow 3 `DagRun` bundle root and `bundle_version` via `airsql.bundles`:
+
+- **Task SDK worker surface:** `resolve_active_bundle()` checks an explicit `bundle=` argument first, then inspects `context['bundle']`, `context['bundle_instance']`, `context['ti'].bundle_instance` (or `context['task_instance'].bundle_instance`), and `context['dag_run'].bundle_instance`.
+- **Server/manager surface:** When no bundle instance is present in context, AirSQL reads `dag.bundle_name` (or `dag_run.bundle_name` / `context['bundle_name']`) and `dag_run.bundle_version` (or `context['bundle_version']` / `dag.bundle_version`) and resolves lazily through `DagBundlesManager.get_bundle(name=..., version=...)`.
+- **Unversioned fallback inference:** Only when `DagBundlesManager.get_bundle()` raises `ValueError` for an unversioned lookup (`bundle_version` is not pinned) does AirSQL infer an unversioned bundle root from `dag.fileloc` and `dag.relative_fileloc`. When `bundle_version` is pinned, a manager lookup failure always raises `BundleResolutionError`.
+
+Conflicting `bundle_version` values across context, pins, `get_current_version()`, or `version_data` raise `BundleVersionMismatchError`; conflicting `bundle_name` values raise `BundleArtifactMismatchError`.
+
+#### Versioned Git Bundles vs. Unversioned Backends
+
+AirSQL never hard-depends on `airflow.providers.git` (it is strictly optional) and relies solely on Airflow 3's `BaseDagBundle`, `BundleVersion`, and `DagBundlesManager` contract.
+
+| Aspect | Versioned Git / Custom `BaseDagBundle` | Unversioned (`LocalDagBundle` / Local Backends) |
+|--------|----------------------------------------|-------------------------------------------------|
+| `supports_versioning` | `True` (`ActiveBundle.is_versioned` is `True` when a version is active) | `False` |
+| Version pinning (`dag_run.bundle_version`) | Pins exact bundle version and checks declared, current, and `version_data` versions | Not supported (`version=None` when unpinned) |
+| Run A → deploy B → resume A | Isolated: resumed Run A keeps reading its pinned bundle root and version | No version isolation; reads the current directory contents |
+| Missing SQL file behavior | Raises `BundleResourceNotFoundError` with zero leak to CWD or external `caller_dir` | Non-manifest lookups via `resolve_sql_path()` fall back cleanly to `caller_dir`, absolute `extra_search_dirs`, and default SQL dirs (`dags/git_sql`, `sql`, `dags/sql`) |
+| Pinned version request | Verified against the active bundle; mismatches raise `BundleVersionMismatchError` | Raises `BundleVersionMismatchError` immediately |
+
+#### Explicit Path Preservation and Containment
+
+- `resolve_sql_path(..., context=..., bundle=...)` passes `allow_external_absolute=True` to `resolve_bundle_path()` so explicit absolute SQL paths and explicit absolute `base_path` values continue to work, while relative lookups without `base_path` remain strictly isolated inside versioned bundles.
+- `resolve_bundle_path()` and `ActiveBundle.resolve_path()` default to `allow_external_absolute=False`, enforcing strict containment inside `bundle.root` for both resource paths and `base_path`.
+- Manifest lookups (`load_bundle_manifest()`), paired lookups (`resolve_paired_bundle_artifacts()`), and compiled artifact paths always enforce `allow_external_absolute=False`.
+- Symlink escapes and `..` traversal in SQL paths, `manifest_path`, or `compiled_path` always raise `BundlePathTraversalError`.
+
+#### Paired SQL and Compiled Manifest/Artifact Validation
+
+Pass `bundle_manifest`, `require_manifest_version`, and `prefer_compiled_sql` to `BaseSQLOperator` (and subclasses), `SQLCheckOperator`, `_SQLExportOperator`, or the 14 SQL `@sql.*` decorators (`@sql.query`, `@sql.append`, `@sql.replace`, `@sql.truncate`, `@sql.merge`, `@sql.delete_insert`, `@sql.ddl`, `@sql.dataframe`, `@sql.records`, `@sql.scalar`, `@sql.check`, `@sql.extract_and_load`, `@sql.extract_and_merge`, `@sql.export` — total decorator count unchanged at 17; `@sql.load_dataframe`, `@sql.merge_dataframe`, and `@sql.load` do not execute SQL files or manifests). On `File`, the corresponding keyword-only parameters are `manifest_path`, `require_manifest_version`, and `prefer_compiled`.
+
+Expected manifest JSON shape (UTF-8 JSON object inside the same bundle root):
+
+```json
+{
+  "bundle_name": "analytics",
+  "bundle_version": "a1b2c3d4",
+  "metadata": {
+    "compiler": "sqlc"
+  },
+  "artifacts": {
+    "sql/daily_report.sql": {
+      "sha256": "<64-char hex digest of raw SQL file>",
+      "compiled_path": "compiled/daily_report.sql",
+      "compiled_sha256": "<64-char hex digest of compiled SQL file>",
+      "metadata": {
+        "dialect": "bigquery"
+      }
+    }
+  }
+}
+```
+
+- `bundle_name` and `bundle_version` are optional at the root (and may also be read from top-level `metadata`); setting `require_manifest_version=True` rejects manifests omitting `bundle_version`.
+- `artifacts` is keyed by bundle-relative POSIX SQL path.
+- Strict validation rejects:
+  - empty or malformed `sha256` / `compiled_sha256` values (must match a 64-character hex SHA-256 digest; uppercase hex is normalized to lowercase),
+  - orphan `compiled_sha256` entries without `compiled_path`,
+  - non-mapping entry `metadata` values (must be a JSON object),
+  - conflicting `version_data` (`bundle_version` or `bundle_name`) prior to merging `get_current_version()` data with `bundle.version_data`,
+  - conflicting `File.manifest_path` vs `bundle_manifest` values (normalized via `Path`, raising `ValueError`).
+
+| Exception | Inherits from | When raised |
+|-----------|---------------|-------------|
+| `BundleResolutionError` | `RuntimeError` | Base error; missing active bundle for `bundle_manifest`, unsupported bundle object, missing `path`, or failed pinned `DagBundlesManager` lookup. |
+| `BundleVersionMismatchError` | `BundleResolutionError`, `ValueError` | Active, declared, current, pinned, `version_data`, or manifest versions conflict, a version pin is requested on an unversioned bundle or without an active bundle, or a required `bundle_version` is missing. |
+| `BundleArtifactMismatchError` | `BundleResolutionError`, `ValueError` | Invalid UTF-8/JSON manifest, conflicting `bundle_name`, malformed or mismatched SHA-256 digest, orphan `compiled_sha256`, invalid entry or `metadata` type, or missing required manifest entry. |
+| `BundlePathTraversalError` | `BundleResolutionError`, `ValueError` | A SQL, manifest, compiled artifact, or `base_path` (including symlinks and `..` segments) escapes its permitted bundle root or search directory. |
+| `BundleResourceNotFoundError` | `BundleResolutionError`, `FileNotFoundError` | The bundle root, SQL file, manifest file, or compiled artifact does not exist. |
+
+#### Zero Parse-Time Queries and Disk I/O
+
+- `BaseHook.get_connection()`, warehouse hooks, and `DagBundlesManager` are never called at DAG parse time; SQL files and manifests are read lazily at task render/execute time.
+- `op.last_active_bundle` and `op.last_bundle_artifact` are `None` at parse time and are cleared when switching to inline SQL.
+- `SQLTransformationDefinition.to_dict()` omits `manifest_path` when `None` to preserve byte-identical backward compatibility.
+
+#### Examples
+
+```python
+from airsql import File, Table, sql
+from airsql.bundles import BundleLookupOptions, render_bundle_template
+
+
+# 1. Decorator with paired manifest and compiled SQL preference
+@sql.query(
+    output_table=Table(conn_id='bigquery_conn', table_name='reports.daily_summary'),
+    source_conn='bigquery_conn',
+    sql_file='sql/daily_report.sql',
+    bundle_manifest='manifests/bundle.json',
+    require_manifest_version=True,
+    prefer_compiled_sql=True,
+)
+def daily_report(ds):
+    pass
+
+
+# 2. File with paired manifest validation
+query_file = File(
+    'sql/daily_report.sql',
+    variables={'region': 'us-west'},
+    manifest_path='manifests/bundle.json',
+    require_manifest_version=True,
+    prefer_compiled=True,
+)
+
+# 3. Direct helper rendering a bundle-scoped template in one Jinja pass
+rendered_sql = render_bundle_template(
+    'sql/daily_report.sql',
+    variables={'region': 'us-west'},
+    context=context,
+    manifest_path='manifests/bundle.json',
+    options=BundleLookupOptions(
+        require_manifest_version=True,
+        prefer_compiled=True,
+    ),
+)
+```
+
 ## Connections
 
 AirSQL leverages Airflow's connection management system. Define connections in the Airflow UI or configuration files.

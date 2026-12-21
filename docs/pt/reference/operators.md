@@ -29,6 +29,22 @@ Os operadores de escrita em tabela (`SQLToTableOperator`, `DataFrameToTableOpera
 
 Para a semântica completa de URIs, migração de formatos legados e regras de supressão, consulte [Conceitos Fundamentais](../core-concepts.md).
 
+## Resolução de DAG Bundle e Artefatos Pareados
+
+`BaseSQLOperator` (e suas subclasses), `SQLCheckOperator`, `_SQLExportOperator` e os decorators `@sql.*` baseados em SQL (mantendo a contagem total inalterada em 17 decorators `@sql.*`) aceitam os parâmetros *keyword-only*:
+
+- `bundle_manifest: str | Path | None = None` — caminho do manifesto JSON dentro do DAG bundle ativo (suporta templates Jinja e é renderizado mesmo com `context` vazio quando `template_vars` ou argumentos fornecem os valores). Falha de forma fechada com `BundleResolutionError` se informado sem um bundle ativo.
+- `require_manifest_version: bool = False` — rejeita manifestos sem `bundle_version` com `BundleVersionMismatchError`.
+- `prefer_compiled_sql: bool = False` — prioriza `compiled_text` (quando declarado e verificado no manifesto) no lugar do SQL bruto.
+
+Regras operacionais e de inspeção:
+
+- **Inspeção em execução:** `last_active_bundle` (`ActiveBundle | None`) e `last_bundle_artifact` (`PairedBundleArtifact | None`) permanecem `None` no parse time e são limpos (`None`) ao alternar para SQL inline (em SQL inline com `bundle_manifest`, `last_active_bundle` registra o bundle validado e `last_bundle_artifact` permanece `None`).
+- **Checagem de conflito:** informar simultaneamente `File(..., manifest_path=...)` e `bundle_manifest=...` com caminhos distintos após normalização via `Path` levanta `ValueError`.
+- **Zero I/O e zero consultas no parse time:** nenhuma consulta a `BaseHook.get_connection()`, hook de banco/warehouse ou leitura de disco (`DagBundlesManager`, SQL ou manifesto) ocorre durante o parsing da DAG.
+
+Para detalhes completos sobre resolução de versões, confinamento de caminhos e validação de manifestos, consulte [Conceitos Fundamentais](../core-concepts.md#resolucao-por-versao-de-dag-bundle).
+
 ## BaseSQLOperator
 
 ::: airsql.operators.BaseSQLOperator

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ import pytest
 from airflow.sdk.bases.hook import BaseHook
 
 from airsql import modes
+from airsql.bundles import ActiveBundle, PairedBundleArtifact
 from airsql.definition import (
     CallableSQL,
     ExecutionPolicy,
@@ -24,6 +26,7 @@ from airsql.definition import (
     get_sql_definition,
     inspect_static,
     materialize_callable_sql,
+    resolve_file_artifact,
     resolve_file_sql,
 )
 from airsql.file import File
@@ -72,6 +75,36 @@ class TestDefinitionModels:
             (TableInput(table=table), 'name', 'renamed'),
             (StaticSQL(sql='SELECT 1'), 'sql', 'SELECT 2'),
             (SQLFileSource(file_path='q.sql'), 'file_path', 'r.sql'),
+            (
+                SQLFileSource(
+                    file_path='q.sql',
+                    manifest_path='manifest.json',
+                    require_manifest_version=True,
+                    prefer_compiled=True,
+                ),
+                'manifest_path',
+                'other.json',
+            ),
+            (
+                SQLFileSource(
+                    file_path='q.sql',
+                    manifest_path='manifest.json',
+                    require_manifest_version=True,
+                    prefer_compiled=True,
+                ),
+                'require_manifest_version',
+                False,
+            ),
+            (
+                SQLFileSource(
+                    file_path='q.sql',
+                    manifest_path='manifest.json',
+                    require_manifest_version=True,
+                    prefer_compiled=True,
+                ),
+                'prefer_compiled',
+                False,
+            ),
             (CallableSQL(callable_name='fn'), 'callable_name', 'other'),
         ]
         for model, attr, value in cases:
@@ -256,6 +289,37 @@ class TestDefinitionModels:
             'module': 'my.mod',
         }
 
+    def test_to_dict_manifest_path_omitted_when_none_and_included_when_set(
+        self,
+    ) -> None:
+        without_manifest = SQLTransformationDefinition(
+            operation='write',
+            provider=SQLFileSource(file_path='q.sql', base_path='/dags'),
+        ).to_dict()
+        assert without_manifest['provider'] == {
+            'kind': 'file',
+            'file_path': 'q.sql',
+            'base_path': '/dags',
+        }
+        assert 'manifest_path' not in without_manifest['provider']
+
+        with_manifest = SQLTransformationDefinition(
+            operation='write',
+            provider=SQLFileSource(
+                file_path='q.sql',
+                base_path='/dags',
+                manifest_path='manifests/prod.json',
+                require_manifest_version=True,
+                prefer_compiled=True,
+            ),
+        ).to_dict()
+        assert with_manifest['provider'] == {
+            'kind': 'file',
+            'file_path': 'q.sql',
+            'base_path': '/dags',
+            'manifest_path': 'manifests/prod.json',
+        }
+
     def test_effective_location_precedence_and_conflicts(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -430,6 +494,128 @@ class TestSharedHelpers:
         with pytest.raises(ValueError, match='must return a SQL string or airsql'):
             materialize_callable_sql(make_invalid, (), {})
         assert calls == ['raw', 'file', 'invalid']
+
+    def test_resolve_file_sql_and_artifact_render_manifest_and_forward_bundle(
+        self, tmp_path: Path
+    ) -> None:
+        bundle_root = tmp_path / 'bundle'
+        (bundle_root / 'sql').mkdir(parents=True)
+        (bundle_root / 'compiled').mkdir(parents=True)
+        (bundle_root / 'manifests').mkdir(parents=True)
+        raw_bytes = b"SELECT 'raw'"
+        compiled_bytes = b"SELECT 'compiled'"
+        (bundle_root / 'sql' / 'orders.sql').write_bytes(raw_bytes)
+        (bundle_root / 'compiled' / 'orders.sql').write_bytes(compiled_bytes)
+        manifest = {
+            'bundle_name': 'core',
+            'bundle_version': 'v1',
+            'artifacts': {
+                'sql/orders.sql': {
+                    'sha256': hashlib.sha256(raw_bytes).hexdigest(),
+                    'compiled_path': 'compiled/orders.sql',
+                    'compiled_sha256': hashlib.sha256(compiled_bytes).hexdigest(),
+                }
+            },
+        }
+        (bundle_root / 'manifests' / 'prod.json').write_text(
+            json.dumps(manifest), encoding='utf-8'
+        )
+        active = ActiveBundle(
+            name='core',
+            root=bundle_root,
+            version='v1',
+            supports_versioning=True,
+        )
+
+        compiled_source = SQLFileSource(
+            file_path='sql/orders.sql',
+            manifest_path='manifests/{{ env }}.json',
+            require_manifest_version=True,
+            prefer_compiled=True,
+        )
+        sql_text, resolved_bundle, paired = resolve_file_artifact(
+            compiled_source,
+            render_fn=lambda value: value.replace('{{ env }}', 'prod'),
+            context={'bundle': active},
+        )
+        assert sql_text == "SELECT 'compiled'"
+        assert resolved_bundle == active
+        assert isinstance(paired, PairedBundleArtifact)
+        assert paired.manifest is not None
+        assert paired.manifest.relative_path == 'manifests/prod.json'
+
+        raw_source = SQLFileSource(
+            file_path='sql/orders.sql',
+            manifest_path='manifests/{{ env }}.json',
+            prefer_compiled=False,
+        )
+        assert (
+            resolve_file_sql(
+                raw_source,
+                render_fn=lambda value: value.replace('{{ env }}', 'prod'),
+                bundle=active,
+            )
+            == "SELECT 'raw'"
+        )
+
+        unmanifested = SQLFileSource(file_path='sql/orders.sql')
+        plain_sql, plain_bundle, plain_paired = resolve_file_artifact(
+            unmanifested, context={'bundle': active}
+        )
+        assert plain_sql == "SELECT 'raw'"
+        assert plain_bundle == active
+        assert plain_paired is None
+
+    def test_materialize_callable_sql_forwards_context_and_bundle(
+        self, tmp_path: Path
+    ) -> None:
+        bundles: dict[str, ActiveBundle] = {}
+        for label, version in (('a', 'v1'), ('b', 'v2')):
+            root = tmp_path / f'bundle_{label}'
+            (root / 'sql').mkdir(parents=True)
+            (root / 'compiled').mkdir(parents=True)
+            raw_bytes = f"SELECT 'raw_{label}'".encode()
+            compiled_bytes = f"SELECT 'compiled_{label}'".encode()
+            (root / 'sql' / 'dyn.sql').write_bytes(raw_bytes)
+            (root / 'compiled' / 'dyn.sql').write_bytes(compiled_bytes)
+            manifest = {
+                'bundle_name': 'core',
+                'bundle_version': version,
+                'artifacts': {
+                    'sql/dyn.sql': {
+                        'sha256': hashlib.sha256(raw_bytes).hexdigest(),
+                        'compiled_path': 'compiled/dyn.sql',
+                        'compiled_sha256': hashlib.sha256(compiled_bytes).hexdigest(),
+                    }
+                },
+            }
+            (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+            bundles[label] = ActiveBundle(
+                name='core',
+                root=root,
+                version=version,
+                supports_versioning=True,
+            )
+
+        def build_file() -> File:
+            return File(
+                'sql/dyn.sql',
+                variables={'tag': 'x'},
+                manifest_path='manifest.json',
+                prefer_compiled=True,
+            )
+
+        sql_a, vars_a = materialize_callable_sql(
+            build_file, (), {}, context={'bundle': bundles['a']}
+        )
+        assert sql_a == "SELECT 'compiled_a'"
+        assert vars_a == {'tag': 'x'}
+
+        sql_b, vars_b = materialize_callable_sql(
+            build_file, (), {}, bundle=bundles['b']
+        )
+        assert sql_b == "SELECT 'compiled_b'"
+        assert vars_b == {'tag': 'x'}
 
 
 class TestGetSQLDefinition:

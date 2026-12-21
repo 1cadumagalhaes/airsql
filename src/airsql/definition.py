@@ -10,6 +10,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from airsql import modes
+from airsql.bundles import (
+    ActiveBundle,
+    BundleLookupOptions,
+    PairedBundleArtifact,
+    resolve_active_bundle,
+    resolve_paired_bundle_artifacts,
+)
 from airsql.file import File, resolve_sql_path
 from airsql.table import Table
 
@@ -53,6 +60,9 @@ _NON_INPUT_KEYS: frozenset[str] = frozenset({
     'sql_search_dirs',
     'sql_caller_dir',
     'sql_base_path',
+    'bundle_manifest',
+    'require_manifest_version',
+    'prefer_compiled_sql',
     '_sql_provider',
     'query_params',
     'parameters',
@@ -119,6 +129,9 @@ class SQLFileSource:
     caller_dir: str | None = None
     search_dirs: tuple[str, ...] = ()
     append_sql_suffix: bool = False
+    manifest_path: str | None = None
+    require_manifest_version: bool = False
+    prefer_compiled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,39 +344,94 @@ def extract_parameter_names(
     return tuple(sorted(names))
 
 
-def resolve_file_sql(
+def resolve_file_artifact(
     source: SQLFileSource,
     *,
     render_fn: Callable[[str], str] | None = None,
-) -> str:
-    """Resolve and read a ``SQLFileSource`` at runtime."""
+    context: Mapping[str, Any] | None = None,
+    bundle: Any | None = None,  # noqa: ANN401
+) -> tuple[str, ActiveBundle | None, PairedBundleArtifact | None]:
+    """Resolve a ``SQLFileSource`` along with optional bundle and manifest metadata."""
     raw_path = (
         render_fn(source.file_path) if render_fn is not None else source.file_path
     )
     if source.append_sql_suffix and not raw_path.endswith('.sql'):
         raw_path = f'{raw_path}.sql'
+    manifest_path = (
+        render_fn(source.manifest_path)
+        if source.manifest_path is not None and render_fn is not None
+        else source.manifest_path
+    )
     base_path = Path(source.base_path) if source.base_path else None
     caller_dir = Path(source.caller_dir) if source.caller_dir else None
+    if manifest_path is not None:
+        paired = resolve_paired_bundle_artifacts(
+            raw_path,
+            context=context,
+            bundle=bundle,
+            manifest_path=manifest_path,
+            options=BundleLookupOptions(
+                base_path=base_path,
+                caller_dir=caller_dir,
+                extra_search_dirs=source.search_dirs,
+                append_sql_suffix=False,
+                require_manifest_version=source.require_manifest_version,
+                prefer_compiled=source.prefer_compiled,
+            ),
+        )
+        return (
+            paired.select_sql(prefer_compiled=source.prefer_compiled),
+            paired.bundle,
+            paired,
+        )
+    active = (
+        resolve_active_bundle(context, bundle=bundle)
+        if context is not None or bundle is not None
+        else None
+    )
     resolved = resolve_sql_path(
         raw_path,
         base_path=base_path,
         caller_dir=caller_dir,
         extra_search_dirs=source.search_dirs,
+        context=context if active is not None else None,
+        bundle=active,
     )
-    return resolved.read_text(encoding='utf-8')
+    return resolved.read_text(encoding='utf-8'), active, None
+
+
+def resolve_file_sql(
+    source: SQLFileSource,
+    *,
+    render_fn: Callable[[str], str] | None = None,
+    context: Mapping[str, Any] | None = None,
+    bundle: Any | None = None,  # noqa: ANN401
+) -> str:
+    """Resolve and read a ``SQLFileSource`` at runtime."""
+    return resolve_file_artifact(
+        source,
+        render_fn=render_fn,
+        context=context,
+        bundle=bundle,
+    )[0]
 
 
 def materialize_callable_sql(
     fn: Callable[..., Any],
     args: Sequence[Any],
     kwargs: Mapping[str, Any],
+    *,
+    context: Mapping[str, Any] | None = None,
+    bundle: Any | None = None,  # noqa: ANN401
 ) -> tuple[str, dict[str, Any]]:
     """Invoke a SQL-producing callable exactly once and normalize its result."""
     result = fn(*args, **kwargs)
     if isinstance(result, str):
         return result, {}
     if isinstance(result, File):
-        return result.read_content(), dict(result.variables)
+        return result.read_content(context=context, bundle=bundle), dict(
+            result.variables
+        )
     raise ValueError(
         f'Decorated function {getattr(fn, "__name__", "unknown")} '
         'must return a SQL string or airsql.File.'
@@ -374,11 +442,14 @@ def _provider_payload(provider: SQLProvider) -> dict[str, Any]:
     if isinstance(provider, StaticSQL):
         return {'kind': 'static', 'sql': provider.sql}
     if isinstance(provider, SQLFileSource):
-        return {
+        payload: dict[str, Any] = {
             'kind': 'file',
             'file_path': provider.file_path,
             'base_path': provider.base_path,
         }
+        if provider.manifest_path is not None:
+            payload['manifest_path'] = provider.manifest_path
+        return payload
     return {
         'kind': 'callable',
         'callable_name': provider.qualname or provider.callable_name,
@@ -515,10 +586,14 @@ def _is_provider(value: object) -> bool:
 def _file_source(file: File) -> SQLFileSource:
     base_path = str(file.base_path) if file.base_path is not None else None
     caller_dir = str(file._caller_dir) if file._caller_dir is not None else None
+    manifest_path = str(file.manifest_path) if file.manifest_path is not None else None
     return SQLFileSource(
         file_path=str(file.file_path),
         base_path=base_path,
         caller_dir=caller_dir,
+        manifest_path=manifest_path,
+        require_manifest_version=file.require_manifest_version,
+        prefer_compiled=file.prefer_compiled,
     )
 
 
@@ -557,12 +632,18 @@ def _provider_from_values(
     if sql_value is not None and sql_file is not None:
         raise ValueError('Provide either sql or sql_file, not both.')
     if sql_file is not None:
+        raw_manifest = values.get('bundle_manifest')
         return SQLFileSource(
             file_path=str(sql_file),
             base_path=_opt_str(values.get('sql_base_path')),
             caller_dir=_opt_str(values.get('sql_caller_dir')),
             search_dirs=_str_tuple(values.get('sql_search_dirs')),
             append_sql_suffix=True,
+            manifest_path=str(raw_manifest) if raw_manifest is not None else None,
+            require_manifest_version=bool(
+                values.get('require_manifest_version', False)
+            ),
+            prefer_compiled=bool(values.get('prefer_compiled_sql', False)),
         )
     if isinstance(sql_value, File):
         return _file_source(sql_value)

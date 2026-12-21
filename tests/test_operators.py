@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import pandas as pd
 import pytest
@@ -18,6 +21,8 @@ from google.cloud import bigquery as bq
 from airsql import modes
 from airsql.backends.bigquery import BigQueryBackend
 from airsql.backends.postgres import PostgresBackend
+from airsql.bundles import ActiveBundle, BundleResolutionError, PairedBundleArtifact
+from airsql.definition import SQLFileSource
 from airsql.file import File
 from airsql.operators import (
     DataFrameLoadOperator,
@@ -33,6 +38,7 @@ from airsql.operators import (
     SQLScalarOperator,
     SQLToTableOperator,
     SQLTruncateOperator,
+    _SQLExportOperator,
 )
 from airsql.planner.routing import ExecutionStrategyKind
 from airsql.table import Table
@@ -43,9 +49,6 @@ from tests.conftest import (
     FakePGConn,
     FakePostgresHook,
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 class TestBaseOperatorIntegration:
@@ -1542,3 +1545,273 @@ class TestOperatorDefinitionWiring:
         assert file_op.inspect_static().sql_status == 'file'
         file_op.render_template_fields({})
         assert file_op.sql == "SELECT 'from-vars' AS ds"
+
+
+class TestOperatorBundleResolution:
+    """Verify bundle_manifest wiring, normalization, templating, and metadata cleanup."""
+
+    def test_direct_operators_bundle_options_are_lazy_and_populate_metadata(
+        self, tmp_path: Path
+    ) -> None:
+        dst = Table(
+            conn_id='postgres_conn', table_name='public.dst', db_type='postgres'
+        )
+        ops: list[Any] = [
+            SQLQueryOperator(
+                task_id='bundle_query',
+                sql_file='sql/q.sql',
+                output_table=dst,
+                source_conn='postgres_conn',
+                bundle_manifest='manifest.json',
+                require_manifest_version=True,
+                prefer_compiled_sql=True,
+            ),
+            SQLCheckOperator(
+                task_id='bundle_check',
+                sql_file='sql/q.sql',
+                source_conn='postgres_conn',
+                bundle_manifest='manifest.json',
+                require_manifest_version=True,
+                prefer_compiled_sql=True,
+            ),
+            _SQLExportOperator(
+                task_id='bundle_export',
+                path='s3://bucket/out.parquet',
+                sql_file='sql/q.sql',
+                source_conn='postgres_conn',
+                bundle_manifest='manifest.json',
+                require_manifest_version=True,
+                prefer_compiled_sql=True,
+            ),
+        ]
+        for op in ops:
+            assert op.bundle_manifest == 'manifest.json'
+            assert op.require_manifest_version is True
+            assert op.prefer_compiled_sql is True
+            assert op.last_active_bundle is None
+            assert op.last_bundle_artifact is None
+
+        root = tmp_path / 'bundle'
+        (root / 'sql').mkdir(parents=True)
+        (root / 'compiled').mkdir(parents=True)
+        raw_bytes = b"SELECT 'raw' AS mode"
+        compiled_bytes = b"SELECT '{{ ds }}' AS ds"
+        (root / 'sql' / 'q.sql').write_bytes(raw_bytes)
+        (root / 'compiled' / 'q.sql').write_bytes(compiled_bytes)
+        manifest = {
+            'bundle_name': 'analytics',
+            'bundle_version': 'v1',
+            'artifacts': {
+                'sql/q.sql': {
+                    'sha256': hashlib.sha256(raw_bytes).hexdigest(),
+                    'compiled_path': 'compiled/q.sql',
+                    'compiled_sha256': hashlib.sha256(compiled_bytes).hexdigest(),
+                }
+            },
+        }
+        (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        active = ActiveBundle(
+            name='analytics',
+            root=root,
+            version='v1',
+            supports_versioning=True,
+        )
+
+        for op in ops:
+            op.render_template_fields({'bundle': active, 'ds': '2026-01-15'})
+            assert op.sql == "SELECT '2026-01-15' AS ds"
+            assert op.last_active_bundle == active
+            assert isinstance(op.last_bundle_artifact, PairedBundleArtifact)
+            assert op.last_bundle_artifact.manifest is not None
+            assert op.last_bundle_artifact.manifest.bundle_version == 'v1'
+
+    def test_conflicting_vs_equivalent_manifest_paths(self) -> None:
+        dst = Table(
+            conn_id='postgres_conn', table_name='public.dst', db_type='postgres'
+        )
+        with pytest.raises(ValueError, match='Conflicting manifest paths'):
+            SQLQueryOperator(
+                task_id='conflict_query',
+                sql=File('sql/q.sql', manifest_path='manifests/a.json'),
+                output_table=dst,
+                source_conn='postgres_conn',
+                bundle_manifest='manifests/b.json',
+            )
+        with pytest.raises(ValueError, match='Conflicting manifest paths'):
+            SQLCheckOperator(
+                task_id='conflict_check',
+                sql=File('sql/q.sql', manifest_path='manifests/a.json'),
+                source_conn='postgres_conn',
+                bundle_manifest='manifests/b.json',
+            )
+        with pytest.raises(ValueError, match='Conflicting manifest paths'):
+            _SQLExportOperator(
+                task_id='conflict_export',
+                path='s3://bucket/out.parquet',
+                sql=File('sql/q.sql', manifest_path='manifests/a.json'),
+                source_conn='postgres_conn',
+                bundle_manifest='manifests/b.json',
+            )
+
+        equivalent_ops: list[Any] = [
+            SQLQueryOperator(
+                task_id='norm_query',
+                sql=File('sql/q.sql', manifest_path=Path('./manifest.json')),
+                output_table=dst,
+                source_conn='postgres_conn',
+                bundle_manifest='manifest.json',
+            ),
+            SQLCheckOperator(
+                task_id='norm_check',
+                sql=File('sql/q.sql', manifest_path=Path('./manifest.json')),
+                source_conn='postgres_conn',
+                bundle_manifest='manifest.json',
+            ),
+            _SQLExportOperator(
+                task_id='norm_export',
+                path='s3://bucket/out.parquet',
+                sql=File('sql/q.sql', manifest_path=Path('./manifest.json')),
+                source_conn='postgres_conn',
+                bundle_manifest='manifest.json',
+            ),
+        ]
+        for op in equivalent_ops:
+            assert op.bundle_manifest == 'manifest.json'
+            provider = op.definition.provider
+            assert isinstance(provider, SQLFileSource)
+            assert provider.manifest_path == 'manifest.json'
+
+    def test_templated_bundle_manifest_renders_with_empty_context(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        dst = Table(
+            conn_id='postgres_conn', table_name='public.dst', db_type='postgres'
+        )
+        root = tmp_path / 'bundle'
+        (root / 'sql').mkdir(parents=True)
+        (root / 'compiled').mkdir(parents=True)
+        (root / 'manifests').mkdir(parents=True)
+        raw_bytes = b"SELECT 'raw'"
+        compiled_bytes = b"SELECT 'compiled'"
+        (root / 'sql' / 'q.sql').write_bytes(raw_bytes)
+        (root / 'compiled' / 'q.sql').write_bytes(compiled_bytes)
+        manifest = {
+            'bundle_name': 'analytics',
+            'bundle_version': 'v1',
+            'artifacts': {
+                'sql/q.sql': {
+                    'sha256': hashlib.sha256(raw_bytes).hexdigest(),
+                    'compiled_path': 'compiled/q.sql',
+                    'compiled_sha256': hashlib.sha256(compiled_bytes).hexdigest(),
+                }
+            },
+        }
+        (root / 'manifests' / 'prod.json').write_text(
+            json.dumps(manifest), encoding='utf-8'
+        )
+        active = ActiveBundle(
+            name='analytics',
+            root=root,
+            version='v1',
+            supports_versioning=True,
+        )
+
+        no_bundle_op = SQLQueryOperator(
+            task_id='templated_no_bundle',
+            sql_file='sql/q.sql',
+            output_table=dst,
+            source_conn='postgres_conn',
+            bundle_manifest='{{ manifest_name }}',
+            template_vars={'manifest_name': 'manifests/prod.json'},
+            prefer_compiled_sql=True,
+        )
+        with pytest.raises(BundleResolutionError, match='No active DAG bundle'):
+            no_bundle_op.render_template_fields({})
+
+        inline_no_bundle = SQLCheckOperator(
+            task_id='inline_templated_no_bundle',
+            sql='SELECT 1',
+            source_conn='postgres_conn',
+            bundle_manifest='{{ manifest_name }}',
+            template_vars={'manifest_name': 'manifests/prod.json'},
+        )
+        with pytest.raises(BundleResolutionError, match='No active DAG bundle'):
+            inline_no_bundle.render_template_fields({})
+
+        # Empty Airflow context={} still renders bundle_manifest from template_vars.
+        monkeypatch.setattr(
+            'airsql.bundles.resolve_active_bundle',
+            lambda ctx=None, **kwargs: active,
+        )
+        empty_ctx_op = SQLQueryOperator(
+            task_id='templated_empty_ctx_resolved',
+            sql_file='sql/q.sql',
+            output_table=dst,
+            source_conn='postgres_conn',
+            bundle_manifest='{{ manifest_name }}',
+            template_vars={'manifest_name': 'manifests/prod.json'},
+            prefer_compiled_sql=True,
+        )
+        empty_ctx_op.render_template_fields({})
+        assert empty_ctx_op.sql == "SELECT 'compiled'"
+        assert empty_ctx_op.last_active_bundle == active
+        assert empty_ctx_op.last_bundle_artifact is not None
+        assert empty_ctx_op.last_bundle_artifact.manifest is not None
+        assert (
+            empty_ctx_op.last_bundle_artifact.manifest.relative_path
+            == 'manifests/prod.json'
+        )
+
+    def test_rerendering_inline_sql_clears_stale_bundle_metadata(
+        self, tmp_path: Path
+    ) -> None:
+        dst = Table(
+            conn_id='postgres_conn', table_name='public.dst', db_type='postgres'
+        )
+        root = tmp_path / 'bundle'
+        (root / 'sql').mkdir(parents=True)
+        sql_bytes = b'SELECT 1'
+        (root / 'sql' / 'q.sql').write_bytes(sql_bytes)
+        manifest = {
+            'bundle_name': 'analytics',
+            'bundle_version': 'v1',
+            'artifacts': {
+                'sql/q.sql': {'sha256': hashlib.sha256(sql_bytes).hexdigest()}
+            },
+        }
+        (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        active = ActiveBundle(
+            name='analytics',
+            root=root,
+            version='v1',
+            supports_versioning=True,
+        )
+        stale_artifact = File(
+            'sql/q.sql', manifest_path='manifest.json'
+        ).resolve_bundle_artifact(bundle=active)
+
+        inline_op = SQLQueryOperator(
+            task_id='inline_clear',
+            sql="SELECT '{{ env }}' AS env",
+            output_table=dst,
+            source_conn='postgres_conn',
+        )
+        inline_op.last_active_bundle = active
+        inline_op.last_bundle_artifact = stale_artifact
+        inline_op.render_template_fields({'env': 'prod'})
+        assert inline_op.sql == "SELECT 'prod' AS env"
+        assert inline_op.last_active_bundle is None
+        assert inline_op.last_bundle_artifact is None
+
+        manifest_inline_op = SQLCheckOperator(
+            task_id='inline_manifest_clear',
+            sql="SELECT '{{ env }}' AS env",
+            source_conn='postgres_conn',
+            bundle_manifest='manifest.json',
+        )
+        manifest_inline_op.last_active_bundle = None
+        manifest_inline_op.last_bundle_artifact = stale_artifact
+        manifest_inline_op.render_template_fields({'bundle': active, 'env': 'prod'})
+        assert manifest_inline_op.sql == "SELECT 'prod' AS env"
+        assert manifest_inline_op.last_active_bundle == active
+        assert manifest_inline_op.last_bundle_artifact is None
