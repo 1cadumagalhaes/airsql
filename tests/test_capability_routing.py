@@ -2642,3 +2642,53 @@ def test_bq_readonly_external_and_biglake_sources_reject_gcs_staging_export(
     assert staging_eval.eligible is expected_staging_eligible
     if not expected_staging_eligible:
         assert any('export jobs are unsupported' in r for r in staging_eval.reasons)
+
+
+def test_plan_transfer_execution_rejects_duckdb_destination_and_remote_download() -> (
+    None
+):
+    pg_src = _pg('pg_src')
+    duck_src = _endpoint(EngineKind.DUCKDB, 'duck_src')
+    duck_dst = _endpoint(EngineKind.DUCKDB, 'duck_dst')
+    policy = PlannerPolicy(
+        movement=MovementMode.ALLOW,
+        allow_cross_region=True,
+        bounded_local=BoundedLocalPolicy(
+            enabled=True, max_rows=10_000, max_bytes=1024 * 1024
+        ),
+    )
+
+    remote_decision = _plan(
+        _request(pg_src, duck_dst, modes.Append()),
+        policy,
+        module_checker=_ALL_MODULES,
+    )
+    assert remote_decision.selected_strategy is None
+    bounded_eval = _eval(remote_decision, ExecutionStrategyKind.BOUNDED_GENERIC)
+    assert bounded_eval.eligible is False
+    assert any(
+        'implicit_local_download_forbidden' in reason.lower()
+        or 'implicit remote download into duckdb is forbidden' in reason.lower()
+        for reason in bounded_eval.reasons
+    )
+    assert any(
+        'unsupported_write_mode' in reason.lower() or 'read-only' in reason.lower()
+        for reason in bounded_eval.reasons
+    )
+
+    same_engine_duck = _plan(
+        _request(duck_src, duck_dst, modes.Append()),
+        policy,
+        module_checker=_ALL_MODULES,
+    )
+    assert same_engine_duck.selected_strategy is None
+    assert all(not ev.eligible for ev in same_engine_duck.evaluations)
+    same_eval = _eval(same_engine_duck, ExecutionStrategyKind.SAME_CONNECTION_SQL)
+    assert any('unsupported_write_mode' in r.lower() for r in same_eval.reasons)
+
+    with pytest.raises(TransferRoutingError):
+        select_transfer_strategy(
+            _request(pg_src, duck_dst, modes.Append()),
+            policy,
+            module_checker=_ALL_MODULES,
+        )

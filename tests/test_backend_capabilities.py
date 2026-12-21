@@ -51,6 +51,7 @@ from airsql.planner import (
     describe_connection,
     describe_table_capabilities,
     evaluate_execution_plan,
+    get_relation_capabilities,
     normalize_region,
     redact_secrets,
     resolve_remote_facts,
@@ -1491,3 +1492,103 @@ def test_decision_tracks_remote_fact_usage() -> None:
         check_provider=False,
     )
     assert _plan(sources=(resolved,), destination=resolved).remote_facts_used is True
+
+
+# ---------------------------------------------------------------------------
+# Trino & local DuckDB capability profiles (#64)
+# ---------------------------------------------------------------------------
+
+
+def test_trino_write_mode_and_route_matrix() -> None:
+    trino = _endpoint(EngineKind.TRINO, 'trino_a')
+
+    for supported_mode in (
+        WriteModeKind.APPEND,
+        WriteModeKind.REPLACE,
+        WriteModeKind.REPLACE_TRUNCATE,
+        WriteModeKind.FAIL_IF_EXISTS,
+        WriteModeKind.DELETE_INSERT,
+        WriteModeKind.EXECUTE_DDL,
+    ):
+        assert trino.resolve_write_mode(supported_mode).state is SUPPORTED
+    for unsupported_mode in (
+        WriteModeKind.READER_SAFE_REPLACE,
+        WriteModeKind.MERGE,
+        WriteModeKind.PARTITION_SWAP,
+    ):
+        assert trino.resolve_write_mode(unsupported_mode).state is UNSUPPORTED
+
+    assert trino.resolve_route(SAME_ENGINE).state is SUPPORTED
+    assert trino.resolve_route(FEDERATED).state is SUPPORTED
+    for unsupported_route in (
+        DIRECT_ARROW,
+        STAGED,
+        BOUNDED,
+        TransferRouteKind.ALLOYDB_SYNC,
+    ):
+        assert trino.resolve_route(unsupported_route).state is UNSUPPORTED
+
+
+def test_duckdb_all_write_modes_unsupported() -> None:
+    duck = _endpoint(EngineKind.DUCKDB, 'duck_a')
+
+    for mode_kind in WriteModeKind:
+        assert duck.resolve_write_mode(mode_kind).state is UNSUPPORTED
+
+    assert duck.resolve_route(SAME_ENGINE).state is SUPPORTED
+    assert duck.resolve_route(BOUNDED).state is SUPPORTED
+    for unsupported_route in (
+        FEDERATED,
+        DIRECT_ARROW,
+        STAGED,
+        TransferRouteKind.ALLOYDB_SYNC,
+    ):
+        assert duck.resolve_route(unsupported_route).state is UNSUPPORTED
+
+
+def test_local_file_relation_kind_read_only_and_all_ops_unsupported() -> None:
+    profile = get_relation_capabilities(RelationKind.LOCAL_FILE)
+
+    assert profile.read_only is True
+    assert profile.supports_dml is UNSUPPORTED
+    assert profile.supports_export_job is UNSUPPORTED
+    assert profile.supports_copy_job is UNSUPPORTED
+    assert profile.supports_clustering is UNSUPPORTED
+    assert profile.supports_rls_cls is UNSUPPORTED
+    assert profile.delegates_storage_access is False
+    assert profile.requires_connection_id is False
+
+
+def test_trino_catalog_federation_accepted_for_trino_target() -> None:
+    pg_src = _pg('pg_src')
+    trino_dst = _endpoint(EngineKind.TRINO, 'trino_dst')
+    mapping = _mapping(
+        'pg_src', 'trino_dst', mechanism=FederationMechanism.TRINO_CATALOG
+    )
+
+    decision = _plan(
+        sources=(pg_src,),
+        destination=trino_dst,
+        federation_mappings=(mapping,),
+    )
+    assert decision.is_allowed is True
+    assert decision.selected_route is FEDERATED
+
+
+def test_duckdb_target_forbids_implicit_local_download_from_remote_source() -> None:
+    pg_src = _pg('pg_src')
+    duck_dst = _endpoint(EngineKind.DUCKDB, 'duck_dst')
+    policy = PlannerPolicy(
+        movement=MovementMode.ALLOW,
+        allow_cross_region=True,
+        bounded_local=BoundedLocalPolicy(enabled=True, max_rows=100, max_bytes=1024),
+    )
+
+    decision = _plan(sources=(pg_src,), destination=duck_dst, policy=policy)
+
+    assert decision.is_allowed is False
+    assert decision.selected_route is None
+    for route in PHYSICAL_ROUTES:
+        assert RejectionCode.IMPLICIT_LOCAL_DOWNLOAD_FORBIDDEN in _codes(
+            decision, route
+        )

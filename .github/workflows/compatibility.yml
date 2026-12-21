@@ -60,6 +60,14 @@ jobs:
             python-version: "3.12"
             profile: analysis
             install-mode: analysis
+          - name: extra-trino-py312
+            python-version: "3.12"
+            profile: trino
+            install-mode: trino
+          - name: extra-duckdb-py312
+            python-version: "3.12"
+            profile: duckdb
+            install-mode: duckdb
           - name: extra-default-py312
             python-version: "3.12"
             profile: default
@@ -103,7 +111,9 @@ jobs:
                 "minijinja==3.1.0" \
                 "psycopg[binary,pool]==3.3.0" \
                 "db-dtypes==1.4.4" \
-                "sqlglot==30.40.0"
+                "sqlglot==30.40.0" \
+                "apache-airflow-providers-trino==6.4.0" \
+                "duckdb==1.4.4"
               ;;
             all)
               uv pip install --python "$PYTHON" \
@@ -171,6 +181,24 @@ jobs:
                 "pydantic>=2.12.5" \
                 "minijinja>=3.1.0" \
                 "sqlglot>=30.40.0"
+              ;;
+            trino)
+              uv pip install --python "$PYTHON" --no-deps "$WHEEL_PATH"
+              uv pip install --python "$PYTHON" \
+                "apache-airflow>=3.3.1" \
+                "apache-airflow-providers-common-sql>=1.31.0" \
+                "pydantic>=2.12.5" \
+                "minijinja>=3.1.0" \
+                "apache-airflow-providers-trino>=6.4.0"
+              ;;
+            duckdb)
+              uv pip install --python "$PYTHON" --no-deps "$WHEEL_PATH"
+              uv pip install --python "$PYTHON" \
+                "apache-airflow>=3.3.1" \
+                "apache-airflow-providers-common-sql>=1.31.0" \
+                "pydantic>=2.12.5" \
+                "minijinja>=3.1.0" \
+                "duckdb>=1.4.4"
               ;;
             *)
               echo "Unknown install mode: ${{ matrix.install-mode }}" >&2

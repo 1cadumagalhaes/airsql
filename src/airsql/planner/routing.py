@@ -850,6 +850,16 @@ def _bounded_generic_eval(ctx: _RouteContext) -> StrategyCandidateEvaluation:
             'Bounded generic execution requires distinct source and '
             'destination connections'
         )
+    if request.destination.engine_kind is EngineKind.DUCKDB:
+        reasons.append(
+            'DuckDB target is read-only; bounded generic execution cannot write '
+            'to DuckDB'
+        )
+        if request.source.engine_kind is not EngineKind.DUCKDB:
+            reasons.append(
+                'Implicit remote download into DuckDB is forbidden; declare '
+                'explicitly approved local files only'
+            )
     if not ctx.module_checker('pyarrow'):
         reasons.append('Required module pyarrow is not available')
     if (

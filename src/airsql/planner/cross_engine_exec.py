@@ -75,10 +75,12 @@ from airsql.table import Table
 if TYPE_CHECKING:
     from airsql._recovery import RecoveryPhase
     from airsql.analysis.types import SchemaCatalogInput
+    from airsql.backends.duckdb import DuckDBExecutionPolicy, LocalFileSource
     from airsql.planner.alloydb_fdw import ForeignTableMetadata
     from airsql.planner.external_tables import ExternalTableSpec
     from airsql.planner.policies import PlannerPolicy
     from airsql.planner.pushdown import SourceOptimizationPlan, TableStatistics
+    from airsql.planner.trino_catalog import TrinoCatalogMapping
     from airsql.schema import SchemaContract
 
 _logger = logging.getLogger(__name__)
@@ -98,12 +100,16 @@ _DIALECT_ALIASES: frozenset[str] = frozenset({
     'postgresql',
     'alloydb',
     'bigquery',
+    'trino',
+    'duckdb',
 })
 _ENGINE_FROM_DIALECT: dict[str, EngineKind] = {
     'postgres': EngineKind.POSTGRES,
     'postgresql': EngineKind.POSTGRES,
     'alloydb': EngineKind.ALLOYDB,
     'bigquery': EngineKind.BIGQUERY,
+    'trino': EngineKind.TRINO,
+    'duckdb': EngineKind.DUCKDB,
 }
 _WRAPPER_BARRIER_ARGS: tuple[str, ...] = (
     'joins',
@@ -1058,7 +1064,7 @@ def _build_table_replacements(
             if (
                 binding.external_table_plan is not None
                 and binding.external_table_plan.is_temporary
-            ):
+            ) or binding.local_duckdb_plan is not None:
                 continue
             src_table = sources.get(binding.binding_name)
             if src_table is None:
@@ -1167,15 +1173,48 @@ def enforce_cost_limits(
         )
 
 
+def _is_duckdb_execution_engine(
+    execution_engine: str | ConnectorCapabilities | Table,
+    endpoint_capabilities: Mapping[str, ConnectorCapabilities] | None,
+    sources: Mapping[str, Table],
+) -> bool:
+    if isinstance(execution_engine, ConnectorCapabilities):
+        return execution_engine.engine is EngineKind.DUCKDB
+    if isinstance(execution_engine, Table):
+        if execution_engine.db_type == 'duckdb':
+            return True
+        caps = (endpoint_capabilities or {}).get(execution_engine.conn_id)
+        return caps is not None and caps.engine is EngineKind.DUCKDB
+    stripped = execution_engine.strip()
+    if stripped.lower() == 'duckdb':
+        return True
+    caps = (endpoint_capabilities or {}).get(stripped)
+    if caps is not None and caps.engine is EngineKind.DUCKDB:
+        return True
+    return any(
+        table.conn_id == stripped and table.db_type == 'duckdb'
+        for table in sources.values()
+    )
+
+
 def _enrich_endpoint_capabilities(
     sources: Mapping[str, Table],
     destination: Table | None,
     execution_engine: str | ConnectorCapabilities | Table,
     explicit_caps: Mapping[str, ConnectorCapabilities] | None,
     get_backend: Callable[[str], Any],
+    *,
+    local_file_sources: Mapping[str, LocalFileSource] | None = None,
 ) -> dict[str, ConnectorCapabilities]:
     enriched = dict(explicit_caps or {})
-    conn_ids: list[str] = [table.conn_id for table in sources.values()]
+    if _is_duckdb_execution_engine(execution_engine, enriched, sources):
+        return enriched
+    local_keys = local_file_sources or {}
+    conn_ids: list[str] = [
+        table.conn_id
+        for binding_name, table in sources.items()
+        if binding_name not in local_keys
+    ]
     if destination is not None:
         conn_ids.append(destination.conn_id)
     if isinstance(execution_engine, Table):
@@ -1279,10 +1318,13 @@ def _introspect_missing_schemas(
     log: object,
     *,
     external_tables: Mapping[str, ExternalTableSpec] | None = None,
+    local_file_sources: Mapping[str, LocalFileSource] | None = None,
 ) -> SchemaCatalogInput | None:
     raw_keys, norm_keys = _collect_known_schema_keys(source_schemas)
     discovered: dict[str | TableIdentifier, Any] = {}
     for binding_name, table in sources.items():
+        if local_file_sources is not None and binding_name in local_file_sources:
+            continue
         if (
             external_tables is not None
             and binding_name in external_tables
@@ -1316,7 +1358,7 @@ def _resolve_source_dialect(
     raw_dialect = getattr(src_backend, 'dialect', None)
     if raw_dialect in {'postgres', 'bigquery'}:
         return raw_dialect
-    if source_table.db_type is not None:
+    if source_table.db_type in {'postgres', 'bigquery'}:
         return source_table.db_type
     return fallback
 
@@ -2009,6 +2051,20 @@ def _stage_and_publish(
         )
         if req.on_published is not None:
             req.on_published()
+    elif req.plan.execution_engine is EngineKind.DUCKDB:
+        rows = exec_backend.read_records(
+            execution_sql, params=req.publish_options.params
+        )
+        summary = modes.OperationSummary(
+            _OPERATION_NAME,
+            len(rows),
+            0,
+            0,
+            time.monotonic() - req.t0,
+            None,
+            'sql',
+            dry_run=False,
+        )
     else:
         total_rows = sum(spec.rows_staged for spec in staged_specs)
         summary = modes.OperationSummary(
@@ -2110,26 +2166,39 @@ def _run_with_checkpoints(
     return execution_sql, staged_specs, summary, cleaned
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _PlanningInputsContext:
+    sources: Mapping[str, Table]
+    destination: Table | None
+    execution_engine: str | ConnectorCapabilities | Table
+    endpoint_capabilities: Mapping[str, ConnectorCapabilities] | None
+    source_schemas: SchemaCatalogInput | None
+    external_tables: Mapping[str, ExternalTableSpec] | None = None
+    local_file_sources: Mapping[str, LocalFileSource] | None = None
+    get_backend: Callable[[str], Any]
+    log: object
+
+
 def _resolve_planning_inputs(
-    *,
-    sources: Mapping[str, Table],
-    destination: Table | None,
-    execution_engine: str | ConnectorCapabilities | Table,
-    endpoint_capabilities: Mapping[str, ConnectorCapabilities] | None,
-    source_schemas: SchemaCatalogInput | None,
-    external_tables: Mapping[str, ExternalTableSpec] | None = None,
-    get_backend: Callable[[str], Any],
-    log: object,
+    ctx: _PlanningInputsContext,
 ) -> tuple[dict[str, ConnectorCapabilities], SchemaCatalogInput | None]:
     enriched_caps = _enrich_endpoint_capabilities(
-        sources, destination, execution_engine, endpoint_capabilities, get_backend
+        ctx.sources,
+        ctx.destination,
+        ctx.execution_engine,
+        ctx.endpoint_capabilities,
+        ctx.get_backend,
+        local_file_sources=ctx.local_file_sources,
     )
+    if _is_duckdb_execution_engine(ctx.execution_engine, enriched_caps, ctx.sources):
+        return enriched_caps, ctx.source_schemas
     resolved_schemas = _introspect_missing_schemas(
-        sources,
-        source_schemas,
-        get_backend,
-        log,
-        external_tables=external_tables,
+        ctx.sources,
+        ctx.source_schemas,
+        ctx.get_backend,
+        ctx.log,
+        external_tables=ctx.external_tables,
+        local_file_sources=ctx.local_file_sources,
     )
     return enriched_caps, resolved_schemas
 
@@ -2154,6 +2223,9 @@ def execute_cross_engine_materialization(  # noqa: PLR0913
     external_tables: Mapping[str, ExternalTableSpec] | None = None,
     destination_external_table: ExternalTableSpec | None = None,
     alloydb_foreign_tables: Mapping[str, ForeignTableMetadata] | None = None,
+    trino_catalogs: Mapping[str, TrinoCatalogMapping] | None = None,
+    local_file_sources: Mapping[str, LocalFileSource] | None = None,
+    duckdb_policy: DuckDBExecutionPolicy | None = None,
     batch_size: int = 50_000,
     timestamp_column: str | None = None,
     schema_contract: SchemaContract | None = None,
@@ -2232,14 +2304,17 @@ def execute_cross_engine_materialization(  # noqa: PLR0913
         (dict(endpoint_capabilities or {}), source_schemas)
         if dry_run or policy.movement is MovementMode.DENY
         else _resolve_planning_inputs(
-            sources=sources,
-            destination=destination,
-            execution_engine=execution_engine,
-            endpoint_capabilities=endpoint_capabilities,
-            source_schemas=source_schemas,
-            external_tables=external_tables,
-            get_backend=get_backend,
-            log=active_log,
+            _PlanningInputsContext(
+                sources=sources,
+                destination=destination,
+                execution_engine=execution_engine,
+                endpoint_capabilities=endpoint_capabilities,
+                source_schemas=source_schemas,
+                external_tables=external_tables,
+                local_file_sources=local_file_sources,
+                get_backend=get_backend,
+                log=active_log,
+            )
         )
     )
     plan = plan_cross_engine_sql(
@@ -2262,6 +2337,9 @@ def execute_cross_engine_materialization(  # noqa: PLR0913
             alloydb_foreign_tables=(
                 dict(alloydb_foreign_tables) if alloydb_foreign_tables else {}
             ),
+            trino_catalogs=dict(trino_catalogs) if trino_catalogs else {},
+            local_file_sources=(dict(local_file_sources) if local_file_sources else {}),
+            duckdb_policy=duckdb_policy,
             dry_run=dry_run,
         )
     ).require_allowed()

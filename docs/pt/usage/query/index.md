@@ -731,5 +731,144 @@ assert (
 # "bq_to_pg_direct_arrow or bq_to_pg_gcs_staging with Replace(reader_safe=True)"
 ```
 
-Veja todos os símbolos e contratos completos na [Referência da API do Planejador](../../reference/planner.md).
+### Federação por Catálogos Trino e DuckDB Local Limitado (`#64`)
+
+Com o extra opcional `airsql[trino]`, você pode federar joins entre fontes
+distintas diretamente no Trino declarando `TrinoCatalogMapping` em
+`trino_catalogs` — sem movimentação física de dados e sem precisar passar
+`execution_dialect` (o planejador mapeia `EngineKind.TRINO` e
+`EngineKind.DUCKDB` para `'postgres'` internamente na análise):
+
+```python
+from airsql import Table
+from airsql.planner import (
+    ConnectorCapabilities,
+    CrossEnginePlanRequest,
+    EngineKind,
+    MovementMode,
+    PlannerPolicy,
+    TrinoCatalogMapping,
+    plan_cross_engine_sql,
+)
+
+pg_customers = Table(
+    conn_id='pg_crm', table_name='public.customers', db_type='postgres'
+)
+trino_orders = Table(
+    conn_id='trino_fed', table_name='iceberg.sales.orders', db_type='trino'
+)
+trino_caps = ConnectorCapabilities(
+    conn_id='trino_fed', engine=EngineKind.TRINO, region='us-central1'
+)
+
+plan = plan_cross_engine_sql(
+    CrossEnginePlanRequest(
+        sql="""
+        SELECT c.customer_id, COUNT(*) AS order_count
+        FROM customers AS c
+        INNER JOIN orders AS o ON c.customer_id = o.customer_id
+        WHERE c.country = 'BR'
+        GROUP BY c.customer_id
+        """,
+        sources={'customers': pg_customers, 'orders': trino_orders},
+        execution_engine=trino_caps,
+        endpoint_capabilities={
+            'pg_crm': ConnectorCapabilities(
+                conn_id='pg_crm', engine=EngineKind.POSTGRES, region='us-central1'
+            ),
+            'trino_fed': trino_caps,
+        },
+        trino_catalogs={
+            'customers': TrinoCatalogMapping(
+                source_conn_id='pg_crm',
+                trino_conn_id='trino_fed',
+                catalog='pg_crm',
+                schema='public',
+                table='customers',
+                approved=True,
+                read_only=True,
+            ),
+        },
+        planner_policy=PlannerPolicy(
+            movement=MovementMode.FEDERATED_ONLY,
+            allow_federation=True,
+            allow_staging=False,
+        ),
+    )
+).require_allowed()
+print(plan.explain())
+```
+
+Para leituras analíticas locais limitadas com `airsql[duckdb]`, declare
+explicitamente fontes locais aprovadas com `LocalFileSource` e limites de
+execução via `DuckDBExecutionPolicy` e `BoundedLocalPolicy`:
+
+```python
+from pathlib import Path
+
+from airsql.planner import (
+    BoundedLocalPolicy,
+    DuckDBExecutionPolicy,
+    LocalFileSource,
+    MovementMode,
+    PlannerPolicy,
+    execute_local_duckdb_query,
+)
+
+result = execute_local_duckdb_query(
+    sql='SELECT customer_id, SUM(amount_usd) AS revenue FROM local_orders GROUP BY 1',
+    file_sources={
+        'local_orders': LocalFileSource(
+            name='local_orders',
+            paths=('/data/approved/parquet/orders.parquet',),
+            file_format='parquet',
+        ),
+    },
+    duckdb_policy=DuckDBExecutionPolicy(
+        allowed_directories=(Path('/data/approved/parquet'),),
+        memory_limit_mb=256,
+        max_spill_mb=512,
+        threads=2,
+        available_os_memory_mb=1024,
+        max_rows=100_000,
+        max_bytes=32 * 1024 * 1024,
+    ),
+    planner_policy=PlannerPolicy(
+        movement=MovementMode.ALLOW,
+        bounded_local=BoundedLocalPolicy(
+            enabled=True,
+            max_rows=100_000,
+            max_bytes=32 * 1024 * 1024,
+            require_known_estimate=True,
+        ),
+    ),
+    estimated_rows=50_000,
+    estimated_bytes=8 * 1024 * 1024,
+)
+print(result.row_count, result.residual_spill_files)
+```
+
+!!! warning "Guardas obrigatórios do DuckDB local limitado (#87)"
+    - **Folga de memória do SO:** reserve **+160–270 MiB** acima de
+      `memory_limit_mb` (`validate_duckdb_os_headroom` falha fechado abaixo de
+      `memory_limit_mb + 160 MiB`).
+    - **Lockdown em 3 etapas:** `DuckDBBackend` desativa extensões e aplica
+      `SET allowed_directories = ?` → `SET enable_external_access = false` →
+      `SET lock_configuration = true`.
+    - **Limpeza de spill:** `SpillDirectoryGuard` cria um diretório temporário
+      por tentativa e remove arquivos residuais no processo pai em `finally`.
+    - **Sem downloads implícitos:** caminhos remotos (`gs://`, `s3://`,
+      warehouses) falham fechados com `IMPLICIT_LOCAL_DOWNLOAD_FORBIDDEN`.
+
+#### Resumo da Matriz de Suporte de Modos de Escrita por Destino
+
+| Engine | Modos suportados (`WriteModeKind`) | Restrições / Rejeições *fail-closed* |
+| --- | --- | --- |
+| `postgres` | Todos os 9 modos | — |
+| `alloydb` | Todos os 9 modos no engine | `alloydb_sync` rejeita `reader_safe_replace` (`#77`) |
+| `bigquery` | `append`, `replace`, `replace_truncate`, `fail_if_exists`, `merge`, `delete_insert`, `execute_ddl` | Rejeita `reader_safe_replace` e `partition_swap` |
+| `trino` | `append`, `replace`, `replace_truncate`, `fail_if_exists`, `delete_insert`, `execute_ddl` | Rejeita `reader_safe_replace`, `merge` e `partition_swap` |
+| `duckdb` | Nenhum *(somente leitura)* | Rejeita todos os 9 modos no planejador e em `DuckDBBackend` |
+
+Veja mais detalhes em [Engines Locais de Execução: DuckDB vs DataFusion](../../architecture/local-engines.md) e todos os símbolos e contratos completos na [Referência da API do Planejador](../../reference/planner.md).
 

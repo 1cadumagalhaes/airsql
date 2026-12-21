@@ -750,3 +750,145 @@ assert evaluation.rejections[0].code is (
 )
 print(evaluation.recommended_alternative)
 ```
+
+### Optional Trino Catalog Federation and Bounded Local DuckDB (#64)
+
+Install `airsql[trino]` (`apache-airflow-providers-trino>=6.4.0`) for
+catalog-qualified Trino federation and `airsql[duckdb]` (`duckdb>=1.4.4`) for
+hardened, local-only DuckDB reads. Both keep `hooks`, `trino`, and `duckdb`
+lazy at import time and preserve the canonical
+`airsql://database/<conn_id>/<fq_table>` Asset URI on
+`Table(db_type='trino' | 'duckdb')`.
+
+#### Trino Catalog Join
+
+Omit `execution_dialect` when calling `plan_cross_engine_sql()` for Trino —
+`cross_engine.py` maps `EngineKind.TRINO` (and `EngineKind.DUCKDB`) to the
+`'postgres'` ANSI double-quoted dialect for analysis:
+
+```python
+from airsql import Table
+from airsql.planner import (
+    ConnectorCapabilities,
+    CrossEnginePlanRequest,
+    EngineKind,
+    MovementMode,
+    PlannerPolicy,
+    TrinoCatalogMapping,
+    plan_cross_engine_sql,
+)
+
+pg_customers = Table(
+    conn_id='pg_crm', table_name='public.customers', db_type='postgres'
+)
+trino_orders = Table(
+    conn_id='trino_prod', table_name='lake.analytics.orders', db_type='trino'
+)
+
+plan = plan_cross_engine_sql(
+    CrossEnginePlanRequest(
+        sql="""
+            SELECT c.customer_id, o.order_id
+            FROM customers AS c
+            INNER JOIN orders AS o ON c.customer_id = o.customer_id
+        """,
+        sources={'customers': pg_customers, 'orders': trino_orders},
+        execution_engine=ConnectorCapabilities(
+            conn_id='trino_prod', engine=EngineKind.TRINO
+        ),
+        planner_policy=PlannerPolicy(
+            movement=MovementMode.FEDERATED_ONLY,
+            allow_federation=True,
+            allow_staging=False,
+        ),
+        endpoint_capabilities={
+            'pg_crm': ConnectorCapabilities(
+                conn_id='pg_crm', engine=EngineKind.POSTGRES
+            ),
+            'trino_prod': ConnectorCapabilities(
+                conn_id='trino_prod', engine=EngineKind.TRINO
+            ),
+        },
+        trino_catalogs={
+            'customers': TrinoCatalogMapping(
+                source_conn_id='pg_crm',
+                trino_conn_id='trino_prod',
+                catalog='pg_crm',
+                schema='public',
+                table='customers',
+            ),
+        },
+    )
+).require_allowed()
+print(plan.explain())
+```
+
+#### Bounded Local DuckDB over Approved Parquet Files
+
+```python
+from pathlib import Path
+
+from airsql.planner import (
+    BoundedLocalPolicy,
+    DuckDBExecutionPolicy,
+    LocalFileSource,
+    PlannerPolicy,
+    execute_local_duckdb_query,
+)
+
+approved_dir = Path('/data/approved_exports')
+result = execute_local_duckdb_query(
+    sql='SELECT customer_id, SUM(amount_usd) AS revenue FROM orders GROUP BY 1',
+    file_sources={
+        'orders': LocalFileSource(
+            name='orders',
+            paths=(str(approved_dir / 'orders.parquet'),),
+            file_format='parquet',
+        ),
+    },
+    duckdb_policy=DuckDBExecutionPolicy(
+        allowed_directories=(approved_dir,),
+        memory_limit_mb=256,
+        max_spill_mb=512,
+        threads=2,
+        max_rows=100_000,
+        max_bytes=64 * 1024 * 1024,
+    ),
+    planner_policy=PlannerPolicy(
+        bounded_local=BoundedLocalPolicy(
+            enabled=True,
+            max_rows=100_000,
+            max_bytes=64 * 1024 * 1024,
+        ),
+    ),
+)
+print(result.row_count, result.peak_spill_bytes, result.residual_spill_files)
+```
+
+> **Hardened local DuckDB contract (`#87`)**
+>
+> - Reserve **`+160–270 MiB`** of OS memory headroom above `memory_limit_mb`;
+>   runtime execution fails closed if available OS memory falls below
+>   `memory_limit_mb + 160 MiB`.
+> - Every session disables extensions and enforces the 3-step DuckDB `2.0.1`
+>   lockdown order: `SET allowed_directories = ?` →
+>   `SET enable_external_access = false` → `SET lock_configuration = true`.
+> - `SpillDirectoryGuard` cleans up the per-attempt spill directory in
+>   `try...finally` and records residual spill metrics.
+> - **No implicit local downloads** from GCS or remote warehouses: only
+>   explicitly approved local files/directories are permitted.
+
+#### Target Write-Mode Support Summary
+
+| Engine | Supported `WriteModeKind` | Unsupported `WriteModeKind` |
+| --- | --- | --- |
+| `postgres` | All 9 modes | — |
+| `alloydb` | All 9 modes\* | — |
+| `bigquery` | `append`, `replace`, `replace_truncate`, `fail_if_exists`, `merge`, `delete_insert`, `execute_ddl` | `reader_safe_replace`, `partition_swap` |
+| `trino` | `append`, `replace`, `replace_truncate`, `fail_if_exists`, `delete_insert`, `execute_ddl` | `reader_safe_replace`, `merge`, `partition_swap` |
+| `duckdb` | *(read-only)* | All 9 modes (fails closed in planner and backend) |
+
+\*`alloydb_sync` rejects `reader_safe_replace` fail-closed (`#77`).
+
+See [Local Execution Engines: DuckDB vs DataFusion](../../architecture/local-engines.md)
+and the [Planner API Reference](../../reference/planner.md) for full details.

@@ -23,6 +23,8 @@ Two sets matter:
 | `apache-airflow-providers-postgres` | `>= 6.5.4` | `6.5.4` | `7.1.2` |
 | `apache-airflow-providers-google` | `>= 19.5.0` | `19.5.0` | `23.1.0` |
 | `apache-airflow-providers-openlineage` | `>= 2.10.0` | `2.10.0` | `2.21.2` |
+| `apache-airflow-providers-trino` | `>= 6.4.0` | `6.4.0` | `7.0.1` |
+| `duckdb` | `>= 1.4.4` | `1.4.4` | `2.0.1` |
 | `pandas` | `>= 3.0.1` | `3.0.1` | `3.1.2` |
 | `pyarrow` | `>= 23.0.1` | `23.0.1` | `26.0.1` |
 | `pydantic` | `>= 2.12.5` | `2.12.5` | `2.14.4` |
@@ -46,8 +48,10 @@ AirSQL splits provider, DataFrame, and lineage integrations into extras. Each pr
 | `dataframe` (alias: `pandas`) | `pandas>=3.0.1`, `pyarrow>=23.0.1` | PostgreSQL, Google/BigQuery, and OpenLineage stay absent. |
 | `openlineage` | `apache-airflow-providers-openlineage>=2.10.0` | PostgreSQL, Google/BigQuery, and pandas/PyArrow stay absent. |
 | `analysis` | `sqlglot>=30.40.0` | PostgreSQL, Google/BigQuery, pandas/PyArrow, and OpenLineage stay absent; `import airsql` and `import airsql.analysis` do not load `sqlglot` eagerly. |
-| `default` (`0.20.x` bare `airsql` compatibility period) | Core + `postgres` + `bigquery` + `dataframe` | Omits `openlineage` and `analysis`, so `build_openlineage_facets` returns `None` and calling `airsql.analysis` raises `MissingExtraError`. |
-| `all` | Deduplicated union of `postgres`, `bigquery`, `dataframe`, `openlineage`, and `analysis` | — |
+| `trino` | `apache-airflow-providers-trino>=6.4.0` | Transitively installs `pandas` without `pyarrow`; `postgres`, `bigquery`, `pyarrow`, `openlineage`, `sqlglot`, and `duckdb` stay absent; hook/client imports remain lazy. |
+| `duckdb` | `duckdb>=1.4.4` | Zero transitive deps; `postgres`, `bigquery`, `pandas`/`pyarrow`, `openlineage`, `sqlglot`, and `trino` stay absent; imports remain lazy. |
+| `default` (`0.20.x` bare `airsql` compatibility period) | Core + `postgres` + `bigquery` + `dataframe` | Omits `openlineage`, `analysis`, `trino`, and `duckdb`, so `build_openlineage_facets` returns `None` and calling `airsql.analysis` or optional Trino/DuckDB backends raises `MissingExtraError`. |
+| `all` | Deduplicated union of `postgres`, `bigquery`, `dataframe`, `openlineage`, `analysis`, `trino`, and `duckdb` | — |
 
 See [Getting Started](getting-started.md) for install commands and the `0.20.x` → `1.0.0` migration path.
 
@@ -107,11 +111,11 @@ For the DataFrame XCom details — supported backends, payload fidelity, and obj
 
 The [`Compatibility Matrix`](https://github.com/1cadumagalhaes/airsql/blob/main/.github/workflows/compatibility.yml) workflow runs on every `push` to `main`, every `pull_request` to `main`, weekly (`0 6 * * 1` UTC, Mondays), and on `workflow_dispatch`. It uses `fail-fast: false` so one broken cell does not hide the others.
 
-It builds the AirSQL wheel and installs it into a clean isolated virtual environment (`/tmp/compat-venv`) with **zero dev dependencies** across 11 matrix cells:
+It builds the AirSQL wheel and installs it into a clean isolated virtual environment (`/tmp/compat-venv`) with **zero dev dependencies** across 13 matrix cells:
 
 - `minimum-py312`, `minimum-py313` — exact lower-bound pins from the table above.
 - `current-all-py312`, `current-all-py313` — latest resolved versions with the `[all]` extra.
-- `extra-core-py312`, `extra-postgres-py312`, `extra-bigquery-py312`, `extra-dataframe-py312`, `extra-openlineage-py312`, `extra-analysis-py312`, `extra-default-py312` — one cell per modular extras profile.
+- `extra-core-py312`, `extra-postgres-py312`, `extra-bigquery-py312`, `extra-dataframe-py312`, `extra-openlineage-py312`, `extra-analysis-py312`, `extra-trino-py312`, `extra-duckdb-py312`, `extra-default-py312` — one cell per modular extras profile.
 
 The runner is `scripts/check_compatibility.py` — standalone, zero dev dependencies — and checks:
 
@@ -140,10 +144,11 @@ uv pip install --python /tmp/compat-venv/bin/python "${WHEEL}[all]" "apache-airf
 /tmp/compat-venv/bin/python scripts/check_compatibility.py --profile current --label local-current
 ```
 
-Swap the profile (`minimum`, `current`, `all`, `core`, `postgres`, `bigquery`, `dataframe`, `openlineage`, `analysis`, `default`) to exercise a different cell.
+Swap the profile (`minimum`, `current`, `all`, `core`, `postgres`, `bigquery`, `dataframe`, `openlineage`, `analysis`, `trino`, `duckdb`, `default`) to exercise a different cell.
 
 ## Next Steps
 
 - [Getting Started](getting-started.md) — install AirSQL with the extras your DAGs need
+- [Local Execution Engines: DuckDB vs DataFusion](architecture/local-engines.md) — benchmark evidence and hardened local-execution contract for DuckDB `2.0.1`
 - [XCom Serialization & Compatibility](usage/query/dataframe.md#xcom-serialization-compatibility) — DataFrame payload behavior across Airflow and pandas versions
 - [Release Notes](changelog.md) — version history and breaking changes

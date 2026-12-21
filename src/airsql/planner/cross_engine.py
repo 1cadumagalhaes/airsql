@@ -66,16 +66,19 @@ if TYPE_CHECKING:
         SQLAnalysisResult,
         TableColumnsInput,
     )
+    from airsql.backends.duckdb import DuckDBExecutionPolicy, LocalFileSource
     from airsql.modes import WriteMode
     from airsql.planner.alloydb_fdw import AlloyDBFDWPlan, ForeignTableMetadata
     from airsql.planner.dialect import DialectGuardResult, DialectTranslationPolicy
     from airsql.planner.external_tables import ExternalTablePlan, ExternalTableSpec
     from airsql.planner.federation import FederatedSourcePlan
+    from airsql.planner.local_duckdb import LocalDuckDBSourcePlan
     from airsql.planner.pushdown import (
         PushdownOptions,
         QueryOptimizationPlan,
         TableStatistics,
     )
+    from airsql.planner.trino_catalog import TrinoCatalogMapping, TrinoCatalogPlan
     from airsql.table import Table
 
 type SQLStatus = Literal['static', 'callable', 'file', 'unresolved']
@@ -85,6 +88,14 @@ _ENGINE_ALIASES: dict[str, EngineKind] = {
     'postgresql': EngineKind.POSTGRES,
     'alloydb': EngineKind.ALLOYDB,
     'bigquery': EngineKind.BIGQUERY,
+    'trino': EngineKind.TRINO,
+    'duckdb': EngineKind.DUCKDB,
+}
+_DB_TYPE_ENGINE_MAP: dict[str, EngineKind] = {
+    'postgres': EngineKind.POSTGRES,
+    'bigquery': EngineKind.BIGQUERY,
+    'trino': EngineKind.TRINO,
+    'duckdb': EngineKind.DUCKDB,
 }
 _DIALECT_QUOTE_CHARS: dict[AnalysisDialect, str] = {
     'postgres': '"',
@@ -249,6 +260,8 @@ class SourceBindingPlan:
     federation_plan: FederatedSourcePlan | None = None
     fdw_plan: AlloyDBFDWPlan | None = None
     external_table_plan: ExternalTablePlan | None = None
+    trino_catalog_plan: TrinoCatalogPlan | None = None
+    local_duckdb_plan: LocalDuckDBSourcePlan | None = None
     reasons: tuple[str, ...] = ()
     used: bool = True
 
@@ -302,6 +315,16 @@ class SourceBindingPlan:
             'external_table_plan': (
                 self.external_table_plan.to_dict()
                 if self.external_table_plan is not None
+                else None
+            ),
+            'trino_catalog_plan': (
+                self.trino_catalog_plan.to_dict()
+                if self.trino_catalog_plan is not None
+                else None
+            ),
+            'local_duckdb_plan': (
+                self.local_duckdb_plan.to_dict()
+                if self.local_duckdb_plan is not None
                 else None
             ),
             'reasons': list(self.reasons),
@@ -449,27 +472,7 @@ def _format_external_table_plan_summary(ext: ExternalTablePlan) -> str:
     return ' '.join(ext_parts)
 
 
-def _format_source_line(source: SourceBindingPlan) -> str:
-    route = source.selected_route.value if source.selected_route is not None else 'none'
-    strategy = (
-        f' strategy={source.selected_strategy.value}'
-        if source.selected_strategy is not None
-        else ''
-    )
-    status = 'used' if source.used else 'unused'
-    parts = [
-        f'  - {source.binding_name} ({source.table_name}, '
-        f'conn={source.conn_id}, engine={source.engine.value}, '
-        f'{status}): placement={source.placement.value} '
-        f'route={route}{strategy} movement={source.movement_required}'
-    ]
-    if source.staging_route is not None:
-        parts.append(
-            f'    staging: {source.staging_route.scheme}://{source.staging_route.bucket}'
-        )
-    if source.federation_mappings:
-        ids = ', '.join(m.federation_conn_id for m in source.federation_mappings)
-        parts.append(f'    federation: {ids}')
+def _append_source_plan_lines(parts: list[str], source: SourceBindingPlan) -> None:
     if source.federation_plan is not None:
         fed = source.federation_plan
         fed_status = 'allowed' if fed.is_allowed else 'rejected'
@@ -499,6 +502,48 @@ def _format_source_line(source: SourceBindingPlan) -> str:
     if source.external_table_plan is not None:
         summary = _format_external_table_plan_summary(source.external_table_plan)
         parts.append(f'    external_table_plan: {summary}')
+    if source.trino_catalog_plan is not None:
+        trino = source.trino_catalog_plan
+        trino_status = 'allowed' if trino.is_allowed else 'rejected'
+        parts.append(
+            f'    trino_catalog_plan: status={trino_status} '
+            f'trino_conn_id={trino.trino_conn_id} '
+            f'catalog={trino.catalog or "none"} '
+            f'qualified_table={trino.qualified_table_sql or "none"}'
+        )
+    if source.local_duckdb_plan is not None:
+        duck = source.local_duckdb_plan
+        duck_status = 'allowed' if duck.is_allowed else 'rejected'
+        parts.append(
+            f'    local_duckdb_plan: status={duck_status} '
+            f'file_format={duck.file_format or "none"} '
+            f'approved_paths={len(duck.approved_paths)} '
+            f'implicit_downloads_allowed={duck.implicit_downloads_allowed}'
+        )
+
+
+def _format_source_line(source: SourceBindingPlan) -> str:
+    route = source.selected_route.value if source.selected_route is not None else 'none'
+    strategy = (
+        f' strategy={source.selected_strategy.value}'
+        if source.selected_strategy is not None
+        else ''
+    )
+    status = 'used' if source.used else 'unused'
+    parts = [
+        f'  - {source.binding_name} ({source.table_name}, '
+        f'conn={source.conn_id}, engine={source.engine.value}, '
+        f'{status}): placement={source.placement.value} '
+        f'route={route}{strategy} movement={source.movement_required}'
+    ]
+    if source.staging_route is not None:
+        parts.append(
+            f'    staging: {source.staging_route.scheme}://{source.staging_route.bucket}'
+        )
+    if source.federation_mappings:
+        ids = ', '.join(m.federation_conn_id for m in source.federation_mappings)
+        parts.append(f'    federation: {ids}')
+    _append_source_plan_lines(parts, source)
     parts.extend(f'    reason: {reason}' for reason in source.reasons)
     return '\n'.join(parts)
 
@@ -687,6 +732,9 @@ class CrossEnginePlanRequest:
         default_factory=dict
     )
     destination_external_table: ExternalTableSpec | None = None
+    trino_catalogs: Mapping[str, TrinoCatalogMapping] = field(default_factory=dict)
+    local_file_sources: Mapping[str, LocalFileSource] = field(default_factory=dict)
+    duckdb_policy: DuckDBExecutionPolicy | None = None
     dry_run: bool = False
     strict_dialect: bool = False
     definition_digest: str | None = None
@@ -709,6 +757,16 @@ class CrossEnginePlanRequest:
             self,
             'alloydb_foreign_tables',
             MappingProxyType(dict(self.alloydb_foreign_tables)),
+        )
+        object.__setattr__(
+            self,
+            'trino_catalogs',
+            MappingProxyType(dict(self.trino_catalogs)),
+        )
+        object.__setattr__(
+            self,
+            'local_file_sources',
+            MappingProxyType(dict(self.local_file_sources)),
         )
 
 
@@ -843,7 +901,12 @@ def estimate_plan_cost(
 
 
 def _engine_to_dialect(engine: EngineKind) -> AnalysisDialect | None:
-    if engine in {EngineKind.POSTGRES, EngineKind.ALLOYDB}:
+    if engine in {
+        EngineKind.POSTGRES,
+        EngineKind.ALLOYDB,
+        EngineKind.TRINO,
+        EngineKind.DUCKDB,
+    }:
         return 'postgres'
     if engine is EngineKind.BIGQUERY:
         return 'bigquery'
@@ -854,10 +917,8 @@ def _infer_table_engine(
     table: Table,
     endpoint_caps: ConnectorCapabilities | None,
 ) -> EngineKind:
-    if table.db_type == 'postgres':
-        return EngineKind.POSTGRES
-    if table.db_type == 'bigquery':
-        return EngineKind.BIGQUERY
+    if table.db_type is not None and table.db_type in _DB_TYPE_ENGINE_MAP:
+        return _DB_TYPE_ENGINE_MAP[table.db_type]
     if endpoint_caps is not None and endpoint_caps.engine is not EngineKind.UNKNOWN:
         return endpoint_caps.engine
     if table.project:
@@ -1537,6 +1598,200 @@ def _evaluate_external_source_placement(
     )
 
 
+def _evaluate_trino_catalog_source_placement(
+    common: Mapping[str, Any],
+    *,
+    name: str,
+    source_table: Table,
+    src_caps: EffectiveCapabilities,
+    execution_caps: EffectiveCapabilities,
+    policy: PlannerPolicy,
+    request: CrossEnginePlanRequest,
+) -> tuple[SourceBindingPlan, bool]:
+    from airsql.planner.trino_catalog import (  # noqa: PLC0415
+        plan_trino_catalog_source,
+    )
+
+    mapping = request.trino_catalogs.get(name)
+    trino_plan = plan_trino_catalog_source(
+        binding_name=name,
+        source_table=source_table,
+        source_caps=src_caps,
+        target_caps=execution_caps,
+        mapping=mapping,
+        policy=policy,
+    )
+    remote_facts = (
+        src_caps.remote_facts_resolved or execution_caps.remote_facts_resolved
+    )
+    if not trino_plan.is_allowed:
+        trino_reasons = tuple(
+            f'{r.code.value}: {r.message}'
+            + (f' (remediation: {r.remediation})' if r.remediation else '')
+            for r in trino_plan.rejections
+        ) or ('Trino catalog source plan rejected',)
+        return (
+            SourceBindingPlan(
+                **common,
+                placement=PlacementKind.REJECTED,
+                selected_route=None,
+                movement_required=False,
+                trino_catalog_plan=trino_plan,
+                reasons=trino_reasons,
+            ),
+            remote_facts,
+        )
+    return (
+        SourceBindingPlan(
+            **common,
+            placement=PlacementKind.FEDERATED_READ,
+            selected_route=TransferRouteKind.FEDERATED_QUERY,
+            movement_required=False,
+            federation_mappings=(
+                (mapping.to_federation_mapping(),) if mapping is not None else ()
+            ),
+            trino_catalog_plan=trino_plan,
+            reasons=(
+                'Cross-engine read routed via approved Trino catalog mapping '
+                '(no physical staging)',
+            ),
+        ),
+        remote_facts,
+    )
+
+
+def _evaluate_local_duckdb_source_placement(
+    common: Mapping[str, Any],
+    *,
+    name: str,
+    source_table: Table,
+    src_caps: EffectiveCapabilities,
+    execution_caps: EffectiveCapabilities,
+    policy: PlannerPolicy,
+    request: CrossEnginePlanRequest,
+    optimization: QueryOptimizationPlan | None,
+) -> tuple[SourceBindingPlan, bool]:
+    from airsql.planner.local_duckdb import (  # noqa: PLC0415
+        plan_local_duckdb_source,
+    )
+
+    src_dialect = _engine_to_dialect(src_caps.engine_kind)
+    stats = _lookup_source_stats(
+        name, source_table, request.source_stats, src_dialect=src_dialect
+    )
+    estimated_rows = stats.row_count if stats is not None else None
+    estimated_bytes = _estimate_source_bytes(
+        name,
+        source_table,
+        stats,
+        optimization,
+        src_dialect=src_dialect,
+    )
+    duckdb_plan = plan_local_duckdb_source(
+        binding_name=name,
+        source_caps=src_caps,
+        target_caps=execution_caps,
+        file_source=request.local_file_sources.get(name),
+        duckdb_policy=request.duckdb_policy,
+        planner_policy=policy,
+        estimated_rows=estimated_rows,
+        estimated_bytes=estimated_bytes,
+    )
+    remote_facts = (
+        src_caps.remote_facts_resolved or execution_caps.remote_facts_resolved
+    )
+    if not duckdb_plan.is_allowed:
+        duckdb_reasons = tuple(
+            f'{r.code.value}: {r.message}'
+            + (f' (remediation: {r.remediation})' if r.remediation else '')
+            for r in duckdb_plan.rejections
+        ) or ('Local DuckDB source plan rejected',)
+        return (
+            SourceBindingPlan(
+                **common,
+                placement=PlacementKind.REJECTED,
+                selected_route=None,
+                movement_required=False,
+                local_duckdb_plan=duckdb_plan,
+                reasons=duckdb_reasons,
+            ),
+            remote_facts,
+        )
+    return (
+        SourceBindingPlan(
+            **common,
+            placement=PlacementKind.IN_PLACE,
+            selected_route=TransferRouteKind.BOUNDED_LOCAL_FALLBACK,
+            movement_required=False,
+            local_duckdb_plan=duckdb_plan,
+            reasons=(
+                'Bounded local read over explicitly approved local file(s) '
+                'in DuckDB (no implicit downloads)',
+            ),
+        ),
+        remote_facts,
+    )
+
+
+def _evaluate_specialized_source_placement(
+    common: Mapping[str, Any],
+    *,
+    name: str,
+    table: Table,
+    src_caps: EffectiveCapabilities,
+    execution_caps: EffectiveCapabilities,
+    policy: PlannerPolicy,
+    request: CrossEnginePlanRequest,
+    optimization: QueryOptimizationPlan | None,
+) -> tuple[SourceBindingPlan, bool] | None:
+    if name in request.external_tables:
+        return _evaluate_external_source_placement(
+            common,
+            name=name,
+            spec=request.external_tables[name],
+            execution_caps=execution_caps,
+            policy=policy,
+            request=request,
+            optimization=optimization,
+        )
+    foreign_table = request.alloydb_foreign_tables.get(name)
+    if foreign_table is not None:
+        return _evaluate_fdw_source_placement(
+            common,
+            source_table=table,
+            src_caps=src_caps,
+            execution_caps=execution_caps,
+            foreign_table=foreign_table,
+            policy=policy,
+            request=request,
+            optimization=optimization,
+        )
+    if execution_caps.engine_kind is EngineKind.TRINO and (
+        name in request.trino_catalogs or not src_caps.is_colocated_with(execution_caps)
+    ):
+        return _evaluate_trino_catalog_source_placement(
+            common,
+            name=name,
+            source_table=table,
+            src_caps=src_caps,
+            execution_caps=execution_caps,
+            policy=policy,
+            request=request,
+        )
+    if execution_caps.engine_kind is EngineKind.DUCKDB:
+        return _evaluate_local_duckdb_source_placement(
+            common,
+            name=name,
+            source_table=table,
+            src_caps=src_caps,
+            execution_caps=execution_caps,
+            policy=policy,
+            request=request,
+            optimization=optimization,
+        )
+    return None
+
+
 def _evaluate_source_placement(
     name: str,
     table: Table,
@@ -1571,28 +1826,18 @@ def _evaluate_source_placement(
             ),
             False,
         )
-    if name in request.external_tables:
-        return _evaluate_external_source_placement(
-            common,
-            name=name,
-            spec=request.external_tables[name],
-            execution_caps=execution_caps,
-            policy=policy,
-            request=request,
-            optimization=optimization,
-        )
-    foreign_table = request.alloydb_foreign_tables.get(name)
-    if foreign_table is not None:
-        return _evaluate_fdw_source_placement(
-            common,
-            source_table=table,
-            src_caps=src_caps,
-            execution_caps=execution_caps,
-            foreign_table=foreign_table,
-            policy=policy,
-            request=request,
-            optimization=optimization,
-        )
+    specialized = _evaluate_specialized_source_placement(
+        common,
+        name=name,
+        table=table,
+        src_caps=src_caps,
+        execution_caps=execution_caps,
+        policy=policy,
+        request=request,
+        optimization=optimization,
+    )
+    if specialized is not None:
+        return specialized
     if src_caps.is_colocated_with(execution_caps):
         return (
             SourceBindingPlan(
@@ -2202,6 +2447,56 @@ def _source_plan_from_decision(
     )
 
 
+def _validate_engine_destination_target(
+    destination: Table,
+    *,
+    dst_caps: EffectiveCapabilities,
+    mode_kind: WriteModeKind | None,
+) -> DestinationWritePlan | None:
+    if dst_caps.engine_kind is EngineKind.DUCKDB:
+        from airsql.planner.local_duckdb import (  # noqa: PLC0415
+            validate_duckdb_write_target,
+        )
+
+        duckdb_target_plan = validate_duckdb_write_target(dst_caps, mode_kind)
+        reasons = tuple(
+            f'{r.code.value}: {r.message}'
+            + (f' (remediation: {r.remediation})' if r.remediation else '')
+            for r in duckdb_target_plan.rejections
+        ) or ('DuckDB destination is read-only',)
+        return DestinationWritePlan(
+            table_name=destination.table_name,
+            conn_id=destination.conn_id,
+            engine=dst_caps.engine_kind,
+            write_mode=mode_kind,
+            placement=PlacementKind.REJECTED,
+            movement_required=False,
+            reasons=reasons,
+        )
+    if dst_caps.engine_kind is EngineKind.TRINO and mode_kind is not None:
+        from airsql.planner.trino_catalog import (  # noqa: PLC0415
+            validate_trino_write_target,
+        )
+
+        trino_target_plan = validate_trino_write_target(dst_caps, mode_kind)
+        if not trino_target_plan.is_allowed:
+            reasons = tuple(
+                f'{r.code.value}: {r.message}'
+                + (f' (remediation: {r.remediation})' if r.remediation else '')
+                for r in trino_target_plan.rejections
+            ) or ('Trino destination target rejected',)
+            return DestinationWritePlan(
+                table_name=destination.table_name,
+                conn_id=destination.conn_id,
+                engine=dst_caps.engine_kind,
+                write_mode=mode_kind,
+                placement=PlacementKind.REJECTED,
+                movement_required=False,
+                reasons=reasons,
+            )
+    return None
+
+
 def _evaluate_destination_placement(
     destination: Table | None,
     *,
@@ -2219,6 +2514,13 @@ def _evaluate_destination_placement(
     mode_kind = (
         write_mode_kind(request.write_mode) if request.write_mode is not None else None
     )
+    target_rejection = _validate_engine_destination_target(
+        destination,
+        dst_caps=dst_caps,
+        mode_kind=mode_kind,
+    )
+    if target_rejection is not None:
+        return target_rejection, dst_caps.remote_facts_resolved
     ext_target_plan: ExternalTablePlan | None = None
     if request.destination_external_table is not None:
         from airsql.planner.external_tables import (  # noqa: PLC0415
@@ -2388,6 +2690,27 @@ def _run_pushdown_if_safe(
     return plan, list(plan.warnings)
 
 
+def _collect_federated_dep_ids(src: SourceBindingPlan) -> list[str]:
+    if src.federation_plan is not None and src.federation_plan.connection is not None:
+        return [src.federation_plan.connection.resource_name]
+    if src.fdw_plan is not None:
+        ids: list[str] = []
+        if src.fdw_plan.foreign_table is not None:
+            ids.append(src.fdw_plan.foreign_table.server_name)
+        elif src.fdw_plan.extension:
+            ids.append(src.fdw_plan.extension)
+        ids.extend(m.federation_conn_id for m in src.federation_mappings)
+        return ids
+    if src.trino_catalog_plan is not None:
+        trino_dep = (
+            src.trino_catalog_plan.trino_conn_id or src.trino_catalog_plan.catalog
+        )
+        ids = [trino_dep] if trino_dep else []
+        ids.extend(m.federation_conn_id for m in src.federation_mappings)
+        return ids
+    return [m.federation_conn_id for m in src.federation_mappings]
+
+
 def _build_dependencies(
     analysis: SQLAnalysisResult,
     source_bindings: tuple[SourceBindingPlan, ...],
@@ -2403,19 +2726,7 @@ def _build_dependencies(
         if src.staging_route is not None:
             buckets.append(f'{src.staging_route.scheme}://{src.staging_route.bucket}')
         if src.placement is PlacementKind.FEDERATED_READ:
-            if (
-                src.federation_plan is not None
-                and src.federation_plan.connection is not None
-            ):
-                fed_ids.append(src.federation_plan.connection.resource_name)
-            elif src.fdw_plan is not None:
-                if src.fdw_plan.foreign_table is not None:
-                    fed_ids.append(src.fdw_plan.foreign_table.server_name)
-                elif src.fdw_plan.extension:
-                    fed_ids.append(src.fdw_plan.extension)
-                fed_ids.extend(m.federation_conn_id for m in src.federation_mappings)
-            else:
-                fed_ids.extend(m.federation_conn_id for m in src.federation_mappings)
+            fed_ids.extend(_collect_federated_dep_ids(src))
         if (
             src.used
             and src.external_table_plan is not None
@@ -2523,6 +2834,82 @@ def _external_plan_fingerprint_entry(
     }
 
 
+def _build_fingerprint_artifacts(ctx: _FingerprintContext) -> dict[str, Any]:
+    federation_plans_payload = [
+        {
+            'binding_name': src.binding_name,
+            'is_allowed': src.federation_plan.is_allowed,
+            'connection': (
+                src.federation_plan.connection.resource_name
+                if src.federation_plan.connection is not None
+                else None
+            ),
+            'source_type': (
+                src.federation_plan.source_type.value
+                if src.federation_plan.source_type is not None
+                else None
+            ),
+            'external_query_sql': src.federation_plan.external_query_sql,
+        }
+        for src in ctx.source_bindings
+        if src.federation_plan is not None
+    ]
+    artifacts_payload: dict[str, Any] = {
+        'staging_routes': [route.to_dict() for route in ctx.request.staging_routes],
+        'federation_mappings': [
+            mapping.to_dict() for mapping in ctx.request.federation_mappings
+        ],
+    }
+    if federation_plans_payload:
+        artifacts_payload['federation_plans'] = federation_plans_payload
+    fdw_plans_payload = [
+        {
+            'binding_name': src.binding_name,
+            'is_allowed': src.fdw_plan.is_allowed,
+            'extension': src.fdw_plan.extension,
+            'server_name': (
+                src.fdw_plan.foreign_table.server_name
+                if src.fdw_plan.foreign_table is not None
+                else None
+            ),
+            'foreign_table_ref_sql': src.fdw_plan.foreign_table_ref_sql,
+        }
+        for src in ctx.source_bindings
+        if src.fdw_plan is not None
+    ]
+    if fdw_plans_payload:
+        artifacts_payload['fdw_plans'] = fdw_plans_payload
+    external_table_plans_payload = [
+        _external_plan_fingerprint_entry(src.binding_name, src.external_table_plan)
+        for src in ctx.source_bindings
+        if src.external_table_plan is not None
+    ]
+    if ctx.destination is not None and ctx.destination.external_table_plan is not None:
+        external_table_plans_payload.append(
+            _external_plan_fingerprint_entry(
+                f'destination:{ctx.destination.table_name}',
+                ctx.destination.external_table_plan,
+            )
+        )
+    if external_table_plans_payload:
+        artifacts_payload['external_table_plans'] = external_table_plans_payload
+    trino_catalog_plans_payload = [
+        {'binding_name': src.binding_name, **src.trino_catalog_plan.to_dict()}
+        for src in ctx.source_bindings
+        if src.trino_catalog_plan is not None
+    ]
+    if trino_catalog_plans_payload:
+        artifacts_payload['trino_catalog_plans'] = trino_catalog_plans_payload
+    local_duckdb_plans_payload = [
+        {'binding_name': src.binding_name, **src.local_duckdb_plan.to_dict()}
+        for src in ctx.source_bindings
+        if src.local_duckdb_plan is not None
+    ]
+    if local_duckdb_plans_payload:
+        artifacts_payload['local_duckdb_plans'] = local_duckdb_plans_payload
+    return artifacts_payload
+
+
 def _compute_fingerprint(ctx: _FingerprintContext) -> ExecutionPlanFingerprint:
     schema_payload = (
         {
@@ -2592,64 +2979,7 @@ def _compute_fingerprint(ctx: _FingerprintContext) -> ExecutionPlanFingerprint:
             src.binding_name: src.engine.value for src in ctx.source_bindings
         },
     }
-    federation_plans_payload = [
-        {
-            'binding_name': src.binding_name,
-            'is_allowed': src.federation_plan.is_allowed,
-            'connection': (
-                src.federation_plan.connection.resource_name
-                if src.federation_plan.connection is not None
-                else None
-            ),
-            'source_type': (
-                src.federation_plan.source_type.value
-                if src.federation_plan.source_type is not None
-                else None
-            ),
-            'external_query_sql': src.federation_plan.external_query_sql,
-        }
-        for src in ctx.source_bindings
-        if src.federation_plan is not None
-    ]
-    artifacts_payload: dict[str, Any] = {
-        'staging_routes': [route.to_dict() for route in ctx.request.staging_routes],
-        'federation_mappings': [
-            mapping.to_dict() for mapping in ctx.request.federation_mappings
-        ],
-    }
-    if federation_plans_payload:
-        artifacts_payload['federation_plans'] = federation_plans_payload
-    fdw_plans_payload = [
-        {
-            'binding_name': src.binding_name,
-            'is_allowed': src.fdw_plan.is_allowed,
-            'extension': src.fdw_plan.extension,
-            'server_name': (
-                src.fdw_plan.foreign_table.server_name
-                if src.fdw_plan.foreign_table is not None
-                else None
-            ),
-            'foreign_table_ref_sql': src.fdw_plan.foreign_table_ref_sql,
-        }
-        for src in ctx.source_bindings
-        if src.fdw_plan is not None
-    ]
-    if fdw_plans_payload:
-        artifacts_payload['fdw_plans'] = fdw_plans_payload
-    external_table_plans_payload = [
-        _external_plan_fingerprint_entry(src.binding_name, src.external_table_plan)
-        for src in ctx.source_bindings
-        if src.external_table_plan is not None
-    ]
-    if ctx.destination is not None and ctx.destination.external_table_plan is not None:
-        external_table_plans_payload.append(
-            _external_plan_fingerprint_entry(
-                f'destination:{ctx.destination.table_name}',
-                ctx.destination.external_table_plan,
-            )
-        )
-    if external_table_plans_payload:
-        artifacts_payload['external_table_plans'] = external_table_plans_payload
+    artifacts_payload = _build_fingerprint_artifacts(ctx)
     mode_value = (
         write_mode_kind(ctx.request.write_mode)
         if ctx.request.write_mode is not None
@@ -2883,6 +3213,50 @@ def _apply_fdw_table_rewrites(
     return rewritten, is_allowed, reasons
 
 
+def _apply_trino_catalog_rewrites(
+    executable_sql: str | None,
+    source_bindings: tuple[SourceBindingPlan, ...],
+    *,
+    sources: Mapping[str, Table],
+    execution_dialect: AnalysisDialect,
+    is_allowed: bool,
+    reasons: tuple[str, ...],
+) -> tuple[str | None, bool, tuple[str, ...]]:
+    if not is_allowed or executable_sql is None:
+        return executable_sql, is_allowed, reasons
+    catalog_plans = {
+        src.binding_name: src.trino_catalog_plan
+        for src in source_bindings
+        if src.used
+        and src.placement is PlacementKind.FEDERATED_READ
+        and src.trino_catalog_plan is not None
+    }
+    if not catalog_plans:
+        return executable_sql, is_allowed, reasons
+    from airsql.planner.trino_catalog import (  # noqa: PLC0415
+        TrinoCatalogPlanError,
+        rewrite_sql_with_trino_catalogs,
+    )
+
+    try:
+        rewritten = rewrite_sql_with_trino_catalogs(
+            executable_sql,
+            catalog_plans,
+            sources=sources,
+            execution_dialect=execution_dialect,
+        )
+    except (SQLAnalysisError, TrinoCatalogPlanError, ValueError) as exc:
+        return (
+            executable_sql,
+            False,
+            _dedupe_strings([
+                *reasons,
+                redact_secrets(f'Trino catalog rewrite failed: {exc}'),
+            ]),
+        )
+    return rewritten, is_allowed, reasons
+
+
 def _collect_source_plan_warnings(
     plan_item: SourceBindingPlan,
     target: list[str],
@@ -2896,6 +3270,13 @@ def _collect_source_plan_warnings(
         and plan_item.external_table_plan.warnings
     ):
         target.extend(plan_item.external_table_plan.warnings)
+    if (
+        plan_item.trino_catalog_plan is not None
+        and plan_item.trino_catalog_plan.warnings
+    ):
+        target.extend(plan_item.trino_catalog_plan.warnings)
+    if plan_item.local_duckdb_plan is not None and plan_item.local_duckdb_plan.warnings:
+        target.extend(plan_item.local_duckdb_plan.warnings)
 
 
 def _apply_all_query_rewrites(
@@ -2911,6 +3292,7 @@ def _apply_all_query_rewrites(
         _apply_external_query_rewrites,
         _apply_temp_external_rewrites,
         _apply_fdw_table_rewrites,
+        _apply_trino_catalog_rewrites,
     ):
         executable_sql, is_allowed, reasons = rewriter(
             executable_sql,

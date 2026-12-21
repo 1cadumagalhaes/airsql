@@ -26,9 +26,11 @@ from airsql._recovery import (
     TaskStateCheckpointStore,
 )
 from airsql.analysis.types import SQLAnalysisError, SQLParseError, TableIdentifier
+from airsql.backends.duckdb import DuckDBExecutionPolicy, LocalFileSource
 from airsql.decorators import sql
 from airsql.operators import SQLReplaceOperator, SQLToTableOperator
 from airsql.planner.capabilities import (
+    CapabilityState,
     ConnectorCapabilities,
     EngineKind,
     FederationMapping,
@@ -62,6 +64,7 @@ from airsql.planner.external_tables import (
 )
 from airsql.planner.policies import BoundedLocalPolicy, MovementMode, PlannerPolicy
 from airsql.planner.pushdown import SourceOptimizationPlan
+from airsql.planner.trino_catalog import TrinoCatalogMapping
 from airsql.table import Table
 
 if TYPE_CHECKING:
@@ -2334,3 +2337,137 @@ def test_execute_cross_engine_rejects_read_only_destination_external_target(
     assert backend.ddl_calls == []
     assert backend.executed_sql == []
     assert backend.drop_external_calls == []
+
+
+@dataclass
+class _ReadOnlyDuckDBBackend(FakeBackend):
+    read_calls: list[str] = field(default_factory=list)
+
+    def read_records(
+        self,
+        query: str,
+        *,
+        params: dict[str, Any] | None = None,
+        as_dict: bool = True,
+    ) -> list[dict[str, Any]]:
+        _ = (params, as_dict)
+        self.read_calls.append(query)
+        return [{'id': 1, 'name': 'local'}]
+
+
+def test_execute_cross_engine_trino_catalog_join_avoids_staging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    load_calls = _install_cross_conn_stub(monkeypatch)
+    trino_caps = ConnectorCapabilities(
+        conn_id='trino_exec',
+        engine=EngineKind.TRINO,
+        provider_available=CapabilityState.SUPPORTED,
+    )
+    trino_dst = Table(
+        conn_id='trino_exec', table_name='iceberg.analytics.joined', db_type='trino'
+    )
+    trino_backend = FakeBackend(
+        dialect='trino', conn_id='trino_exec', raise_on_schema=True
+    )
+    pg_backend = FakeBackend(dialect='postgres', conn_id='pg_src', raise_on_schema=True)
+    bq_backend = FakeBackend(dialect='bigquery', conn_id='bq_src', raise_on_schema=True)
+    backends = {
+        'trino_exec': trino_backend,
+        'pg_src': pg_backend,
+        'bq_src': bq_backend,
+    }
+
+    result = execute_cross_engine_materialization(
+        sql=JOIN_SQL,
+        sources={'customers': PG_SRC, 'orders': BQ_SRC},
+        destination=trino_dst,
+        execution_engine=trino_caps,
+        mode=modes.Replace(),
+        authored_dialect='postgres',
+        planner_policy=PlannerPolicy(
+            movement=MovementMode.ALLOW,
+            allow_federation=True,
+            allow_staging=False,
+        ),
+        source_schemas=BASE_SCHEMAS,
+        endpoint_capabilities={
+            'pg_src': PG_SRC_CAPS,
+            'bq_src': BQ_SRC_CAPS,
+            'trino_exec': trino_caps,
+        },
+        trino_catalogs={
+            'customers': TrinoCatalogMapping(
+                source_conn_id='pg_src',
+                trino_conn_id='trino_exec',
+                catalog='pg_cat',
+                schema='public',
+                table='customers',
+            ),
+            'orders': TrinoCatalogMapping(
+                source_conn_id='bq_src',
+                trino_conn_id='trino_exec',
+                catalog='bq_cat',
+                schema='analytics',
+                table='orders',
+            ),
+        },
+        backend_resolver=backends.__getitem__,
+    )
+
+    assert load_calls == []
+    assert result.staged_sources == ()
+    assert result.federated_sources == ('customers', 'orders')
+    assert '"pg_cat"."public"."customers"' in result.execution_sql
+    assert '"bq_cat"."analytics"."orders"' in result.execution_sql
+    assert len(trino_backend.executed_sql) == 1
+    assert '"pg_cat"."public"."customers"' in trino_backend.executed_sql[0][0]
+    assert '"bq_cat"."analytics"."orders"' in trino_backend.executed_sql[0][0]
+
+
+def test_execute_cross_engine_local_duckdb_skips_remote_introspection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    load_calls = _install_cross_conn_stub(monkeypatch)
+    duck_caps = ConnectorCapabilities(
+        conn_id='duck_local',
+        engine=EngineKind.DUCKDB,
+        provider_available=CapabilityState.SUPPORTED,
+    )
+    duck_src = Table(conn_id='duck_local', table_name='events', db_type='duckdb')
+    duck_backend = _ReadOnlyDuckDBBackend(
+        dialect='duckdb', conn_id='duck_local', raise_on_schema=True
+    )
+    local_file = LocalFileSource(
+        name='events',
+        paths=(str(tmp_path / 'events.parquet'),),
+        file_format='parquet',
+    )
+    duck_policy = DuckDBExecutionPolicy(
+        allowed_directories=(tmp_path,),
+        available_os_memory_mb=1024,
+    )
+
+    result = execute_cross_engine_materialization(
+        sql='SELECT id, name FROM events',
+        sources={'events': duck_src},
+        destination=None,
+        execution_engine=duck_caps,
+        planner_policy=PlannerPolicy(
+            movement=MovementMode.ALLOW,
+            bounded_local=BoundedLocalPolicy(
+                enabled=True, max_rows=100, max_bytes=102400
+            ),
+        ),
+        endpoint_capabilities={'duck_local': duck_caps},
+        local_file_sources={'events': local_file},
+        duckdb_policy=duck_policy,
+        backend_resolver=lambda conn_id: {'duck_local': duck_backend}[conn_id],
+    )
+
+    assert load_calls == []
+    assert result.staged_sources == ()
+    assert duck_backend.schema_calls == []
+    assert len(duck_backend.read_calls) == 1
+    assert result.summary.rows_extracted == 1

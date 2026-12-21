@@ -66,6 +66,7 @@ class RejectionCode(StrEnum):
     UNSUPPORTED_RELATION_OPERATION = 'unsupported_relation_operation'
     UNSAFE_REPLACE_STRATEGY = 'unsafe_replace_strategy'
     UNSUPPORTED_PLATFORM_CAPABILITY = 'unsupported_platform_capability'
+    IMPLICIT_LOCAL_DOWNLOAD_FORBIDDEN = 'implicit_local_download_forbidden'
 
 
 DEFAULT_ROUTE_ORDER: tuple[TransferRouteKind, ...] = (
@@ -94,6 +95,15 @@ _VALID_FEDERATION_MECHANISMS: dict[
     FederationMechanism.BIGQUERY_FDW: (
         frozenset({EngineKind.BIGQUERY}),
         frozenset({EngineKind.ALLOYDB, EngineKind.POSTGRES}),
+    ),
+    FederationMechanism.TRINO_CATALOG: (
+        frozenset({
+            EngineKind.POSTGRES,
+            EngineKind.ALLOYDB,
+            EngineKind.BIGQUERY,
+            EngineKind.TRINO,
+        }),
+        frozenset({EngineKind.TRINO}),
     ),
 }
 
@@ -1332,6 +1342,25 @@ def _alloydb_sync_reasons(
     return reasons
 
 
+def _duckdb_download_reasons(
+    target: EffectiveCapabilities,
+    moved_sources: tuple[EffectiveCapabilities, ...],
+) -> list[RejectionReason]:
+    if target.engine_kind is EngineKind.DUCKDB and moved_sources:
+        return [
+            RejectionReason(
+                code=RejectionCode.IMPLICIT_LOCAL_DOWNLOAD_FORBIDDEN,
+                message=(
+                    'Implicit local download from remote source(s) to DuckDB is '
+                    'forbidden; declare explicitly approved local files only'
+                ),
+                subject=target.conn_id,
+                capability_source='policy',
+            )
+        ]
+    return []
+
+
 def _physical_reasons(
     route: TransferRouteKind, ctx: _PlanContext
 ) -> tuple[list[RejectionReason], StagingRoute | None, tuple[str, ...]]:
@@ -1383,6 +1412,7 @@ def _physical_reasons(
             _region_reasons(policy, target, destination, subject=destination.conn_id)
         )
     reasons.extend(_staging_limit_reasons(ctx))
+    reasons.extend(_duckdb_download_reasons(target, moved_sources))
     export_sources = (
         _unique_endpoints((*moved_sources, target))
         if destination_moved

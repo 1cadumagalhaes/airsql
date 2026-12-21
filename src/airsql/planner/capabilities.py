@@ -42,6 +42,7 @@ _READ_ONLY_RELATIONS = frozenset({
     'biglake_external_table',
     'biglake_iceberg_external',
     'foreign_table',
+    'local_file',
 })
 
 _GENERIC_KV_RE = re.compile(
@@ -113,6 +114,8 @@ class EngineKind(StrEnum):
     POSTGRES = 'postgres'
     BIGQUERY = 'bigquery'
     ALLOYDB = 'alloydb'
+    TRINO = 'trino'
+    DUCKDB = 'duckdb'
     UNKNOWN = 'unknown'
 
 
@@ -158,6 +161,7 @@ class RelationKind(StrEnum):
     BIGLAKE_MANAGED_ICEBERG = 'biglake_managed_iceberg'
     BIGLAKE_TABLE = 'biglake_table'
     FOREIGN_TABLE = 'foreign_table'
+    LOCAL_FILE = 'local_file'
     UNKNOWN = 'unknown'
 
 
@@ -168,6 +172,7 @@ class FederationMechanism(StrEnum):
     BIGLAKE_CONNECTION = 'biglake_connection'
     POSTGRES_FDW = 'postgres_fdw'
     BIGQUERY_FDW = 'bigquery_fdw'
+    TRINO_CATALOG = 'trino_catalog'
 
 
 class FederationSourceType(StrEnum):
@@ -178,6 +183,7 @@ class FederationSourceType(StrEnum):
     BIGQUERY_TABLE = 'bigquery_table'
     BIGLAKE_ICEBERG = 'biglake_iceberg'
     POSTGRES = 'postgres'
+    TRINO_CATALOG_SOURCE = 'trino_catalog_source'
 
 
 _CONN_TYPE_ENGINES: dict[str, EngineKind] = {
@@ -187,6 +193,8 @@ _CONN_TYPE_ENGINES: dict[str, EngineKind] = {
     'gcpbigquery': EngineKind.BIGQUERY,
     'bigquery': EngineKind.BIGQUERY,
     'alloydb': EngineKind.ALLOYDB,
+    'trino': EngineKind.TRINO,
+    'duckdb': EngineKind.DUCKDB,
 }
 
 VALID_FEATURES: frozenset[str] = frozenset({
@@ -592,6 +600,21 @@ DEFAULT_RELATION_CAPABILITIES: Mapping[RelationKind, RelationCapabilityProfile] 
             supports_rls_cls=CapabilityState.UNSUPPORTED,
             delegates_storage_access=False,
             requires_connection_id=False,
+        ),
+        RelationKind.LOCAL_FILE: RelationCapabilityProfile(
+            relation_kind=RelationKind.LOCAL_FILE,
+            read_only=True,
+            supports_dml=CapabilityState.UNSUPPORTED,
+            supports_export_job=CapabilityState.UNSUPPORTED,
+            supports_copy_job=CapabilityState.UNSUPPORTED,
+            supports_clustering=CapabilityState.UNSUPPORTED,
+            supports_rls_cls=CapabilityState.UNSUPPORTED,
+            delegates_storage_access=False,
+            requires_connection_id=False,
+            notes=(
+                'Explicitly approved local files for bounded DuckDB execution only; '
+                'implicit remote downloads are forbidden.',
+            ),
         ),
         RelationKind.UNKNOWN: RelationCapabilityProfile(
             relation_kind=RelationKind.UNKNOWN,
@@ -1177,6 +1200,87 @@ _ALLOYDB_CAPABILITIES = EngineCapabilities(
     ),
 )
 
+_TRINO_SUPPORTED_WRITE_MODES: tuple[WriteModeKind, ...] = (
+    WriteModeKind.APPEND,
+    WriteModeKind.REPLACE,
+    WriteModeKind.REPLACE_TRUNCATE,
+    WriteModeKind.FAIL_IF_EXISTS,
+    WriteModeKind.DELETE_INSERT,
+    WriteModeKind.EXECUTE_DDL,
+)
+_TRINO_UNSUPPORTED_WRITE_MODES: tuple[WriteModeKind, ...] = (
+    WriteModeKind.READER_SAFE_REPLACE,
+    WriteModeKind.MERGE,
+    WriteModeKind.PARTITION_SWAP,
+)
+
+_TRINO_CAPABILITIES = EngineCapabilities(
+    engine=EngineKind.TRINO,
+    required_extra='trino',
+    required_modules=(
+        'airflow.providers.trino.hooks.trino',
+        'trino',
+    ),
+    write_modes={
+        **{kind: CapabilityState.SUPPORTED for kind in _TRINO_SUPPORTED_WRITE_MODES},
+        **{
+            kind: CapabilityState.UNSUPPORTED for kind in _TRINO_UNSUPPORTED_WRITE_MODES
+        },
+    },
+    supported_routes={
+        TransferRouteKind.SAME_ENGINE_SQL: CapabilityState.SUPPORTED,
+        TransferRouteKind.FEDERATED_QUERY: CapabilityState.SUPPORTED,
+        TransferRouteKind.DIRECT_ARROW_STREAM: CapabilityState.UNSUPPORTED,
+        TransferRouteKind.STAGED_OBJECT_STORAGE: CapabilityState.UNSUPPORTED,
+        TransferRouteKind.BOUNDED_LOCAL_FALLBACK: CapabilityState.UNSUPPORTED,
+        TransferRouteKind.ALLOYDB_SYNC: CapabilityState.UNSUPPORTED,
+    },
+    supports_temp_tables=CapabilityState.UNSUPPORTED,
+    supports_session_temp_tables=CapabilityState.UNSUPPORTED,
+    supports_deferrable=CapabilityState.UNSUPPORTED,
+    supports_dry_run=CapabilityState.SUPPORTED,
+    supports_federation=CapabilityState.SUPPORTED,
+    supports_direct_arrow_read=CapabilityState.UNSUPPORTED,
+    supports_direct_arrow_write=CapabilityState.UNSUPPORTED,
+    supports_staging_export=CapabilityState.UNSUPPORTED,
+    supports_staging_import=CapabilityState.UNSUPPORTED,
+    notes=(
+        'Catalog-qualified federation requires approved TrinoCatalogMapping entries.',
+        'reader_safe_replace, merge, and partition_swap are unsupported on TrinoBackend.',
+    ),
+)
+
+_DUCKDB_CAPABILITIES = EngineCapabilities(
+    engine=EngineKind.DUCKDB,
+    required_extra='duckdb',
+    required_modules=('duckdb',),
+    write_modes={kind: CapabilityState.UNSUPPORTED for kind in WriteModeKind},
+    supported_routes={
+        TransferRouteKind.SAME_ENGINE_SQL: CapabilityState.SUPPORTED,
+        TransferRouteKind.FEDERATED_QUERY: CapabilityState.UNSUPPORTED,
+        TransferRouteKind.DIRECT_ARROW_STREAM: CapabilityState.UNSUPPORTED,
+        TransferRouteKind.STAGED_OBJECT_STORAGE: CapabilityState.UNSUPPORTED,
+        TransferRouteKind.BOUNDED_LOCAL_FALLBACK: CapabilityState.SUPPORTED,
+        TransferRouteKind.ALLOYDB_SYNC: CapabilityState.UNSUPPORTED,
+    },
+    supports_temp_tables=CapabilityState.UNSUPPORTED,
+    supports_session_temp_tables=CapabilityState.UNSUPPORTED,
+    supports_deferrable=CapabilityState.UNSUPPORTED,
+    supports_dry_run=CapabilityState.SUPPORTED,
+    supports_federation=CapabilityState.UNSUPPORTED,
+    supports_direct_arrow_read=CapabilityState.SUPPORTED,
+    supports_direct_arrow_write=CapabilityState.UNSUPPORTED,
+    supports_staging_export=CapabilityState.UNSUPPORTED,
+    supports_staging_import=CapabilityState.UNSUPPORTED,
+    notes=(
+        'Read-only bounded local execution over explicitly approved local files only.',
+        'Implicit downloads from remote warehouses or object stores are forbidden.',
+        'Reserve +160-270 MiB OS memory headroom above memory_limit_mb (#87).',
+        'Enforces allowed_directories -> enable_external_access=false -> '
+        'lock_configuration=true and per-attempt SpillDirectoryGuard cleanup (#87).',
+    ),
+)
+
 _UNKNOWN_CAPABILITIES = EngineCapabilities(engine=EngineKind.UNKNOWN)
 
 DEFAULT_ENGINE_CAPABILITIES: Mapping[EngineKind, EngineCapabilities] = (
@@ -1184,6 +1288,8 @@ DEFAULT_ENGINE_CAPABILITIES: Mapping[EngineKind, EngineCapabilities] = (
         EngineKind.POSTGRES: _POSTGRES_CAPABILITIES,
         EngineKind.BIGQUERY: _BIGQUERY_CAPABILITIES,
         EngineKind.ALLOYDB: _ALLOYDB_CAPABILITIES,
+        EngineKind.TRINO: _TRINO_CAPABILITIES,
+        EngineKind.DUCKDB: _DUCKDB_CAPABILITIES,
         EngineKind.UNKNOWN: _UNKNOWN_CAPABILITIES,
     })
 )
@@ -1379,6 +1485,10 @@ def _engine_from_db_type(db_type: str | None) -> EngineKind:
         return EngineKind.POSTGRES
     if db_type == 'bigquery':
         return EngineKind.BIGQUERY
+    if db_type == 'trino':
+        return EngineKind.TRINO
+    if db_type == 'duckdb':
+        return EngineKind.DUCKDB
     return EngineKind.UNKNOWN
 
 

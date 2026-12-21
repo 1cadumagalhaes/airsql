@@ -20,8 +20,19 @@ else:
 _logger = logging.getLogger(__name__)
 _BIGQUERY_CONN_TYPES = frozenset({'google_cloud_platform', 'gcpbigquery', 'bigquery'})
 _POSTGRES_CONN_TYPES = frozenset({'postgres', 'postgresql'})
+_TRINO_CONN_TYPES = frozenset({'trino'})
+_DUCKDB_CONN_TYPES = frozenset({'duckdb'})
+_CONN_TYPE_DIALECT_MAP: tuple[
+    tuple[frozenset[str], Literal['postgres', 'bigquery', 'trino', 'duckdb']], ...
+] = (
+    (_BIGQUERY_CONN_TYPES, 'bigquery'),
+    (_POSTGRES_CONN_TYPES, 'postgres'),
+    (_TRINO_CONN_TYPES, 'trino'),
+    (_DUCKDB_CONN_TYPES, 'duckdb'),
+)
 _BQ_THREE_PART = 3
 _BQ_TWO_PART = 2
+_TRINO_MAX_PARTS = 3
 
 
 def build_asset_uri(
@@ -33,10 +44,11 @@ def build_asset_uri(
 ) -> str:
     """Build a canonical AirSQL Asset URI: ``airsql://database/{conn_id}/{fq_table}``.
 
-    Normalizes ``project`` into ``fq_table`` when set and ``dialect != 'postgres'``.
+    Normalizes ``project`` into ``fq_table`` when set and
+    ``dialect not in {'postgres', 'trino', 'duckdb'}``.
     """
     fq_table = table_name
-    if project and dialect != 'postgres':
+    if project and dialect not in {'postgres', 'trino', 'duckdb'}:
         parts = table_name.split('.')
         if len(parts) == _BQ_THREE_PART:
             fq_table = f'{project}.{parts[1]}.{parts[2]}'
@@ -103,7 +115,7 @@ class Table(BaseModel):
         default='schema',
         description='PostgreSQL temporary table mode: schema or session',
     )
-    db_type: Literal['postgres', 'bigquery'] | None = Field(
+    db_type: Literal['postgres', 'bigquery', 'trino', 'duckdb'] | None = Field(
         None,
         description='Optional explicit dialect override',
     )
@@ -155,6 +167,20 @@ class Table(BaseModel):
             return self.temp_schema, self.table_name.split('.', 1)[-1]
         return self.split_postgres_name()
 
+    def split_trino_name(self) -> tuple[str | None, str | None, str]:
+        """Return (catalog | None, schema | None, table) for a Trino table name."""
+        parts = [part.strip() for part in self.table_name.split('.')]
+        if len(parts) > _TRINO_MAX_PARTS or any(not part for part in parts):
+            raise ValueError(
+                f"Invalid Trino table name '{self.table_name}': "
+                "expected 'table', 'schema.table', or 'catalog.schema.table'"
+            )
+        if len(parts) == _TRINO_MAX_PARTS:
+            return parts[0], parts[1], parts[2]
+        if len(parts) == _BQ_TWO_PART:
+            return None, parts[0], parts[1]
+        return None, None, parts[0]
+
     def bigquery_table_id(self, default_project: str | None = None) -> str:
         """Resolve BigQuery table ID as project.dataset.table or dataset.table."""
         parts = self.table_name.split('.')
@@ -171,7 +197,9 @@ class Table(BaseModel):
             "expected 'dataset.table' or 'project.dataset.table'"
         )
 
-    def resolve_dialect(self) -> Literal['postgres', 'bigquery'] | None:
+    def resolve_dialect(
+        self,
+    ) -> Literal['postgres', 'bigquery', 'trino', 'duckdb'] | None:
         """Resolve dialect from explicit db_type override or Airflow connection type."""
         if self.db_type is not None:
             return self.db_type
@@ -186,11 +214,14 @@ class Table(BaseModel):
             return None
 
         conn_type = (conn.conn_type or '').lower()
-        if conn_type in _BIGQUERY_CONN_TYPES:
-            return 'bigquery'
-        if conn_type in _POSTGRES_CONN_TYPES:
-            return 'postgres'
-        return None
+        return next(
+            (
+                dialect
+                for conn_types, dialect in _CONN_TYPE_DIALECT_MAP
+                if conn_type in conn_types
+            ),
+            None,
+        )
 
     @property
     def is_bigquery(self) -> bool:
@@ -202,9 +233,19 @@ class Table(BaseModel):
         """Return True when the table resolves to PostgreSQL."""
         return self.resolve_dialect() == 'postgres'
 
+    @property
+    def is_trino(self) -> bool:
+        """Return True when the table resolves to Trino."""
+        return self.resolve_dialect() == 'trino'
+
+    @property
+    def is_duckdb(self) -> bool:
+        """Return True when the table resolves to DuckDB."""
+        return self.resolve_dialect() == 'duckdb'
+
     def get_asset_uri(
         self,
-        dialect: Literal['postgres', 'bigquery'] | None = None,
+        dialect: Literal['postgres', 'bigquery', 'trino', 'duckdb'] | None = None,
     ) -> str:
         """Build an Airflow Asset URI for this table without I/O."""
         resolved = dialect or self.db_type or 'database'

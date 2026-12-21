@@ -60,6 +60,8 @@ pandas = [
 ]
 openlineage = ["apache-airflow-providers-openlineage>=2.10.0"]
 analysis = ["sqlglot>=30.40.0"]
+trino = ["apache-airflow-providers-trino>=6.4.0"]
+duckdb = ["duckdb>=1.4.4"]
 all = [
     "apache-airflow-providers-postgres>=6.5.4",
     "psycopg[binary,pool]>=3.3.0",
@@ -70,6 +72,8 @@ all = [
     "pyarrow>=23.0.1",
     "apache-airflow-providers-openlineage>=2.10.0",
     "sqlglot>=30.40.0",
+    "apache-airflow-providers-trino>=6.4.0",
+    "duckdb>=1.4.4",
 ]
 
 [dependency-groups]

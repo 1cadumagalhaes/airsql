@@ -13,8 +13,10 @@ from airflow.sdk.bases.hook import BaseHook
 
 from airsql import planner, sql
 from airsql.analysis.types import SQLAnalysisError, UnsupportedDialectError
+from airsql.backends.duckdb import DuckDBExecutionPolicy, LocalFileSource
 from airsql.operators import SQLToTableOperator
 from airsql.planner.capabilities import (
+    CapabilityState,
     ConnectorCapabilities,
     EngineKind,
     FederationMapping,
@@ -34,12 +36,14 @@ from airsql.planner.cross_engine import (
     estimate_plan_cost,
     plan_cross_engine_sql,
 )
-from airsql.planner.policies import MovementMode, PlannerPolicy
+from airsql.planner.policies import BoundedLocalPolicy, MovementMode, PlannerPolicy
 from airsql.planner.routing import TransferRoutingDecision
+from airsql.planner.trino_catalog import TrinoCatalogMapping
 from airsql.table import Table
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
 PG = 'postgres'
 BQ = 'bigquery'
@@ -1084,3 +1088,149 @@ class TestBigQueryExternalTables:
         assert plan.destination is not None
         assert plan.destination.external_table_plan is not None
         assert plan.destination.external_table_plan.is_allowed is True
+
+
+class TestTrinoAndLocalDuckDBPlanning:
+    """Offline planning for Trino catalog federation and bounded local DuckDB."""
+
+    def test_trino_catalog_mapping_plans_federated_read_and_rewrites_sql(
+        self,
+    ) -> None:
+        trino_caps = ConnectorCapabilities(
+            conn_id='trino',
+            engine=EngineKind.TRINO,
+            provider_available=CapabilityState.SUPPORTED,
+        )
+        trino_out = Table(
+            conn_id='trino', table_name='iceberg.analytics.joined', db_type='trino'
+        )
+        mapping_a = TrinoCatalogMapping(
+            source_conn_id='pg',
+            trino_conn_id='trino',
+            catalog='pg_cat',
+            schema='public',
+            table='orders',
+        )
+        mapping_b = TrinoCatalogMapping(
+            source_conn_id='pg',
+            trino_conn_id='trino',
+            catalog='pg_alt',
+            schema='public',
+            table='orders',
+        )
+
+        policy = PlannerPolicy(
+            movement=MovementMode.FEDERATED_ONLY, allow_federation=True
+        )
+
+        plan_a = plan_cross_engine_sql(
+            CrossEnginePlanRequest(
+                sql=ORDERS_SQL,
+                sources={'orders': PG_ORDERS},
+                destination=trino_out,
+                execution_engine='trino',
+                authored_dialect=PG,
+                write_mode='append',
+                planner_policy=policy,
+                endpoint_capabilities={'pg': PG_CAPS, 'trino': trino_caps},
+                trino_catalogs={'orders': mapping_a},
+            )
+        )
+        plan_b = plan_cross_engine_sql(
+            CrossEnginePlanRequest(
+                sql=ORDERS_SQL,
+                sources={'orders': PG_ORDERS},
+                destination=trino_out,
+                execution_engine='trino',
+                authored_dialect=PG,
+                write_mode='append',
+                planner_policy=policy,
+                endpoint_capabilities={'pg': PG_CAPS, 'trino': trino_caps},
+                trino_catalogs={'orders': mapping_b},
+            )
+        )
+
+        assert plan_a.is_allowed is True
+        binding = plan_a.source_bindings[0]
+        assert binding.placement is PlacementKind.FEDERATED_READ
+        assert binding.movement_required is False
+        assert 'trino_catalog_plan' in plan_a.explain()
+        assert 'pg_cat' in plan_a.explain()
+        assert plan_a.executable_sql is not None
+        assert '"pg_cat"."public"."orders"' in plan_a.executable_sql
+        assert plan_a.fingerprint.digest != plan_b.fingerprint.digest
+
+    def test_local_duckdb_approved_file_in_place_and_rejections(
+        self, tmp_path: Path
+    ) -> None:
+        duck_caps = ConnectorCapabilities(
+            conn_id='duck_local',
+            engine=EngineKind.DUCKDB,
+            provider_available=CapabilityState.SUPPORTED,
+        )
+        duck_src = Table(conn_id='duck_local', table_name='events', db_type='duckdb')
+        duck_out = Table(conn_id='duck_local', table_name='out', db_type='duckdb')
+        local_file = LocalFileSource(
+            name='events',
+            paths=(str(tmp_path / 'events.parquet'),),
+            file_format='parquet',
+        )
+        duck_policy = DuckDBExecutionPolicy(
+            allowed_directories=(tmp_path,),
+            available_os_memory_mb=1024,
+        )
+        planner_policy = PlannerPolicy(
+            movement=MovementMode.ALLOW,
+            bounded_local=BoundedLocalPolicy(
+                enabled=True, max_rows=100, max_bytes=102400
+            ),
+        )
+
+        ok_plan = plan_cross_engine_sql(
+            CrossEnginePlanRequest(
+                sql='SELECT id FROM events',
+                sources={'events': duck_src},
+                execution_engine=duck_caps,
+                planner_policy=planner_policy,
+                endpoint_capabilities={'duck_local': duck_caps},
+                local_file_sources={'events': local_file},
+                duckdb_policy=duck_policy,
+            )
+        )
+        assert ok_plan.is_allowed is True
+        assert ok_plan.source_bindings[0].placement is PlacementKind.IN_PLACE
+
+        remote_plan = plan_cross_engine_sql(
+            CrossEnginePlanRequest(
+                sql='SELECT id FROM orders',
+                sources={'orders': PG_ORDERS},
+                execution_engine=duck_caps,
+                authored_dialect=PG,
+                planner_policy=planner_policy,
+                endpoint_capabilities={'pg': PG_CAPS, 'duck_local': duck_caps},
+                duckdb_policy=duck_policy,
+            )
+        )
+        assert remote_plan.is_allowed is False
+        assert remote_plan.source_bindings[0].placement is PlacementKind.REJECTED
+        assert any(
+            'implicit_local_download_forbidden' in reason
+            for reason in remote_plan.reasons
+        )
+
+        dst_plan = plan_cross_engine_sql(
+            CrossEnginePlanRequest(
+                sql='SELECT id FROM events',
+                sources={'events': duck_src},
+                destination=duck_out,
+                execution_engine=duck_caps,
+                write_mode='append',
+                planner_policy=planner_policy,
+                endpoint_capabilities={'duck_local': duck_caps},
+                local_file_sources={'events': local_file},
+                duckdb_policy=duck_policy,
+            )
+        )
+        assert dst_plan.is_allowed is False
+        assert dst_plan.destination is not None
+        assert dst_plan.destination.placement is PlacementKind.REJECTED

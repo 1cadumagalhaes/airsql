@@ -1,6 +1,6 @@
 """Backend protocol, resolution, and shared DataFrame utilities."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from importlib import import_module
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -28,13 +28,15 @@ type _DF = 'pd.DataFrame'
 type _T = 'Table'
 _BQ = frozenset({'google_cloud_platform', 'gcpbigquery', 'bigquery'})
 _PG = frozenset({'postgres', 'postgresql'})
+_TRINO = frozenset({'trino'})
+_DUCKDB = frozenset({'duckdb'})
 _TS = ('updated_at', 'atualizado_em')
 
 
 class Backend(Protocol):
     """Protocol implemented by SQL execution and storage backends."""
 
-    dialect: Literal['postgres', 'bigquery']
+    dialect: Literal['postgres', 'bigquery', 'trino', 'duckdb']
 
     def read_dataframe(self, sql: str, *, params: _P = None) -> _DF: ...
     def read_records(
@@ -70,7 +72,7 @@ class Backend(Protocol):
     def get_table_schema(self, target: _T) -> dict[str, str]: ...
 
 
-def resolve_backend(
+def resolve_backend(  # noqa: PLR0913
     conn_id: str,
     *,
     location: str | None = None,
@@ -79,6 +81,10 @@ def resolve_backend(
     job_timeout_ms: int | None = None,
     priority: Literal['INTERACTIVE', 'BATCH'] | None = None,
     maximum_bytes_billed: int | None = None,
+    catalog: str | None = None,
+    schema: str | None = None,
+    duckdb_policy: Any = None,  # noqa: ANN401
+    local_file_sources: Sequence[Any] = (),
 ) -> Backend:
     """Resolve the appropriate backend instance for an Airflow connection ID."""
     try:
@@ -122,6 +128,32 @@ def resolve_backend(
         mod = import_module('airsql.backends.postgres')
         return mod.PostgresBackend(
             conn_id, lock_timeout=lock_timeout, statement_timeout=statement_timeout
+        )
+    if ct in _TRINO:
+        require_module(
+            'airflow.providers.trino.hooks.trino',
+            extra='trino',
+            package='apache-airflow-providers-trino',
+            feature='Trino backend',
+        )
+        require_module(
+            'trino',
+            extra='trino',
+            package='trino',
+            feature='Trino backend',
+        )
+        mod = import_module('airsql.backends.trino')
+        return mod.TrinoBackend(conn_id, catalog=catalog, schema=schema)
+    if ct in _DUCKDB:
+        require_module(
+            'duckdb',
+            extra='duckdb',
+            package='duckdb',
+            feature='DuckDB backend',
+        )
+        mod = import_module('airsql.backends.duckdb')
+        return mod.DuckDBBackend(
+            conn_id, policy=duckdb_policy, file_sources=local_file_sources
         )
     raise ValueError(
         f"Unsupported connection type '{ct or 'unknown'}' for '{conn_id}'."
