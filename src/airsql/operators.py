@@ -46,6 +46,11 @@ from airsql._recovery import (
     resolve_timeout_seconds,
 )
 from airsql.backends import Backend, resolve_backend
+from airsql.bundles import (
+    BundleResolutionError,
+    load_bundle_manifest,
+    resolve_active_bundle,
+)
 from airsql.definition import (
     CallableSQL,
     ExecutionPolicy,
@@ -59,7 +64,7 @@ from airsql.definition import (
     _is_xcom_like,
     collect_table_inputs,
     extract_parameter_names,
-    resolve_file_sql,
+    resolve_file_artifact,
 )
 from airsql.file import File, render_sql_template
 from airsql.planner.capabilities import (
@@ -89,6 +94,7 @@ if TYPE_CHECKING:
 
     from airsql.analysis.types import SchemaCatalogInput
     from airsql.backends.bigquery import BigQueryJobHandle, BigQuerySubmitOptions
+    from airsql.bundles import ActiveBundle, PairedBundleArtifact
     from airsql.planner.capabilities import FederationMapping
     from airsql.planner.cross_engine import SQLExecutionPlan
     from airsql.planner.cross_engine_exec import (
@@ -262,6 +268,70 @@ def _resolve_exec_sql(
         )
 
 
+def _merge_manifest_opt(
+    file_manifest: Path | None,
+    bundle_manifest: str | Path | None,
+) -> str | None:
+    if (
+        file_manifest is not None
+        and bundle_manifest is not None
+        and Path(file_manifest) != Path(bundle_manifest)
+    ):
+        raise ValueError(
+            f'Conflicting manifest paths: File.manifest_path={file_manifest!s} '
+            f'vs bundle_manifest={bundle_manifest!s}.'
+        )
+    if file_manifest is not None:
+        return str(Path(file_manifest))
+    return str(Path(bundle_manifest)) if bundle_manifest is not None else None
+
+
+def _init_bundle_attrs(
+    op: 'BaseSQLOperator | SQLCheckOperator',
+    provider: SQLProvider,
+    bundle_manifest: str | Path | None,
+    require_manifest_version: bool,
+    prefer_compiled_sql: bool,
+) -> None:
+    is_file = isinstance(provider, SQLFileSource)
+    op.bundle_manifest = (
+        str(bundle_manifest)
+        if bundle_manifest is not None
+        else (provider.manifest_path if is_file else None)
+    )
+    op.require_manifest_version = require_manifest_version or (
+        provider.require_manifest_version if is_file else False
+    )
+    op.prefer_compiled_sql = prefer_compiled_sql or (
+        provider.prefer_compiled if is_file else False
+    )
+    op.last_active_bundle = None
+    op.last_bundle_artifact = None
+
+
+def _validate_inline_bundle_manifest(
+    op: object,
+    ctx: Mapping[str, Any],
+    render_fn: Callable[[str], str] | None,
+) -> None:
+    manifest_raw = getattr(op, 'bundle_manifest', None)
+    if manifest_raw is None:
+        return
+    manifest_path = render_fn(manifest_raw) if render_fn is not None else manifest_raw
+    active = resolve_active_bundle(ctx)
+    if active is None:
+        raise BundleResolutionError(
+            'No active DAG bundle found to validate bundle_manifest.'
+        )
+    load_bundle_manifest(
+        manifest_path,
+        active,
+        require_version=bool(getattr(op, 'require_manifest_version', False)),
+    )
+    cast('Any', op).last_active_bundle = active
+    cast('Any', op).last_bundle_artifact = None
+
+
 def _render_sql(
     op: 'BaseSQLOperator | SQLCheckOperator',
     ctx: Mapping[str, Any],
@@ -284,9 +354,18 @@ def _render_sql(
     if not skip_sql:
         provider = op.definition.provider
         if op.sql is SET_DURING_EXECUTION and isinstance(provider, SQLFileSource):
-            raw_sql = resolve_file_sql(provider, render_fn=render_fn if ctx else None)
+            raw_sql, active_bundle, paired_artifact = resolve_file_artifact(
+                provider,
+                render_fn=render_fn,
+                context=ctx,
+            )
+            op.last_active_bundle = active_bundle
+            op.last_bundle_artifact = paired_artifact
             op.sql = cast('str', _rv(raw_sql, render_fn))
         elif op.sql is not SET_DURING_EXECUTION:
+            op.last_active_bundle = None
+            op.last_bundle_artifact = None
+            _validate_inline_bundle_manifest(op, ctx, render_fn)
             op.sql = cast('str', _rv(op.sql, render_fn))
     if op.query_params is not None:
         op.query_params = cast('dict[str, Any]', _rv(op.query_params, render_fn))
@@ -1062,9 +1141,28 @@ def _init_sql_source(
     sql_caller_dir: str | Path | None,
     provider: SQLProvider | None,
     template_vars: Mapping[str, Any] | None,
+    *,
+    bundle_manifest: str | Path | None = None,
+    require_manifest_version: bool = False,
+    prefer_compiled_sql: bool = False,
 ) -> tuple[Any, SQLProvider, dict[str, Any]]:
     tv_copy = dict(template_vars) if template_vars else {}
     if provider is not None:
+        if isinstance(provider, SQLFileSource):
+            manifest_path = _merge_manifest_opt(
+                Path(provider.manifest_path)
+                if provider.manifest_path is not None
+                else None,
+                bundle_manifest,
+            )
+            provider = replace(
+                provider,
+                manifest_path=manifest_path,
+                require_manifest_version=(
+                    provider.require_manifest_version or require_manifest_version
+                ),
+                prefer_compiled=provider.prefer_compiled or prefer_compiled_sql,
+            )
         return SET_DURING_EXECUTION, provider, tv_copy
     if sql is not None and sql_file is not None:
         raise ValueError('Provide either sql or sql_file, not both.')
@@ -1074,11 +1172,17 @@ def _init_sql_source(
         merged_tv = {**sql.variables, **tv_copy}
         base_path = str(sql.base_path) if sql.base_path is not None else None
         caller_dir = str(sql._caller_dir) if sql._caller_dir is not None else None
+        manifest_path = _merge_manifest_opt(sql.manifest_path, bundle_manifest)
         source = SQLFileSource(
             file_path=str(sql.file_path),
             base_path=base_path,
             caller_dir=caller_dir,
             append_sql_suffix=False,
+            manifest_path=manifest_path,
+            require_manifest_version=(
+                sql.require_manifest_version or require_manifest_version
+            ),
+            prefer_compiled=sql.prefer_compiled or prefer_compiled_sql,
         )
         return SET_DURING_EXECUTION, source, merged_tv
     if sql_file is not None:
@@ -1092,6 +1196,9 @@ def _init_sql_source(
             caller_dir=cdir,
             search_dirs=tuple(str(entry) for entry in sql_search_dirs),
             append_sql_suffix=True,
+            manifest_path=str(bundle_manifest) if bundle_manifest is not None else None,
+            require_manifest_version=require_manifest_version,
+            prefer_compiled=prefer_compiled_sql,
         )
         return SET_DURING_EXECUTION, source, tv_copy
     if sql is SET_DURING_EXECUTION:
@@ -1304,6 +1411,11 @@ class BaseSQLOperator(BaseOperator):
     template_ext: Sequence[str] = ('.sql',)
     template_fields_renderers: ClassVar[dict[str, str]] = {'sql': 'sql'}
     _operation_kind: ClassVar[OperationKind] = 'write'
+    bundle_manifest: str | None
+    require_manifest_version: bool
+    prefer_compiled_sql: bool
+    last_active_bundle: 'ActiveBundle | None'
+    last_bundle_artifact: 'PairedBundleArtifact | None'
 
     def __init__(
         self,
@@ -1323,6 +1435,9 @@ class BaseSQLOperator(BaseOperator):
         sql_file: str | Path | None = None,
         sql_search_dirs: Sequence[str | Path] = (),
         sql_caller_dir: str | Path | None = None,
+        bundle_manifest: str | Path | None = None,
+        require_manifest_version: bool = False,
+        prefer_compiled_sql: bool = False,
         _sql_provider: SQLProvider | None = None,
         _extra_input_containers: tuple[object, ...] = (),
         deferrable: bool = False,
@@ -1347,6 +1462,9 @@ class BaseSQLOperator(BaseOperator):
             sql_caller_dir,
             _sql_provider,
             template_vars,
+            bundle_manifest=bundle_manifest,
+            require_manifest_version=require_manifest_version,
+            prefer_compiled_sql=prefer_compiled_sql,
         )
         named_sources = validate_named_sources(sources)
         dry_leg = bool(kwargs.pop('dry_run', False))
@@ -1405,6 +1523,13 @@ class BaseSQLOperator(BaseOperator):
             federation_mappings
         )
         self.planner_policy: PlannerPolicy | None = planner_policy
+        _init_bundle_attrs(
+            self,
+            provider,
+            bundle_manifest,
+            require_manifest_version,
+            prefer_compiled_sql,
+        )
         self.definition = self._build_definition()
 
     def _build_definition(
@@ -3624,6 +3749,11 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         'query_params',
     )
     _operation_kind: ClassVar[OperationKind] = 'check'
+    bundle_manifest: str | None
+    require_manifest_version: bool
+    prefer_compiled_sql: bool
+    last_active_bundle: 'ActiveBundle | None'
+    last_bundle_artifact: 'PairedBundleArtifact | None'
 
     def __init__(
         self,
@@ -3644,6 +3774,9 @@ class SQLCheckOperator(BaseSQLCheckOperator):
         sql_file: str | Path | None = None,
         sql_search_dirs: Sequence[str | Path] = (),
         sql_caller_dir: str | Path | None = None,
+        bundle_manifest: str | Path | None = None,
+        require_manifest_version: bool = False,
+        prefer_compiled_sql: bool = False,
         _sql_provider: SQLProvider | None = None,
         _extra_input_containers: tuple[object, ...] = (),
         deferrable: bool = False,
@@ -3668,6 +3801,9 @@ class SQLCheckOperator(BaseSQLCheckOperator):
             sql_caller_dir,
             _sql_provider,
             template_vars,
+            bundle_manifest=bundle_manifest,
+            require_manifest_version=require_manifest_version,
+            prefer_compiled_sql=prefer_compiled_sql,
         )
         named_sources = validate_named_sources(sources)
         if source_conn and 'conn_id' not in kwargs:
@@ -3728,6 +3864,13 @@ class SQLCheckOperator(BaseSQLCheckOperator):
             federation_mappings
         )
         self.planner_policy: PlannerPolicy | None = planner_policy
+        _init_bundle_attrs(
+            self,
+            provider,
+            bundle_manifest,
+            require_manifest_version,
+            prefer_compiled_sql,
+        )
         self.definition = self._build_definition()
 
     def _build_definition(self) -> SQLTransformationDefinition:
