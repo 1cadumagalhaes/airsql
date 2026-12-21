@@ -45,6 +45,54 @@ description: "API reference for the core classes: Table, connection handling and
       show_source: false
       members: false
 
+## SCD2
+
+::: airsql.modes.SCD2
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## ResolvedSCD2Plan
+
+::: airsql.scd2.ResolvedSCD2Plan
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## SCD2Error
+
+::: airsql.scd2.SCD2Error
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## SCD2ValidationError
+
+::: airsql.scd2.SCD2ValidationError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## SCD2DuplicateKeyError
+
+::: airsql.scd2.SCD2DuplicateKeyError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## SCD2LateArrivalError
+
+::: airsql.scd2.SCD2LateArrivalError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
 ## SQLTransformationDefinition
 
 ::: airsql.definition.SQLTransformationDefinition

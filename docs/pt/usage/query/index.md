@@ -32,6 +32,7 @@ Atualizando de uma versão anterior? Veja as [Notas de Migração](../../core-co
 | [`@sql.replace`](replace.md) | Executar SQL e substituir todo o conteúdo da tabela (aceita `method='replace' \| 'truncate' \| 'reader_safe'`) | Referência de tabela |
 | [`@sql.truncate`](truncate.md) | Truncar a tabela e inserir novos dados | Referência de tabela |
 | [`@sql.merge`](merge.md) | Executar SQL e fazer merge/upsert na tabela | Referência de tabela |
+| [`modes.SCD2`](merge.md#slowly-changing-dimension-tipo-2-scd2) | Dimensão de Alteração Lenta Tipo 2 declarativa via `SQLToTableOperator(..., mode=modes.SCD2(...))` | Referência de tabela |
 | `@sql.delete_insert` | Excluir linhas por `delete_where` e inserir novos dados | Referência de tabela |
 | [`@sql.load_dataframe`](load-dataframe.md) | Carregar um DataFrame pandas em uma tabela | None |
 | [`@sql.merge_dataframe`](merge-dataframe.md) | Fazer merge/upsert de um DataFrame em uma tabela | None |
@@ -862,13 +863,13 @@ print(result.row_count, result.residual_spill_files)
 
 #### Resumo da Matriz de Suporte de Modos de Escrita por Destino
 
-| Engine | Modos suportados (`WriteModeKind`) | Restrições / Rejeições *fail-closed* |
+| Engine | Modos suportados (`WriteModeKind` + `modes.SCD2`) | Restrições / Rejeições *fail-closed* |
 | --- | --- | --- |
-| `postgres` | Todos os 9 modos | — |
-| `alloydb` | Todos os 9 modos no engine | `alloydb_sync` rejeita `reader_safe_replace` (`#77`) |
-| `bigquery` | `append`, `replace`, `replace_truncate`, `fail_if_exists`, `merge`, `delete_insert`, `execute_ddl` | Rejeita `reader_safe_replace` e `partition_swap` |
-| `trino` | `append`, `replace`, `replace_truncate`, `fail_if_exists`, `delete_insert`, `execute_ddl` | Rejeita `reader_safe_replace`, `merge` e `partition_swap` |
-| `duckdb` | Nenhum *(somente leitura)* | Rejeita todos os 9 modos no planejador e em `DuckDBBackend` |
+| `postgres` | Todos os 9 modos `WriteModeKind` + `scd2` | `write_dataframe` rejeita `modes.SCD2` com `TypeError` |
+| `alloydb` | Todos os 9 modos `WriteModeKind` + `scd2` no engine | `alloydb_sync` rejeita `reader_safe_replace` (`#77`); `write_dataframe` rejeita `modes.SCD2` com `TypeError` |
+| `bigquery` | `append`, `replace`, `replace_truncate`, `fail_if_exists`, `merge`, `delete_insert`, `execute_ddl`, `scd2` | Rejeita `reader_safe_replace` e `partition_swap`; `write_dataframe` rejeita `modes.SCD2` com `TypeError` |
+| `trino` | `append`, `replace`, `replace_truncate`, `fail_if_exists`, `delete_insert`, `execute_ddl` | Rejeita `reader_safe_replace`, `merge`, `partition_swap` e `scd2` (`ValueError`) |
+| `duckdb` | Nenhum *(somente leitura)* | Rejeita todos os 9 modos `WriteModeKind` (planejador/backend) e `scd2` em `DuckDBBackend` (`ValueError`) |
 
 Veja mais detalhes em [Engines Locais de Execução: DuckDB vs DataFusion](../../architecture/local-engines.md) e todos os símbolos e contratos completos na [Referência da API do Planejador](../../reference/planner.md).
 
