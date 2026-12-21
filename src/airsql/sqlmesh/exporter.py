@@ -668,6 +668,38 @@ def _cleanup_staged_files(
             dir_path.rmdir()
 
 
+def _replace_with_backup(
+    staged_files: Sequence[tuple[Path, Path]],
+    applied: list[tuple[Path, Path | None]],
+) -> None:
+    for tmp_path, target_path in staged_files:
+        if target_path.exists():
+            backup_path = target_path.with_name(
+                f'{target_path.name}.airsql-bak-{uuid.uuid4().hex}'
+            )
+            target_path.replace(backup_path)
+            applied.append((target_path, backup_path))
+        else:
+            applied.append((target_path, None))
+        tmp_path.replace(target_path)
+
+
+def _rollback_replacements(applied: Sequence[tuple[Path, Path | None]]) -> None:
+    for target_path, backup_path in reversed(applied):
+        with suppress(OSError):
+            if backup_path is not None and backup_path.exists():
+                backup_path.replace(target_path)
+            else:
+                target_path.unlink(missing_ok=True)
+
+
+def _cleanup_backups(applied: Sequence[tuple[Path, Path | None]]) -> None:
+    for _, backup_path in applied:
+        if backup_path is not None:
+            with suppress(OSError):
+                backup_path.unlink(missing_ok=True)
+
+
 def _stage_export_files(
     write_items: Sequence[tuple[Path, str]],
     created_dirs: list[Path],
@@ -717,14 +749,16 @@ def _write_exported_files(
 
     created_dirs: list[Path] = []
     staged_files: list[tuple[Path, Path]] = []
+    applied: list[tuple[Path, Path | None]] = []
     try:
         _ensure_dir_tracked(resolved_output, created_dirs)
         _stage_export_files(write_items, created_dirs, staged_files)
-        for tmp_path, target_path in staged_files:
-            tmp_path.replace(target_path)
+        _replace_with_backup(staged_files, applied)
     except BaseException:
+        _rollback_replacements(applied)
         _cleanup_staged_files(staged_files, created_dirs)
         raise
+    _cleanup_backups(applied)
 
     sql_paths = {model_name: target_path for model_name, target_path, _ in sql_targets}
     return resolved_contract, sql_paths, sha256_text(contract_text)

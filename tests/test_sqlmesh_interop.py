@@ -1542,6 +1542,7 @@ class TestLazyExporter:
         if out_dir.exists():
             assert [p for p in out_dir.rglob('*') if p.is_file()] == []
             assert list(out_dir.rglob('*.airsql-tmp-*')) == []
+            assert list(out_dir.rglob('*.airsql-bak-*')) == []
 
     def test_export_atomic_staged_write_preserves_existing_files_on_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1596,12 +1597,119 @@ class TestLazyExporter:
             )
         assert write_calls == 2
         assert list(out_dir.rglob('*.airsql-tmp-*')) == []
+        assert list(out_dir.rglob('*.airsql-bak-*')) == []
         after_files = {
             p.relative_to(out_dir): p.read_bytes()
             for p in out_dir.rglob('*')
             if p.is_file()
         }
         assert after_files == before_files
+
+    def test_export_rollback_restores_existing_files_on_replace_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ctx_v1 = _build_fake_export_context()
+        out_dir = tmp_path / 'existing_replace_out'
+        export_sqlmesh_context(
+            ctx_v1,
+            out_dir,
+            options=SQLMeshExportOptions(
+                airflow_conn_id='pg_analytics',
+                readonly_managed_relations=('analytics.customer_segments',),
+                generated_at=_BASE_NOW,
+            ),
+        )
+        before_files = {
+            p.relative_to(out_dir): p.read_bytes()
+            for p in out_dir.rglob('*')
+            if p.is_file()
+        }
+        assert len(before_files) == 3
+
+        ctx_v2 = _build_fake_export_context()
+        ctx_v2.models['analytics.stg_orders'] = _FakeModel(
+            name='analytics.stg_orders',
+            sql_text=(
+                'SELECT order_id, customer_id, amount_cents, 1 AS gen_v2 '
+                'FROM raw.orders '
+                "WHERE created_at >= '@start_ts' AND created_at < '@end_ts' "
+                "AND '@execution_ds' IS NOT NULL"
+            ),
+            depends_on=('raw.orders',),
+            columns_to_types={'order_id': 'integer', 'customer_id': 'integer'},
+            description='Staged paid orders v2.',
+        )
+
+        real_replace = Path.replace
+        replaced_sql_targets: list[Path] = []
+
+        def _fail_contract_replace(self: Path, target: str | Path) -> Path:
+            target_path = Path(target)
+            if (
+                '.airsql-tmp-' in self.name
+                and target_path.name == 'sqlmesh_contract.json'
+            ):
+                raise OSError('rename failed')
+            if '.airsql-tmp-' in self.name and target_path.suffix == '.sql':
+                replaced_sql_targets.append(target_path)
+            return real_replace(self, target)
+
+        monkeypatch.setattr(Path, 'replace', _fail_contract_replace)
+        with pytest.raises(OSError, match='rename failed'):
+            export_sqlmesh_context(
+                ctx_v2,
+                out_dir,
+                options=SQLMeshExportOptions(
+                    airflow_conn_id='pg_analytics',
+                    readonly_managed_relations=('analytics.customer_segments',),
+                    generated_at=_BASE_NOW + timedelta(minutes=5),
+                ),
+            )
+        assert len(replaced_sql_targets) == 2
+        assert list(out_dir.rglob('*.airsql-tmp-*')) == []
+        assert list(out_dir.rglob('*.airsql-bak-*')) == []
+        after_files = {
+            p.relative_to(out_dir): p.read_bytes()
+            for p in out_dir.rglob('*')
+            if p.is_file()
+        }
+        assert after_files == before_files
+
+    def test_export_rollback_cleans_up_fresh_dir_on_replace_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ctx = _build_fake_export_context()
+        out_dir = tmp_path / 'fresh_replace_out'
+        real_replace = Path.replace
+        replaced_sql_targets: list[Path] = []
+
+        def _fail_contract_replace(self: Path, target: str | Path) -> Path:
+            target_path = Path(target)
+            if (
+                '.airsql-tmp-' in self.name
+                and target_path.name == 'sqlmesh_contract.json'
+            ):
+                raise OSError('rename failed')
+            if '.airsql-tmp-' in self.name and target_path.suffix == '.sql':
+                replaced_sql_targets.append(target_path)
+            return real_replace(self, target)
+
+        monkeypatch.setattr(Path, 'replace', _fail_contract_replace)
+        with pytest.raises(OSError, match='rename failed'):
+            export_sqlmesh_context(
+                ctx,
+                out_dir,
+                options=SQLMeshExportOptions(
+                    airflow_conn_id='pg_analytics',
+                    readonly_managed_relations=('analytics.customer_segments',),
+                    generated_at=_BASE_NOW,
+                ),
+            )
+        assert len(replaced_sql_targets) == 2
+        if out_dir.exists():
+            assert [p for p in out_dir.rglob('*') if p.is_file()] == []
+            assert list(out_dir.rglob('*.airsql-tmp-*')) == []
+            assert list(out_dir.rglob('*.airsql-bak-*')) == []
 
     @pytest.mark.parametrize(
         ('model_kwargs', 'error_cls'),
