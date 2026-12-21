@@ -611,16 +611,16 @@ class CursorOwnership:
 
     def canonical(self) -> str:
         """Return the canonical string representation of this ownership scope."""
-        parts: list[str] = []
+        payload: dict[str, str] = {}
         if self.owner_id is not None:
-            parts.append(f'owner={self.owner_id}')
+            payload['owner_id'] = self.owner_id
         if self.dag_id is not None:
-            parts.append(f'dag={self.dag_id}')
+            payload['dag_id'] = self.dag_id
         if self.task_id is not None:
-            parts.append(f'task={self.task_id}')
+            payload['task_id'] = self.task_id
         if self.target is not None:
-            parts.append(f'target={self.target}')
-        return '|'.join(parts)
+            payload['target'] = self.target
+        return json.dumps(payload, sort_keys=True, separators=(',', ':'))
 
     @classmethod
     def coerce(cls, value: str | CursorOwnership) -> CursorOwnership:
@@ -1802,11 +1802,16 @@ def detect_backfill_range(
     )
     start = _coerce_interval_bound(raw_start, value_type)
     end = _coerce_interval_bound(raw_end, value_type)
-    if start is None and end is None:
+    if start is None or end is None:
         raise CursorConfigurationError(
-            'Airflow backfill detected without data_interval_start/'
+            'Airflow backfill requires both data_interval_start and '
             'data_interval_end; pass an explicit BackfillRange'
         )
+    _assert_bound_order(
+        normalize_cursor_value(start, value_type),
+        normalize_cursor_value(end, value_type),
+        value_type,
+    )
     return BackfillRange(start=start, end=end, inclusive_start=True, inclusive_end=True)
 
 
