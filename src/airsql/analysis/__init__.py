@@ -23,6 +23,17 @@ from airsql.analysis._binder import bind_and_analyze_scopes
 from airsql.analysis._lineage import extract_output_and_lineage
 from airsql.analysis._rewriter import rewrite_sql_tables
 from airsql.analysis._schema import NormalizedSchemaCatalog
+from airsql.analysis._staging_lineage import (
+    LogicalColumnLineageEdge,
+    LogicalDatasetRef,
+    StagedColumnLineageResult,
+    StagingSourceMapping,
+    StagingTraceStep,
+    TracedOutputColumn,
+    is_transient_staging_table,
+    trace_plan_column_lineage,
+    trace_staged_column_lineage,
+)
 from airsql.analysis.types import (
     SUPPORTED_DIALECTS,
     AmbiguousColumnError,
@@ -302,6 +313,8 @@ __all__ = [
     'ColumnReference',
     'DiagnosticCode',
     'DiagnosticSeverity',
+    'LogicalColumnLineageEdge',
+    'LogicalDatasetRef',
     'MultiStatementSQLError',
     'OutputColumn',
     'ParameterStyle',
@@ -312,10 +325,14 @@ __all__ = [
     'SQLParseError',
     'SchemaCatalogInput',
     'ScopeKind',
+    'StagedColumnLineageResult',
+    'StagingSourceMapping',
+    'StagingTraceStep',
     'StatementKind',
     'TableColumnsInput',
     'TableIdentifier',
     'TableRewrite',
+    'TracedOutputColumn',
     'UnresolvedColumnError',
     'UnresolvedStarError',
     'UnsupportedDialectError',
@@ -323,5 +340,8 @@ __all__ = [
     'analyze_sql',
     'bind_sql_sources',
     'extract_column_lineage',
+    'is_transient_staging_table',
     'rewrite_sql_tables',
+    'trace_plan_column_lineage',
+    'trace_staged_column_lineage',
 ]

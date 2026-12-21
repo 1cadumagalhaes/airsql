@@ -162,6 +162,32 @@ _FEDERATION_MAPPING_KEYS: Final[frozenset[str]] = frozenset({
     'approved',
     'read_only',
 })
+_STAGING_MAPPING_KEYS: Final[frozenset[str]] = frozenset({
+    'staging_table',
+    'source_table',
+    'binding_name',
+    'source_dialect',
+    'extract_sql',
+    'projected_columns',
+    'column_mapping',
+    'mode',
+})
+_STAGING_MAPPING_VALUE_KEYS: Final[frozenset[str]] = _STAGING_MAPPING_KEYS - {
+    'staging_table'
+}
+_STAGED_SOURCE_IGNORED_KEYS: Final[frozenset[str]] = frozenset({
+    'execution_dialect',
+    'pushed_predicates',
+    'pushed_at_extract',
+    'selected_route',
+    'selected_strategy',
+    'staging_route',
+    'rows_staged',
+    'bytes_staged',
+})
+_STAGED_SOURCE_KEYS: Final[frozenset[str]] = (
+    _STAGING_MAPPING_KEYS | _STAGED_SOURCE_IGNORED_KEYS
+)
 
 
 class _ItemParser[T](Protocol):
@@ -178,6 +204,20 @@ class LoadedSchemaSnapshot:
     default_schema: str | None = None
     source_stats: dict[str, TableStatistics] = field(default_factory=dict)
     table_keys: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LoadedStagingMapping:
+    """Normalized offline staging-to-logical table mapping."""
+
+    staging_table: str | Table
+    source_table: str | Table
+    binding_name: str | None = None
+    source_dialect: str | None = None
+    extract_sql: str | None = None
+    projected_columns: tuple[str, ...] = ()
+    column_mapping: dict[str, str] | None = None
+    mode: Literal['staged', 'federated', 'native'] = 'staged'
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -200,6 +240,7 @@ class LoadedDefinition:
         default_factory=dict
     )
     staging_routes: tuple[StagingRoute, ...] = ()
+    staging_mappings: tuple[LoadedStagingMapping, ...] = ()
     federation_mappings: tuple[FederationMapping, ...] = ()
     planner_policy: PlannerPolicy | None = None
     dialect_policy: DialectTranslationPolicy | None = None
@@ -218,6 +259,7 @@ class _CrossEngineExtras:
     source_stats: dict[str, TableStatistics]
     endpoint_capabilities: dict[str, ConnectorCapabilities]
     staging_routes: tuple[StagingRoute, ...]
+    staging_mappings: tuple[LoadedStagingMapping, ...]
     federation_mappings: tuple[FederationMapping, ...]
     planner_policy: PlannerPolicy | None
     dialect_policy: DialectTranslationPolicy | None
@@ -814,6 +856,179 @@ def _parse_staging_route(raw: object, *, label: str) -> StagingRoute:
         ) from exc
 
 
+def _parse_table_ref(raw: object, *, label: str) -> str | Table:
+    if isinstance(raw, str):
+        return _require_str(raw, label=label)
+    if isinstance(raw, Mapping):
+        return _parse_table(raw, label=label)
+    raise CLIUsageError(
+        f'{label} must be a non-empty string or table mapping.',
+        code='invalid_structure',
+    )
+
+
+def _parse_projected_columns(raw: object, *, label: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise CLIUsageError(
+            f'{label} must be a list of non-empty strings.',
+            code='invalid_structure',
+        )
+    return tuple(
+        _require_str(item, label=f'{label}[{idx}]') for idx, item in enumerate(raw)
+    )
+
+
+def _parse_column_mapping(raw: object, *, label: str) -> dict[str, str] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise CLIUsageError(
+            f'{label} must be a mapping of non-empty strings.',
+            code='invalid_structure',
+        )
+    out: dict[str, str] = {}
+    for key, value in raw.items():
+        src_col = _require_str(key, label=f'{label} key')
+        dst_col = _require_str(value, label=f'{label}.{src_col}')
+        out[src_col] = dst_col
+    return out
+
+
+def _parse_staging_mode(
+    raw: object, *, label: str
+) -> Literal['staged', 'federated', 'native']:
+    if raw is None or raw == 'staged':
+        return 'staged'
+    if raw == 'federated':
+        return 'federated'
+    if raw == 'native':
+        return 'native'
+    raise CLIUsageError(
+        f'{label} must be one of: federated, native, staged.',
+        code='invalid_structure',
+    )
+
+
+def _build_staging_mapping(
+    *,
+    staging_table: str | Table,
+    normalized: Mapping[str, Any],
+    label: str,
+) -> LoadedStagingMapping:
+    return LoadedStagingMapping(
+        staging_table=staging_table,
+        source_table=_parse_table_ref(
+            normalized.get('source_table'), label=f'{label}.source_table'
+        ),
+        binding_name=_require_opt_str(
+            normalized.get('binding_name'), label=f'{label}.binding_name'
+        ),
+        source_dialect=_require_opt_str(
+            normalized.get('source_dialect'), label=f'{label}.source_dialect'
+        ),
+        extract_sql=_require_opt_str(
+            normalized.get('extract_sql'), label=f'{label}.extract_sql'
+        ),
+        projected_columns=_parse_projected_columns(
+            normalized.get('projected_columns'),
+            label=f'{label}.projected_columns',
+        ),
+        column_mapping=_parse_column_mapping(
+            normalized.get('column_mapping'), label=f'{label}.column_mapping'
+        ),
+        mode=_parse_staging_mode(normalized.get('mode'), label=f'{label}.mode'),
+    )
+
+
+def _parse_staging_mapping_entry(
+    raw: object,
+    *,
+    label: str,
+    allow_execution_fields: bool,
+) -> LoadedStagingMapping:
+    if not isinstance(raw, Mapping):
+        raise CLIUsageError(f'{label} must be a mapping.', code='invalid_structure')
+    normalized = {str(key): value for key, value in raw.items()}
+    allowed = _STAGED_SOURCE_KEYS if allow_execution_fields else _STAGING_MAPPING_KEYS
+    _check_allowed_keys(normalized, allowed, label=label)
+    staging_table = _parse_table_ref(
+        normalized.get('staging_table'), label=f'{label}.staging_table'
+    )
+    return _build_staging_mapping(
+        staging_table=staging_table, normalized=normalized, label=label
+    )
+
+
+def _parse_staging_mapping_envelope(
+    raw: Mapping[str, Any],
+) -> tuple[LoadedStagingMapping, ...] | None:
+    has_mappings = raw.get('staging_mappings') is not None
+    has_staged = raw.get('staged_sources') is not None
+    if has_mappings and has_staged:
+        raise CLIUsageError(
+            'Provide either "staging_mappings" or "staged_sources", not both.',
+            code='conflicting_staging_mappings',
+        )
+    if not has_mappings and not has_staged:
+        return None
+    key = 'staging_mappings' if has_mappings else 'staged_sources'
+    entries = raw[key]
+    if not isinstance(entries, (list, tuple)):
+        raise CLIUsageError(f'{key} must be a list.', code='invalid_structure')
+    return tuple(
+        _parse_staging_mapping_entry(
+            item,
+            label=f'{key}[{idx}]',
+            allow_execution_fields=has_staged,
+        )
+        for idx, item in enumerate(entries)
+    )
+
+
+def _parse_direct_staging_mappings(
+    raw: Mapping[str, Any],
+) -> tuple[LoadedStagingMapping, ...]:
+    out: list[LoadedStagingMapping] = []
+    for raw_key, value in raw.items():
+        staging_table = _require_str(raw_key, label='staging map key')
+        label = f'staging_map.{staging_table}'
+        if isinstance(value, str):
+            source_table = _require_str(value, label=label)
+            out.append(
+                LoadedStagingMapping(
+                    staging_table=staging_table,
+                    source_table=source_table,
+                )
+            )
+            continue
+        if not isinstance(value, Mapping):
+            raise CLIUsageError(
+                f'{label} must be a non-empty string or mapping.',
+                code='invalid_structure',
+            )
+        normalized = {str(key): item for key, item in value.items()}
+        _check_allowed_keys(normalized, _STAGING_MAPPING_VALUE_KEYS, label=label)
+        out.append(
+            _build_staging_mapping(
+                staging_table=staging_table,
+                normalized=normalized,
+                label=label,
+            )
+        )
+    return tuple(out)
+
+
+def load_staging_mappings(path: Path) -> tuple[LoadedStagingMapping, ...]:
+    """Load offline staging-to-logical table mappings from JSON, TOML, or YAML."""
+    raw = _load_structured_mapping(path, label='staging map')
+    if 'staging_mappings' in raw or 'staged_sources' in raw:
+        envelope = _parse_staging_mapping_envelope(raw)
+        return () if envelope is None else envelope
+    return _parse_direct_staging_mappings(raw)
+
+
 def _parse_federation_mapping(raw: object, *, label: str) -> FederationMapping:
     if not isinstance(raw, Mapping):
         raise CLIUsageError(f'{label} must be a mapping.', code='invalid_structure')
@@ -1268,6 +1483,7 @@ def _parse_cross_engine_extras(raw: Mapping[str, Any]) -> _CrossEngineExtras:
             _parse_staging_route,
             label='staging_routes',
         ),
+        staging_mappings=_parse_staging_mapping_envelope(raw) or (),
         federation_mappings=_parse_sequence_of_items(
             raw.get('federation_mappings'),
             _parse_federation_mapping,
@@ -1348,6 +1564,7 @@ def _load_exported_definition(raw: Mapping[str, Any], path: Path) -> LoadedDefin
         source_stats=extras.source_stats,
         endpoint_capabilities=extras.endpoint_capabilities,
         staging_routes=extras.staging_routes,
+        staging_mappings=extras.staging_mappings,
         federation_mappings=extras.federation_mappings,
         planner_policy=extras.planner_policy,
         dialect_policy=extras.dialect_policy,
@@ -1392,6 +1609,7 @@ def _load_cross_engine_definition(
         source_stats=extras.source_stats,
         endpoint_capabilities=extras.endpoint_capabilities,
         staging_routes=extras.staging_routes,
+        staging_mappings=extras.staging_mappings,
         federation_mappings=extras.federation_mappings,
         planner_policy=extras.planner_policy,
         dialect_policy=extras.dialect_policy,
@@ -1418,9 +1636,11 @@ def load_definition(path: Path) -> LoadedDefinition:
 __all__ = [
     'LoadedDefinition',
     'LoadedSchemaSnapshot',
+    'LoadedStagingMapping',
     'load_definition',
     'load_schema_snapshot',
     'load_sql_text',
+    'load_staging_mappings',
     'merge_schema_snapshots',
     'reject_python_path',
 ]

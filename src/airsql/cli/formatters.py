@@ -650,13 +650,79 @@ def _render_lineage(data: Mapping[str, Any]) -> list[str]:
     dialect = _text(_first(data, 'dialect', 'authored_dialect'))
     if dialect is not None:
         lines.append(f'Dialect: {dialect}')
+    plan_mode = _text(data.get('plan_mode'))
+    if plan_mode is not None and plan_mode != UNKNOWN:
+        lines.append(f'Plan mode: {plan_mode}')
+    lineage_level = _text(data.get('lineage_level'))
+    if lineage_level is not None:
+        lines.append(f'Lineage level: {lineage_level}')
     lines.extend(_render_destination(data))
+    lines.extend(_render_logical_sources(data))
+    lines.extend(_render_staging_steps(data))
     lines.extend(_render_lineage_sources(data))
     lines.extend(_render_ctes(data))
     lines.extend(_render_output_columns(data))
     lines.extend(_render_edges(data))
     lines.extend(_render_diagnostics(data.get('diagnostics')))
     return lines
+
+
+def _render_logical_sources(data: Mapping[str, Any]) -> list[str]:
+    sources = _lineage_items(data, 'logical_sources')
+    if not sources:
+        return []
+    lines = ['Logical sources:']
+    for index, source in enumerate(sources, start=1):
+        lines.extend(_render_logical_source(index, source))
+    return lines
+
+
+def _render_logical_source(index: int, source: object) -> list[str]:
+    if not isinstance(source, Mapping):
+        return [f'  [{index}] {_text(source) or UNKNOWN}']
+    name = (
+        _format_table_identifier(source.get('identifier'))
+        or _text(_first(source, 'name', 'table_name'))
+        or UNKNOWN
+    )
+    header = _header_line(
+        name,
+        _labelled('conn', source.get('conn_id')),
+        _labelled('uri', source.get('asset_uri')),
+    )
+    lines = [
+        f'  [{index}] {header}',
+        f'    staged: {_yes_no(source.get("staged"))}',
+    ]
+    via_staging = _text_list(source.get('via_staging_tables'))
+    if via_staging:
+        lines.append(f'    via_staging: {", ".join(via_staging)}')
+    return lines
+
+
+def _render_staging_steps(data: Mapping[str, Any]) -> list[str]:
+    steps = _lineage_items(data, 'staging_steps')
+    if not steps:
+        return []
+    return [
+        'Staging resolution:',
+        *(f'  - {_staging_step_line(step)}' for step in steps),
+    ]
+
+
+def _staging_step_line(step: object) -> str:
+    if not isinstance(step, Mapping):
+        return _text(step) or UNKNOWN
+    staging_table = _text(step.get('staging_table')) or UNKNOWN
+    logical_source = _text(step.get('logical_source'))
+    resolved = step.get('resolved')
+    target = (
+        logical_source
+        if logical_source is not None and (resolved is None or _truthy(resolved))
+        else 'unresolved'
+    )
+    mode = _text(step.get('mode')) or UNKNOWN
+    return f'{staging_table} -> {target} ({mode})'
 
 
 def _lineage_status(data: Mapping[str, Any]) -> str:
@@ -806,6 +872,9 @@ def _edge_line(edge: object) -> str | None:
     via_ctes = _text_list(_first(edge, 'via_ctes', 'ctes'))
     if via_ctes:
         line += f' via {", ".join(via_ctes)}'
+    via_staging = _text_list(edge.get('via_staging_tables'))
+    if via_staging:
+        line += f' through {", ".join(via_staging)}'
     return line
 
 
