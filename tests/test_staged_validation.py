@@ -1549,6 +1549,16 @@ class TestBigQueryStagedPromotion:
         tgt_tbl._properties['etag'] = 'etag-ok'
         client.tables['proj.ds.orders'] = tgt_tbl
         bk = _make_bq_backend(monkeypatch, client)
+        captured_candidates: list[Table] = []
+        orig_materialize = bk.materialize_staged_candidate
+
+        def _spy_materialize(
+            sql_text: str, candidate: Table, *args: Any, **kwargs: Any
+        ) -> tuple[int, int | None, tuple[str, ...]]:
+            captured_candidates.append(candidate)
+            return orig_materialize(sql_text, candidate, *args, **kwargs)
+
+        monkeypatch.setattr(bk, 'materialize_staged_candidate', _spy_materialize)
 
         target = Table(
             conn_id='bigquery_conn',
@@ -1598,6 +1608,9 @@ class TestBigQueryStagedPromotion:
         assert mat_cfg.time_partitioning.type_ == 'DAY'
         assert mat_cfg.clustering_fields == ['user_id']
         assert mat_loc == 'EU'
+        # QueryJobConfig takes partition/cluster/loc; candidate keeps schema_fields.
+        assert len(captured_candidates) == 1
+        assert captured_candidates[0].schema_fields == target.schema_fields
 
         # Check ran against candidate, not target
         chk_sql = client.queries[1][0]
@@ -1692,6 +1705,7 @@ class TestBigQueryStagedPromotion:
 # ---------------------------------------------------------------------------
 
 _E2E_DAG_TEMPLATE = """
+import json
 from pathlib import Path
 from airflow.sdk import DAG
 from airsql.decorators import sql
@@ -1717,16 +1731,30 @@ class _StubStagedE2EBackend:
         return 9, ['id'], ()
 
     def run_staged_check(self, check_sql, **kw):
-        if 'dst_rejected' in kw.get('__unused__', '') or 'rejected' in check_sql:
+        params = kw.get('params') or {}
+        scenario = params['scenario']
+        if scenario == 'reject':
             return [(False,)]
-        if 'retry' in check_sql:
+        if scenario == 'retry':
             marker = MARKER_DIR / 'retry_attempt1_failed'
             if not marker.exists():
                 marker.write_text('1')
                 return [(False,)]
-        return [(True,)]
+            return [(True,)]
+        if scenario == 'pass':
+            return [(True,)]
+        raise AssertionError(f'Unexpected E2E check scenario: {scenario!r}')
 
     def promote_staged_candidate(self, candidate, target, **kw):
+        promo_file = MARKER_DIR / 'promotions.json'
+        counts = (
+            json.loads(promo_file.read_text(encoding='utf-8'))
+            if promo_file.exists()
+            else {}
+        )
+        key = target.table_name
+        counts[key] = counts.get(key, 0) + 1
+        promo_file.write_text(json.dumps(counts), encoding='utf-8')
         return kw.get('staged_rows', 9)
 
     def drop_table(self, target):
@@ -1744,7 +1772,13 @@ with DAG(dag_id='prod_rejected', schedule=None, is_paused_upon_creation=False):
     @sql.replace(
         output_table=dst_rejected,
         source_conn='pg_e2e',
-        checks=[pre_publish_check(name='reject', sql='SELECT false FROM public.dst_rejected')],
+        checks=[
+            pre_publish_check(
+                name='reject',
+                sql='SELECT false FROM public.dst_rejected',
+                query_params={'scenario': 'reject'},
+            )
+        ],
     )
     def t_rejected():
         return 'SELECT 1 AS id'
@@ -1789,7 +1823,13 @@ with DAG(dag_id='prod_retry', schedule=None, is_paused_upon_creation=False):
     @sql.replace(
         output_table=dst_retry,
         source_conn='pg_e2e',
-        checks=[pre_publish_check(name='retry_chk', sql='SELECT true FROM public.dst_retry')],
+        checks=[
+            pre_publish_check(
+                name='retry_chk',
+                sql='SELECT true FROM public.dst_retry',
+                query_params={'scenario': 'retry'},
+            )
+        ],
     )
     def t_retry():
         return 'SELECT 1 AS id'
@@ -1807,7 +1847,13 @@ with DAG(dag_id='prod_ok', schedule=None, is_paused_upon_creation=False):
     @sql.replace(
         output_table=dst_ok,
         source_conn='pg_e2e',
-        checks=[pre_publish_check(name='ok_chk', sql='SELECT true FROM public.dst_ok')],
+        checks=[
+            pre_publish_check(
+                name='ok_chk',
+                sql='SELECT true FROM public.dst_ok',
+                query_params={'scenario': 'pass'},
+            )
+        ],
     )
     def t_ok():
         return 'SELECT 1 AS id'
@@ -1826,6 +1872,7 @@ import sys
 from pathlib import Path
 
 dags_dir = Path(sys.argv[1])
+marker_dir = Path(sys.argv[2])
 
 from airflow.utils.db import initdb
 initdb()
@@ -1842,6 +1889,12 @@ with create_session() as sess:
     sess.commit()
 
 def _snapshot():
+    promo_file = marker_dir / 'promotions.json'
+    promotions = (
+        json.loads(promo_file.read_text(encoding='utf-8'))
+        if promo_file.exists()
+        else {}
+    )
     with create_session() as sess:
         ev_rows = (
             sess.query(AssetEvent, AssetModel.uri)
@@ -1860,6 +1913,7 @@ def _snapshot():
                 for e, uri in ev_rows
             ],
             'queues': [q.target_dag_id for q in q_rows],
+            'promotions': promotions,
         }
 
 dr_retry_1 = bag.dags['prod_retry'].test()
@@ -1907,7 +1961,7 @@ class TestAirflow3StagedValidationE2E:
             'AIRFLOW__CORE__UNIT_TEST_MODE': 'True',
         })
         proc = subprocess.run(  # noqa: S603
-            [sys.executable, str(runner_file), str(dags_dir)],
+            [sys.executable, str(runner_file), str(dags_dir), str(marker_dir)],
             env=env,
             capture_output=True,
             text=True,
@@ -1936,6 +1990,13 @@ class TestAirflow3StagedValidationE2E:
         }
         assert data['after_retry_1']['events'] == []
         assert 'cons_retry' not in data['after_retry_1']['queues']
+        assert data['after_retry_1']['promotions'].get('public.dst_retry', 0) == 0
+
+        final_promotions = data['final']['promotions']
+        assert final_promotions.get('public.dst_rejected', 0) == 0
+        assert final_promotions.get('public.dst_stale', 0) == 0
+        assert final_promotions.get('public.dst_retry', 0) == 1
+        assert final_promotions.get('public.dst_ok', 0) == 1
 
         events_by_uri: dict[str, list[dict[str, Any]]] = {}
         for ev in data['final']['events']:
