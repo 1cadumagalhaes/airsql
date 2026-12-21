@@ -1,6 +1,6 @@
 ---
 icon: lucide/route
-description: "API reference for dialect translation guards, projection pruning, safe predicate pushdown, named cross-engine binding, cross-database join materialization, BigQuery EXTERNAL_QUERY federation, and offline explain plans."
+description: "API reference for dialect translation guards, projection pruning, safe predicate pushdown, named cross-engine binding, cross-database join materialization, BigQuery EXTERNAL_QUERY federation, optional Trino catalogs, bounded local DuckDB execution, and offline explain plans."
 ---
 
 # Planner API Reference
@@ -8,26 +8,34 @@ description: "API reference for dialect translation guards, projection pruning, 
 `airsql.planner` provides fail-closed cross-dialect guards, sound projection
 pruning and predicate pushdown, named cross-engine source binding,
 cross-database join materialization (`cross_engine_exec`, `#62`), BigQuery
-`EXTERNAL_QUERY` federation planning (`federation`, `#63`), offline explain
-plans, and execution-plan fingerprinting.
+`EXTERNAL_QUERY` federation planning (`federation`, `#63`), optional Trino
+catalog federation (`trino_catalog`, `#64`), bounded local DuckDB execution
+(`local_duckdb`, `#64`), offline explain plans, and execution-plan
+fingerprinting.
 
 The SQL-parsing submodules (`dialect`, `pushdown`, `cross_engine`,
-`cross_engine_exec`, and `federation`) build on
+`cross_engine_exec`, `federation`, and `trino_catalog` rewrites) build on
 [SQL Analysis](analysis.md) and the optional `analysis` extra
-(`sqlglot>=30.40.0`):
+(`sqlglot>=30.40.0`). Optional engine integrations live in `airsql[trino]`
+(`apache-airflow-providers-trino>=6.4.0`) and `airsql[duckdb]`
+(`duckdb>=1.4.4`):
 
 ```bash
 uv add "airsql[analysis]"
+uv add "airsql[trino]"
+uv add "airsql[duckdb]"
 # or
-pip install "airsql[analysis]"
+pip install "airsql[analysis]" "airsql[trino]" "airsql[duckdb]"
 ```
 
 - **Lazy import guarantee:** `airsql.planner` re-exports all `dialect`,
-  `pushdown`, `cross_engine`, `cross_engine_exec`, and `federation` symbols
+  `pushdown`, `cross_engine`, `cross_engine_exec`, `federation`,
+  `trino_catalog`, and `local_duckdb` symbols — plus `DuckDBExecutionPolicy`,
+  `LocalFileSource`, and `SpillDirectoryGuard` from `airsql.backends.duckdb` —
   lazily via PEP 562 module `__getattr__` (paired with `if TYPE_CHECKING:` for
   static typing). Importing `airsql` or `airsql.planner` never eagerly imports
-  `sqlglot` or optional extras (`pydantic`, `pyarrow`, `psycopg`, or
-  `google.cloud.bigquery`).
+  `sqlglot` or optional extras (`pydantic`, `pyarrow`, `psycopg`,
+  `google.cloud.bigquery`, `trino`, or `duckdb`).
 - **Verbatim native SQL:** When `authored_dialect` and `execution_dialect`
   match and `DialectTranslationPolicy.preserve_native=True` (the default), the
   dialect guard returns the original SQL verbatim without importing or invoking
@@ -516,6 +524,94 @@ or IAM roles.
   upfront, exposing an empty or partial table to concurrent readers during
   import. Recommended alternative: `bq_to_pg_direct_arrow` or
   `bq_to_pg_gcs_staging` with `Replace(reader_safe=True)`.
+
+## Optional Trino Catalogs & Bounded Local DuckDB Execution (`#64`)
+
+`airsql.planner.trino_catalog` and `airsql.planner.local_duckdb` add optional
+catalog-qualified Trino federation and hardened, local-only DuckDB execution
+with zero eager provider imports.
+
+- **Optional extras & zero-I/O Asset URIs:**
+  - Install `airsql[trino]` (`apache-airflow-providers-trino>=6.4.0`) for
+    `TrinoBackend` and `airsql[duckdb]` (`duckdb>=1.4.4`) for `DuckDBBackend`.
+    Missing optional dependencies raise `MissingExtraError` with install
+    guidance.
+  - Importing `airsql`, `airsql.planner`, `airsql.backends.trino`, or
+    `airsql.backends.duckdb` never eagerly imports `trino`,
+    `airflow.providers.trino.hooks.trino`, or `duckdb`. When
+    `apache-airflow-providers-trino` is installed, Airflow 3 provider discovery
+    may load `airflow.providers.trino.get_provider_info`, while `hooks`,
+    `trino`, and `duckdb` remain lazy.
+  - `Table(db_type='trino' | 'duckdb')` preserves the zero-I/O canonical
+    `airsql://database/<conn_id>/<fq_table>` Asset URI.
+- **Trino catalog federation (`airsql.planner.trino_catalog`):**
+  - Declare approved catalog bindings with `TrinoCatalogMapping` and validate
+    them via `plan_trino_catalog_source()`, `build_trino_qualified_table()`,
+    `rewrite_sql_with_trino_catalogs()`, and `validate_trino_write_target()`.
+  - `cross_engine.py` maps both `EngineKind.TRINO` and `EngineKind.DUCKDB` to
+    the `'postgres'` ANSI double-quoted dialect for analysis; omit
+    `execution_dialect` when calling `plan_cross_engine_sql()`.
+  - `SQLExecutionPlan.explain()` and `to_dict()` include per-source
+    `trino_catalog_plan` placement details (and `local_duckdb_plan` for DuckDB
+    sources).
+  - `TrinoBackend` validates `DeleteInsert.where` (rejecting empty predicates,
+    control characters, semicolons, unclosed quotes, and unbalanced parentheses)
+    before `dry_run=True` returns in both `execute_sql_to_table()` and
+    `write_dataframe()`.
+- **Bounded local DuckDB execution (`airsql.planner.local_duckdb`):**
+  - `DuckDBExecutionPolicy`, `LocalFileSource`, `SpillDirectoryGuard`,
+    `plan_local_duckdb_source()`, and `execute_local_duckdb_query()` operate
+    exclusively on explicitly approved local files and directories (`parquet`,
+    `csv`, `json`).
+  - Implicit local downloads from GCS or remote warehouses are rejected
+    fail-closed (`RejectionCode.IMPLICIT_LOCAL_DOWNLOAD_FORBIDDEN` in
+    `airsql.planner.policies`, and
+    `LocalDuckDBRejectionCode.IMPLICIT_LOCAL_DOWNLOAD_FORBIDDEN` in
+    `local_duckdb`).
+  - Every `DuckDBBackend` session disables community/auto-installed/auto-loaded
+    extensions, sets explicit `memory_limit`, `threads`, `temp_directory`, and
+    `max_temp_directory_size`, and applies the `#87` 3-step lockdown sequence
+    required by DuckDB `2.0.1`:
+    1. `SET allowed_directories = ?`
+    2. `SET enable_external_access = false`
+    3. `SET lock_configuration = true`
+  - **OS memory headroom (`#87`):** Reserve **`+160–270 MiB`** of OS memory
+    headroom above `memory_limit_mb`. `detect_available_os_memory_mb()` reads
+    Linux cgroup v2, `/proc/meminfo`, or `os.sysconf` and
+    `validate_duckdb_os_headroom()` fails closed when available memory is below
+    `memory_limit_mb + 160 MiB` (or unknown). When
+    `available_os_memory_mb is None` during offline planning,
+    `plan_local_duckdb_source()` emits a warning noting runtime enforcement.
+  - **Streaming bounds & spill cleanup:** `DuckDBBackend` enforces `max_rows`
+    and recursive, cycle-safe `max_bytes` checks during chunked cursor fetches
+    and batched `read_arrow()` reads. `SpillDirectoryGuard` creates a
+    per-attempt writable spill directory under `spill_parent_dir` (or temp) and
+    cleans it up in `try...finally`, recording `peak_spill_bytes`,
+    `residual_spill_files`, and `residual_spill_bytes`.
+  - DataFusion file checks remain out of scope for `#64` (reserved for `#49` in
+    `0.25`).
+- **Target Write-Mode Support Matrix:**
+
+| `WriteModeKind` | `postgres` | `alloydb` | `bigquery` | `trino` | `duckdb` |
+| --- | --- | --- | --- | --- | --- |
+| `append` | `supported` | `supported` | `supported` | `supported` | `unsupported` |
+| `replace` | `supported` | `supported` | `supported` | `supported` | `unsupported` |
+| `replace_truncate` | `supported` | `supported` | `supported` | `supported` | `unsupported` |
+| `reader_safe_replace` | `supported` | `supported`\* | `unsupported` | `unsupported` | `unsupported` |
+| `fail_if_exists` | `supported` | `supported` | `supported` | `supported` | `unsupported` |
+| `merge` | `supported` | `supported` | `supported` | `unsupported` | `unsupported` |
+| `delete_insert` | `supported` | `supported` | `supported` | `supported` | `unsupported` |
+| `partition_swap` | `supported` | `supported` | `unsupported` | `unsupported` | `unsupported` |
+| `execute_ddl` | `supported` | `supported` | `supported` | `supported` | `unsupported` |
+
+  \*`alloydb_sync` rejects `reader_safe_replace` fail-closed (`#77`); use
+  `bq_to_pg_direct_arrow` or `bq_to_pg_gcs_staging` instead. `duckdb` is
+  read-only: all 9 `WriteModeKind` values fail closed in both
+  `validate_duckdb_write_target()` / `airsql.planner` and `DuckDBBackend`.
+
+See [Local Execution Engines: DuckDB vs DataFusion](../architecture/local-engines.md)
+for the benchmark methodology, DuckDB `2.0.1` lockdown details, and spill
+telemetry behind these defaults.
 
 ## API Reference
 
@@ -1418,6 +1514,170 @@ or IAM roles.
 ## validate_postgres_fdw_type
 
 ::: airsql.planner.validate_postgres_fdw_type
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### Trino Catalog Federation (`airsql.planner.trino_catalog`)
+
+## TrinoCatalogMapping
+
+::: airsql.planner.TrinoCatalogMapping
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## TrinoCatalogPlan
+
+::: airsql.planner.TrinoCatalogPlan
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## TrinoCatalogPlanError
+
+::: airsql.planner.TrinoCatalogPlanError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## TrinoCatalogRejection
+
+::: airsql.planner.TrinoCatalogRejection
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## TrinoCatalogRejectionCode
+
+::: airsql.planner.TrinoCatalogRejectionCode
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## build_trino_qualified_table
+
+::: airsql.planner.build_trino_qualified_table
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## plan_trino_catalog_source
+
+::: airsql.planner.plan_trino_catalog_source
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## rewrite_sql_with_trino_catalogs
+
+::: airsql.planner.rewrite_sql_with_trino_catalogs
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## validate_trino_write_target
+
+::: airsql.planner.validate_trino_write_target
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+### Bounded Local DuckDB (`airsql.planner.local_duckdb` & `airsql.backends.duckdb`)
+
+## DuckDBExecutionPolicy
+
+::: airsql.planner.DuckDBExecutionPolicy
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## LocalFileSource
+
+::: airsql.planner.LocalFileSource
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## SpillDirectoryGuard
+
+::: airsql.planner.SpillDirectoryGuard
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## LocalDuckDBExecutionResult
+
+::: airsql.planner.LocalDuckDBExecutionResult
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## LocalDuckDBPlanError
+
+::: airsql.planner.LocalDuckDBPlanError
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## LocalDuckDBRejection
+
+::: airsql.planner.LocalDuckDBRejection
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## LocalDuckDBRejectionCode
+
+::: airsql.planner.LocalDuckDBRejectionCode
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## LocalDuckDBSourcePlan
+
+::: airsql.planner.LocalDuckDBSourcePlan
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## execute_local_duckdb_query
+
+::: airsql.planner.execute_local_duckdb_query
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## plan_local_duckdb_source
+
+::: airsql.planner.plan_local_duckdb_source
+    options:
+      show_root_heading: false
+      show_source: false
+      members: false
+
+## validate_duckdb_write_target
+
+::: airsql.planner.validate_duckdb_write_target
     options:
       show_root_heading: false
       show_source: false
