@@ -680,13 +680,13 @@ class TestMultiTransferValidation:
             ],
         )
         assert op.inlets == [
-            Asset(uri='airsql://bigquery/google_cloud_default/proj.ds.shared_src'),
+            Asset(uri='airsql://database/google_cloud_default/proj.ds.shared_src'),
             Asset(uri='gs://raw-bkt/users.parquet'),
         ]
         assert op.outlets == [
-            Asset(uri='airsql://postgres/pg_conn/public.t1'),
-            Asset(uri='airsql://postgres/pg_conn/public.t2'),
-            Asset(uri='airsql://postgres/pg_conn/public.t3'),
+            Asset(uri='airsql://database/pg_conn/public.t1'),
+            Asset(uri='airsql://database/pg_conn/public.t2'),
+            Asset(uri='airsql://database/pg_conn/public.t3'),
         ]
         assert op.get_openlineage_facets_on_start() is None
         assert op.get_openlineage_facets_on_complete() is None
@@ -725,7 +725,7 @@ class TestMultiTransferValidation:
         lineage = cast('FakeOperatorLineage', op.get_openlineage_facets_on_start())
         assert isinstance(lineage, FakeOperatorLineage)
         assert [(d.namespace, d.name) for d in lineage.inputs] == [
-            ('airsql://bigquery/google_cloud_default', 'proj.ds.shared_src'),
+            ('airsql://database/google_cloud_default', 'proj.ds.shared_src'),
             ('gs://raw-bkt', 'users.parquet'),
         ]
         assert len(lineage.outputs) == 3

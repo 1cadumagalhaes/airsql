@@ -69,6 +69,8 @@ transfer = PostgresToBigQueryOperator(
 )
 ```
 
+When `dry_run=True` (or when `BigQueryLoadRecordsOperator(records=[])` runs as an empty no-op), AirSQL suppresses AirSQL-managed auto-outlets before returning so **zero** AirSQL asset events are emitted and downstream asset-scheduled DAGs are **not** triggered—even when destinations use Jinja templates. Explicit user-supplied `outlets` are preserved untouched without fabricated AirSQL write metrics. By contrast, an executed zero-row write (`dry_run=False`, `rows_loaded=0`) is a real write and **does** emit an `AssetEvent` with `rows: 0`.
+
 ### Automatic Cleanup & Attempt-Scoped Staging
 
 When `gcs_temp_path` is omitted, staging routes write to an attempt-scoped path (`temp/<route>/<dag_id>/<task_id>/<run_id>/map_<map_index>/try_<try_number>/data.<ext>`) and clean up temporary GCS files automatically when `cleanup_temp_files=True`:
@@ -105,7 +107,10 @@ transfer = PostgresToGCSOperator(
 ### Supported Formats, Assets, and Helpers
 
 - **Supported formats**: `parquet`, `csv`, and `jsonl` (Avro is not supported and is rejected).
-- **Asset & OpenLineage emission**: `emit_asset=True` (default) populates Airflow `inlets`/`outlets` and OpenLineage facets.
+- **Canonical Asset URI contract (`emit_asset=True`)**: By default (`emit_asset=True`), transfer operators emit Airflow `inlets`/`outlets` using the deterministic, context-independent URI format **`airsql://database/<conn_id>/<fq_table>`**—identical to `Table.as_asset()` across all SQL decorators and transfer operators, computed without calling `BaseHook.get_connection()`.
+    - *Legacy URI migration*: Older versions could emit dialect-prefixed URIs (`airsql://postgres/...`, `airsql://bigquery/...`). Downstream DAGs scheduled on literal URI strings should migrate to `Table(...).as_asset()` or `airsql://database/<conn_id>/<fq_table>`; internal OpenLineage URI parsing (`_parse_asset_uri`) remains backwards-compatible with legacy dialect-prefixed URIs.
+- **Write metrics on `outlet_events[asset].extra`**: Successful real writes attach measured `operation`, `rows` (`rows_extracted` for `PostgresToGCSOperator`, `rows_loaded` for load and write operators), `duration`, and `bytes` (when available from `bytes_processed` or `file_size_mb`). SQL text, secrets/credentials (redacted), and unmeasured defaults are never emitted.
+- **Optional lazy OpenLineage (`airsql[openlineage]`)**: When installed, OpenLineage emits `Dataset` and schema facets (`SchemaDatasetFacet`) across raw-cursor transfer operators without importing `openlineage` at DAG parse time, and unconditionally strips transient staging URIs (`_airsql_xstg_*`, `_airsql_xjoin_*`) from both inferred and explicit `inlets`/`outlets`.
 - **Incremental predicates**: Use `lookback_where(column, lookback_days=..., start_date=..., end_date=..., dialect=...)` from `airsql.transfers` to build safe incremental `where` filters for PostgreSQL or BigQuery.
 - **Batch & BigQuery-native operators**: Use [`MultiTransferOperator`](#multitransferoperator) to run a batch of heterogeneous transfers in one task with checkpointing, optional bounded concurrency, and `on_item_failure='fail_fast' | 'continue'`; use `BigQueryCopyTableOperator` for direct BigQuery table copies and `BigQueryLoadRecordsOperator` to load in-memory records or GCS URIs directly into BigQuery.
 
@@ -166,13 +171,13 @@ batch = MultiTransferOperator(
 - **Parse-time and runtime validation**: unknown shared or per-item keys raise at parse time. `direction` must be one of the four routes, and optional `item_id` must be a unique string of up to 64 characters matching `[A-Za-z0-9._-]+`. After template rendering, runtime validation rejects duplicate normalized PostgreSQL, BigQuery, or GCS destinations, duplicate normalized `gcs_temp_path` values, and cross-kind GCS write collisions in the same bucket before any item runs.
 - **Automatic per-item staging**: staging routes (`bigquery_to_postgres`, `postgres_to_bigquery`) without an explicit `gcs_temp_path` receive an automatic per-item attempt-scoped `gcs_temp_path`, so items do not overwrite each other's temporary files.
 - **Per-item templating**: Jinja template fields in each item (SQL, table names, object names, and so on) are rendered individually with the task context.
-- **Assets and lineage**: `emit_asset=True` (default) aggregates and deduplicates child `inlets`/`outlets` and OpenLineage facets across the batch. Explicit `inlets`/`outlets` on the task are preserved.
+- **Assets and lineage**: `emit_asset=True` (default) aggregates and deduplicates child `inlets`/`outlets` and OpenLineage facets across the batch (stripping transient `_airsql_xstg_*` and `_airsql_xjoin_*` URIs unconditionally). In mixed batches (such as `on_item_failure='continue'` with `fail_on_item_failure=False`, or batches containing `dry_run=True` or skipped items), `MultiTransferOperator` publishes write metrics on `outlet_events[asset].extra` **only** for non-dry-run succeeded items and suppresses AirSQL auto-outlets for failed, skipped, or dry-run items. Explicit user-supplied `inlets`/`outlets` on the task are preserved untouched.
 - **Result schema**: the task returns (and exposes via XCom) a list in input order where each item contains `index`, `item_id`, `direction`, `task_id`, `destination`, `status`, `duration_seconds`, `dry_run`, `rows_loaded`, `summary`, `result`, and `error`, plus `reason` on `'skipped'`. With `on_item_failure='continue'`, failures are collected until the batch ends, results are pushed to the `multi_transfer_results` XCom key before an aggregated `RuntimeError` is raised; `'fail_fast'` aborts on the first failure and raises the child exception.
 
 ### Operational Caveats
 
 - Retry, alerting, and SLA granularity become per task instance rather than per table: the batch is one Airflow task.
-- Airflow emits `Asset` `outlet_events` only when the whole task succeeds, so a partially successful batch writes data without firing asset events.
+- Airflow emits `Asset` `outlet_events` only when the whole task succeeds, so a partially successful batch that fails (`fail_on_item_failure=True` or `on_item_failure='fail_fast'`) writes data without emitting any asset events (zero events emitted). When a mixed batch succeeds as a task (`fail_on_item_failure=False`), only succeeded non-dry-run items emit auto-outlets and write metrics.
 - One long task runs under a single `execution_timeout`, worker heartbeat, and restart boundary.
 - Best suited for many narrow tables; keep large or wide tables as individual tasks.
 - Non-idempotent `append` / `WRITE_APPEND` semantics emit parse-time warnings and fail closed on ambiguous retry unless configured explicitly.
@@ -337,7 +342,7 @@ By default (`start_from_trigger=None`), watcher sensors automatically enable `st
 
 #### Asset & OpenLineage Parity
 
-`producer.inlets` and `producer.outlets` stay empty (`emit_asset=False`). The union of watcher `inlets`/`outlets` and OpenLineage facets matches single-task `MultiTransferOperator` output (respecting per-item `emit_asset=False`).
+`producer.inlets` and `producer.outlets` stay empty (`emit_asset=False`). The union of watcher `inlets`/`outlets` and OpenLineage facets matches single-task `MultiTransferOperator` output (respecting per-item `emit_asset=False` and stripping transient `_airsql_xstg_*` / `_airsql_xjoin_*` URIs). Each `MultiTransferWatcherSensor` publishes write metrics to `outlet_events[asset].extra` on real item success and suppresses its AirSQL auto-outlet when `dry_run=True` (while preserving explicit user-supplied `outlets`).
 
 !!! warning "KubernetesExecutor caveat"
     Even with `start_from_trigger=True`, Airflow **still spawns a Kubernetes pod for every watcher's `execute_complete()`** once its trigger fires. Simultaneous consumer wake-ups across many tables can bottleneck pod scheduling and high concurrency. Keep the default single-task `MultiTransferOperator` on pure `KubernetesExecutor`, or use Airflow Multi-Executor (`producer_executor='KubernetesExecutor'`, `watcher_executor='CeleryExecutor'` or `'LocalExecutor'`).

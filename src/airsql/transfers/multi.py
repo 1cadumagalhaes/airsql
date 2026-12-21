@@ -20,7 +20,14 @@ from airflow.sdk import Asset, BaseOperator, XComArg
 from airflow.sdk.exceptions import AirflowException, AirflowSkipException, TaskDeferred
 
 from airsql import enums
-from airsql._lineage import build_openlineage_facets
+from airsql._assets import (
+    WriteMetrics,
+    init_auto_outlets,
+    publish_write_metrics,
+    redact_secret_text,
+    suppress_auto_outlets,
+)
+from airsql._lineage import build_openlineage_facets, is_transient_staging_uri
 from airsql._recovery import (
     DEFAULT_CHECKPOINT_PREFIX,
     CheckpointPrimitive,
@@ -48,7 +55,7 @@ from airsql.transfers.postgres_bigquery import PostgresToBigQueryOperator
 from airsql.transfers.postgres_gcs import PostgresToGCSOperator
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Generator
+    from collections.abc import Collection, Generator, Iterable
     from concurrent.futures import Future
 
     from airflow.sdk import Context
@@ -220,6 +227,7 @@ class _PreparedItem:
     dry_run: bool
     idempotent: bool
     isolated_temp: bool
+    outlets: tuple[Asset, ...] = ()
 
     def __getitem__(self, pos: int) -> int | str | BaseOperator | bool:
         return (
@@ -241,6 +249,7 @@ class _WorkerOutcome:
     error: str | None
     reason: str | None
     exc: BaseException | None
+    schemas: dict[str, dict[str, str]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,14 +277,60 @@ def _detached_dag_context() -> Generator[None]:
         _DagContext.pop()
 
 
+def _strip_outlet_events(context: Context) -> Context:
+    if isinstance(context, Mapping) and 'outlet_events' in context:
+        return cast(
+            'Context',
+            {k: v for k, v in context.items() if k != 'outlet_events'},
+        )
+    return context
+
+
+def _is_transient_asset(asset: object) -> bool:
+    uri = getattr(asset, 'uri', None)
+    return isinstance(uri, str) and is_transient_staging_uri(uri)
+
+
+def _strip_transient_assets(assets: Iterable[Any] | None) -> list[Any]:
+    return [asset for asset in (assets or ()) if not _is_transient_asset(asset)]
+
+
 def _dedup_assets(assets: Sequence[Asset]) -> list[Asset]:
     seen: set[str] = set()
     unique: list[Asset] = []
     for asset in assets:
-        if asset.uri not in seen:
-            seen.add(asset.uri)
-            unique.append(asset)
+        uri = getattr(asset, 'uri', None)
+        if not isinstance(uri, str) or is_transient_staging_uri(uri) or uri in seen:
+            continue
+        seen.add(uri)
+        unique.append(asset)
     return unique
+
+
+def _extract_child_schemas(op: BaseOperator) -> dict[str, dict[str, str]]:
+    if not getattr(op, 'emit_asset', True):
+        return {}
+    fn = getattr(op, '_openlineage_schemas', None)
+    if not callable(fn):
+        return {}
+    raw = fn()
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for uri, col_map in raw.items():
+        if (
+            isinstance(uri, str)
+            and uri
+            and not is_transient_staging_uri(uri)
+            and isinstance(col_map, Mapping)
+            and col_map
+        ):
+            filtered = {
+                str(col): str(dtype) for col, dtype in col_map.items() if col and dtype
+            }
+            if filtered:
+                out[uri] = filtered
+    return out
 
 
 def _validate_item_id(
@@ -902,7 +957,32 @@ def _build_item_xcom_payload(
         if raw_reason is not None
         else None
     )
-    return {
+    raw_summary = res.get('summary')
+    summary_map = raw_summary if isinstance(raw_summary, Mapping) else None
+    raw_op_type = summary_map.get('operation_type') if summary_map is not None else None
+    if not isinstance(raw_op_type, str) or not raw_op_type.strip():
+        raw_op_type = res.get('operation_type')
+    operation_type = (
+        redact_secret_text(raw_op_type.strip())
+        if isinstance(raw_op_type, str) and raw_op_type.strip()
+        else ''
+    )
+    rows_extracted = _as_optional_int(
+        summary_map.get('rows_extracted') if summary_map is not None else None
+    )
+    if rows_extracted is None:
+        rows_extracted = _as_optional_int(res.get('rows_extracted'))
+    bytes_processed = _as_optional_int(
+        summary_map.get('bytes_processed') if summary_map is not None else None
+    )
+    if bytes_processed is None:
+        bytes_processed = _as_optional_int(res.get('bytes_processed'))
+    file_size_mb = _as_optional_float(
+        summary_map.get('file_size_mb') if summary_map is not None else None
+    )
+    if file_size_mb is None:
+        file_size_mb = _as_optional_float(res.get('file_size_mb'))
+    payload: dict[str, Any] = {
         'schema_version': 1,
         'index': res.get('index'),
         'item_id': str(res.get('item_id') or ''),
@@ -922,6 +1002,15 @@ def _build_item_xcom_payload(
             else {}
         ),
     }
+    if operation_type:
+        payload['operation_type'] = operation_type
+    if rows_extracted is not None:
+        payload['rows_extracted'] = rows_extracted
+    if bytes_processed is not None:
+        payload['bytes_processed'] = bytes_processed
+    if file_size_mb is not None:
+        payload['file_size_mb'] = file_size_mb
+    return payload
 
 
 def _push_item_status_xcom(
@@ -1383,6 +1472,7 @@ def _run_worker_item(
             error=None,
             reason=None,
             exc=None,
+            schemas=_extract_child_schemas(item.op),
         )
     finally:
         with ops_lock:
@@ -1522,6 +1612,7 @@ class MultiTransferOperator(BaseOperator):
         _validate_shared_defaults(transfer_defaults, items)
         if max_workers > 1 and bool(transfer_defaults.get('deferrable')):
             raise ValueError(_DEFERRABLE_CONCURRENCY_MSG)
+        user_supplied_outlets = 'outlets' in op_kw
         super().__init__(**op_kw)
 
         self.transfers = [dict(item) for item in items]
@@ -1542,6 +1633,8 @@ class MultiTransferOperator(BaseOperator):
         self._active_cancel_event: threading.Event | None = None
         self._active_ops_lock: threading.RLock | None = None
         self._active_ops: dict[int, BaseOperator] | None = None
+        self._openlineage_schema_map: dict[str, dict[str, str]] = {}
+        self._item_outlets: dict[int, tuple[Asset, ...]] = {}
 
         resolved, inlets, outlets = self._prepare_items(items, transfer_defaults)
         self._resolved_items = resolved
@@ -1550,6 +1643,13 @@ class MultiTransferOperator(BaseOperator):
                 self.inlets = _dedup_assets(inlets)
             if not self.outlets:
                 self.outlets = _dedup_assets(outlets)
+        self.inlets = _strip_transient_assets(self.inlets)
+        self.outlets = _strip_transient_assets(self.outlets)
+        init_auto_outlets(
+            self,
+            tuple(a for a in (self.outlets or ()) if isinstance(a, Asset)),
+            user_supplied=user_supplied_outlets or not emit_asset,
+        )
 
     def _prepare_items(
         self,
@@ -1595,6 +1695,9 @@ class MultiTransferOperator(BaseOperator):
                 raise ValueError(_DEFERRABLE_CONCURRENCY_MSG)
             inlets.extend(op.inlets or ())
             outlets.extend(op.outlets or ())
+            self._item_outlets[idx] = tuple(_dedup_assets(op.outlets or ()))
+            if self.emit_asset:
+                self._openlineage_schema_map.update(_extract_child_schemas(op))
             resolved.append((direction, cfg, dest_label))
 
         return resolved, inlets, outlets
@@ -1706,6 +1809,12 @@ class MultiTransferOperator(BaseOperator):
 
     def get_openlineage_facets_on_start(self) -> object:
         """Return OpenLineage facets from operator inlets and outlets."""
+        if self._openlineage_schema_map:
+            return build_openlineage_facets(
+                self.inlets or [],
+                self.outlets or [],
+                schemas=self._openlineage_schema_map,
+            )
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
     def get_openlineage_facets_on_complete(
@@ -1713,6 +1822,12 @@ class MultiTransferOperator(BaseOperator):
     ) -> object:
         """Return OpenLineage facets on task completion."""
         _ = task_instance
+        if self._openlineage_schema_map:
+            return build_openlineage_facets(
+                self.inlets or [],
+                self.outlets or [],
+                schemas=self._openlineage_schema_map,
+            )
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
     def _prepare_runtime_items(self, context: Context) -> list[_PreparedItem]:
@@ -1745,6 +1860,7 @@ class MultiTransferOperator(BaseOperator):
             if isolated_temp and isinstance(op, BigQueryToPostgresOperator):
                 op._temp_path_isolated = True
             op.render_template_fields(context)
+            item_outlets = tuple(_dedup_assets(op.outlets or ()))
             if self.max_workers > 1:
                 render_hints = getattr(op, '_render_hints', None)
                 if isinstance(render_hints, dict):
@@ -1783,6 +1899,7 @@ class MultiTransferOperator(BaseOperator):
                     dry_run=effective_dry_run,
                     idempotent=_is_rendered_item_idempotent(direction, op),
                     isolated_temp=isolated_temp,
+                    outlets=item_outlets,
                 )
             )
         return prepared
@@ -2071,6 +2188,8 @@ class MultiTransferOperator(BaseOperator):
             )
             xcom_res = safe_res
         state.results_by_index[item.index] = res
+        if self.emit_asset and outcome.schemas:
+            self._openlineage_schema_map.update(outcome.schemas)
         self._publish_item_result_xcom(context, item, xcom_res, state=state)
         if outcome.status == 'skipped':
             self.log.info(
@@ -2120,7 +2239,7 @@ class MultiTransferOperator(BaseOperator):
                 if state.generations.get(item.index, 0) == 0:
                     state.store.delete(_item_phase_key(item.item_id))
                 return False
-            exec_result = item.op.execute(context)
+            exec_result = item.op.execute(_strip_outlet_events(context))
         except TaskDeferred as deferred_exc:
             self._defer_item(item, deferred_exc, state, plan_gen, item_count)
             raise
@@ -2161,6 +2280,7 @@ class MultiTransferOperator(BaseOperator):
                 None,
                 None,
                 None,
+                _extract_child_schemas(item.op),
             )
             self._record_item_outcome(item, outcome, state, context)
         finally:
@@ -2307,6 +2427,85 @@ class MultiTransferOperator(BaseOperator):
             context, to_run, state, first_error, cancel_event
         )
 
+    def _publish_batch_asset_events(
+        self,
+        context: Context,
+        results: Sequence[Mapping[str, Any]],
+        prepared: Sequence[_PreparedItem] | None = None,
+    ) -> None:
+        if not self.emit_asset:
+            return
+        prepared_by_idx = {item.index: item for item in (prepared or ())}
+        succeeded_uris: set[str] = set()
+        for r in results:
+            summary = (
+                r.get('summary') if isinstance(r.get('summary'), Mapping) else None
+            )
+            is_dry = bool(r.get('dry_run')) or bool(
+                summary is not None and summary.get('dry_run')
+            )
+            if r.get('status') != 'success' or is_dry:
+                continue
+            raw_idx = r.get('index')
+            if not isinstance(raw_idx, int) or isinstance(raw_idx, bool):
+                continue
+            item_outlets = _dedup_assets([
+                *self._item_outlets.get(raw_idx, ()),
+                *(
+                    prepared_by_idx[raw_idx].outlets
+                    if raw_idx in prepared_by_idx
+                    else ()
+                ),
+            ])
+            succeeded_uris.update(asset.uri for asset in item_outlets)
+            prefer_extracted = str(r.get('direction') or '') == 'postgres_to_gcs'
+            if summary is not None:
+                publish_write_metrics(
+                    self,
+                    context,
+                    summary=summary,
+                    target_assets=item_outlets,
+                    dry_run=False,
+                    metrics=WriteMetrics(
+                        operation=(
+                            None
+                            if summary.get('operation_type')
+                            else (str(r.get('direction') or '') or None)
+                        ),
+                        duration=(
+                            None
+                            if summary.get('duration_seconds') is not None
+                            else _as_optional_float(r.get('duration_seconds'))
+                        ),
+                        prefer_extracted_rows=prefer_extracted,
+                    ),
+                )
+            else:
+                publish_write_metrics(
+                    self,
+                    context,
+                    summary=r,
+                    target_assets=item_outlets,
+                    dry_run=False,
+                    metrics=WriteMetrics(
+                        operation=str(r.get('direction') or '') or None,
+                        prefer_extracted_rows=prefer_extracted,
+                    ),
+                )
+        if not succeeded_uris:
+            suppress_auto_outlets(self)
+            return
+        candidates: list[Asset] = []
+        for assets in self._item_outlets.values():
+            candidates.extend(assets)
+        for item in prepared or ():
+            candidates.extend(item.outlets)
+        unsucceeded_assets = _dedup_assets([
+            asset for asset in candidates if asset.uri not in succeeded_uris
+        ])
+        if unsucceeded_assets:
+            suppress_auto_outlets(self, unsucceeded_assets)
+
     def _finalize_run(
         self,
         context: Context,
@@ -2314,6 +2513,7 @@ class MultiTransferOperator(BaseOperator):
         plan_gen: int,
         item_count: int,
         started_at: float,
+        prepared: Sequence[_PreparedItem] | None = None,
     ) -> list[dict[str, Any]]:
         results = [
             state.results_by_index[idx] for idx in sorted(state.results_by_index)
@@ -2353,6 +2553,7 @@ class MultiTransferOperator(BaseOperator):
                 raise RuntimeError(
                     f'{len(failures)}/{len(results)} transfer(s) failed: {details}'
                 )
+        self._publish_batch_asset_events(context, results, prepared)
         return results
 
     def _finalize_failure(
@@ -2470,7 +2671,9 @@ class MultiTransferOperator(BaseOperator):
             self._publish_cancelled_items(context, all_items, state, reason)
             self._finalize_failure(state, plan_gen, item_count, started_at)
             raise fatal
-        return self._finalize_run(context, state, plan_gen, item_count, started_at)
+        return self._finalize_run(
+            context, state, plan_gen, item_count, started_at, prepared=prepared
+        )
 
     def execute(self, context: Context) -> list[dict[str, Any]]:
         """Execute all configured transfers and return per-item result summaries."""
@@ -2624,7 +2827,7 @@ class MultiTransferOperator(BaseOperator):
                 exec_result = _call_child_complete(
                     target_item.op,
                     child_method_name,
-                    context,
+                    _strip_outlet_events(context),
                     event,
                     child_kwargs,
                 )
@@ -2675,6 +2878,7 @@ class MultiTransferOperator(BaseOperator):
                     None,
                     None,
                     None,
+                    _extract_child_schemas(target_item.op),
                 )
                 self._record_item_outcome(target_item, outcome, state, context)
         finally:

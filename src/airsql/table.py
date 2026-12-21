@@ -31,15 +31,18 @@ def build_asset_uri(
     *,
     project: str | None = None,
 ) -> str:
-    """Build a unified AirSQL Asset URI for a database table."""
+    """Build a canonical AirSQL Asset URI: ``airsql://database/{conn_id}/{fq_table}``.
+
+    Normalizes ``project`` into ``fq_table`` when set and ``dialect != 'postgres'``.
+    """
     fq_table = table_name
-    if dialect == 'bigquery' and project:
+    if project and dialect != 'postgres':
         parts = table_name.split('.')
         if len(parts) == _BQ_THREE_PART:
             fq_table = f'{project}.{parts[1]}.{parts[2]}'
         elif len(parts) == _BQ_TWO_PART:
             fq_table = f'{project}.{table_name}'
-    return f'airsql://{dialect}/{conn_id}/{fq_table}'
+    return f'airsql://database/{conn_id}/{fq_table}'
 
 
 class Table(BaseModel):
@@ -203,8 +206,8 @@ class Table(BaseModel):
         self,
         dialect: Literal['postgres', 'bigquery'] | None = None,
     ) -> str:
-        """Build an Airflow Asset URI for this table."""
-        resolved = dialect or self.resolve_dialect() or 'database'
+        """Build an Airflow Asset URI for this table without I/O."""
+        resolved = dialect or self.db_type or 'database'
         return build_asset_uri(
             resolved, self.conn_id, self.table_name, project=self.project
         )

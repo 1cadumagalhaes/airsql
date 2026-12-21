@@ -18,6 +18,16 @@ Os operadores SQL, `SQLCheckOperator`, `DataFrameLoadOperator`, `DataFrameMergeO
 
 `DataFrameLoadOperator`, `DataFrameMergeOperator`, `BigQueryCopyTableOperator` e `BigQueryLoadRecordsOperator` também aceitam `job_timeout_ms`. Para detalhes de recuperação, identidade determinística, outlets e avaliação frente a `ResumableJobMixin` e `BigQueryInsertJobOperator(durable=...)`, consulte [Execução Deferrable no BigQuery e Recuperação Durável](../usage/query/index.md#execucao-deferrable-no-bigquery-e-recuperacao-duravel).
 
+## Outlets de Assets, Métricas de Escrita e OpenLineage
+
+Os operadores de escrita em tabela (`SQLToTableOperator`, `DataFrameToTableOperator`, `_SQLExportOperator`, `_SQLLoadOperator`) e os decorators `@sql.*` geram Airflow `Asset`s no formato canônico `airsql://database/<conn_id>/<fq_table>` sem consultar `BaseHook.get_connection()`:
+
+- **Métricas em `outlet_events`:** em escritas reais bem-sucedidas, o AirSQL publica métricas medidas (`operation`, `rows`, `duration`, `bytes`) em `outlet_events[asset].extra`, excluindo texto SQL, segredos e defaults não medidos (como contagem de linhas em operações DDL).
+- **Dry-run, zero linhas e execução deferrable:** `dry_run=True` suprime auto-outlets do AirSQL preservando `outlets` explícitos fornecidos por você; escritas reais com 0 linhas afetadas emitem o evento normalmente com `rows: 0`; e caminhos deferrable publicam métricas e restauram outlets uma única vez em `execute_complete()` no sucesso final.
+- **OpenLineage sob demanda:** `get_openlineage_facets_on_start()` e `get_openlineage_facets_on_complete()` importam `airsql[openlineage]` de forma *lazy* para emitir `Dataset` e `SchemaDatasetFacet` (a partir de `Table.schema_fields` ou dtypes de DataFrame), filtrando incondicionalmente URIs transitórias de staging (`_airsql_xstg_*`, `_airsql_xjoin_*`).
+
+Para a semântica completa de URIs, migração de formatos legados e regras de supressão, consulte [Conceitos Fundamentais](../core-concepts.md).
+
 ## BaseSQLOperator
 
 ::: airsql.operators.BaseSQLOperator

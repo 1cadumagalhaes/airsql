@@ -188,7 +188,7 @@ class TestGCSToPostgresContracts:
             'path/users.parquet',
         )
         assert (on_start.outputs[0].namespace, on_start.outputs[0].name) == (
-            'airsql://postgres/postgres_conn',
+            'airsql://database/postgres_conn',
             'public.users',
         )
 

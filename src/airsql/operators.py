@@ -18,8 +18,19 @@ from airflow.sdk.bases.hook import BaseHook
 from airflow.sdk.definitions._internal.types import SET_DURING_EXECUTION
 
 from airsql import _file_io, modes
+from airsql._assets import (
+    WriteMetrics,
+    init_auto_outlets,
+    publish_write_metrics,
+    resolve_target_assets,
+    suppress_auto_outlets,
+)
 from airsql._extras import require_module
-from airsql._lineage import build_openlineage_facets
+from airsql._lineage import (
+    build_openlineage_facets,
+    extract_table_schemas,
+    is_transient_staging_uri,
+)
 from airsql._recovery import (
     TaskStateCheckpointStore,
     build_bigquery_job_trigger,
@@ -1164,10 +1175,33 @@ def collect_inlet_assets(
     assets: list[Asset] = []
     for tbl in tables:
         asset = tbl.as_asset()
+        if is_transient_staging_uri(asset.uri):
+            continue
         if asset.uri not in seen:
             seen.add(asset.uri)
             assets.append(asset)
     return assets
+
+
+def _build_operator_openlineage(
+    inlets: Sequence[Asset] | None,
+    outlets: Sequence[Asset] | None,
+    *tables: object,
+    extra_schemas: Mapping[str, Mapping[str, str]] | None = None,
+) -> object:
+    """Build OpenLineage facets with extracted table and optional extra schemas."""
+    schemas = extract_table_schemas(*tables)
+    if extra_schemas:
+        for uri, col_map in extra_schemas.items():
+            if col_map and uri not in schemas:
+                schemas[uri] = dict(col_map)
+    resolved_inlets = inlets or []
+    resolved_outlets = outlets or []
+    if schemas:
+        return build_openlineage_facets(
+            resolved_inlets, resolved_outlets, schemas=schemas
+        )
+    return build_openlineage_facets(resolved_inlets, resolved_outlets)
 
 
 def validate_named_sources(
@@ -1223,6 +1257,26 @@ def _check_conn_dialect(
     if ct in _PG_CONN_TYPES:
         return 'postgres'
     return None
+
+
+def _resolve_table_auto_outlets(
+    op_kw: dict[str, Any],
+    output_table: Table | None,
+    airsql_auto_outlets: Sequence[Asset] | None,
+) -> tuple[list[Asset], bool]:
+    user_supplied = (
+        ('outlets' in op_kw)
+        if airsql_auto_outlets is None
+        else (len(airsql_auto_outlets) == 0)
+    )
+    if output_table is not None and 'outlets' not in op_kw:
+        auto_list = [output_table.as_asset()]
+        op_kw['outlets'] = list(auto_list)
+    elif airsql_auto_outlets is not None:
+        auto_list = list(airsql_auto_outlets)
+    else:
+        auto_list = []
+    return auto_list, user_supplied
 
 
 def _merge_attrs(
@@ -1456,7 +1510,14 @@ class BaseSQLOperator(BaseOperator):
 
     def get_openlineage_facets_on_start(self) -> object:
         """Return OpenLineage facets from operator inlets and outlets."""
-        return build_openlineage_facets(self.inlets or [], self.outlets or [])
+        return _build_operator_openlineage(
+            self.inlets,
+            self.outlets,
+            getattr(self, 'output_table', None),
+            getattr(self, 'ddl_output_table', None),
+            self.source_table,
+            tuple(self.sources.values()),
+        )
 
     def _cleanup_active_cross_engine_staging(self) -> tuple[str, ...]:
         registry = self._active_staging_registry
@@ -1487,7 +1548,14 @@ class BaseSQLOperator(BaseOperator):
     ) -> object:
         """Return OpenLineage facets on task completion."""
         _ = task_instance
-        return build_openlineage_facets(self.inlets or [], self.outlets or [])
+        return _build_operator_openlineage(
+            self.inlets,
+            self.outlets,
+            getattr(self, 'output_table', None),
+            getattr(self, 'ddl_output_table', None),
+            self.source_table,
+            tuple(self.sources.values()),
+        )
 
 
 _KNOWN_DIALECT_ENGINES: dict[str, EngineKind] = {
@@ -1683,6 +1751,7 @@ class SQLToTableOperator(BaseSQLOperator):
         schema_contract: 'SchemaContract | None' = None,
         estimated_rows: int | None = None,
         estimated_bytes: int | None = None,
+        _airsql_auto_outlets: Sequence[Asset] | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         _validate_batch_size(batch_size)
@@ -1696,8 +1765,9 @@ class SQLToTableOperator(BaseSQLOperator):
             operation, def_output = 'ddl', ddl_output_table or output_table
         else:
             operation, def_output = 'write', output_table
-        if def_output is not None and 'outlets' not in kwargs:
-            kwargs['outlets'] = [def_output.as_asset()]
+        auto_list, user_supplied = _resolve_table_auto_outlets(
+            kwargs, def_output, _airsql_auto_outlets
+        )
         if (
             is_ddl
             and ddl_output_table is not None
@@ -1714,6 +1784,7 @@ class SQLToTableOperator(BaseSQLOperator):
             planner_policy=planner_policy,
             **kwargs,
         )
+        init_auto_outlets(self, auto_list, user_supplied=user_supplied)
         stored_output = (
             None if is_ddl and ddl_output_table is not None else output_table
         )
@@ -1736,6 +1807,33 @@ class SQLToTableOperator(BaseSQLOperator):
             output=def_output,
             write_mode=self.mode,
             timestamp_column=timestamp_column,
+        )
+
+    def _target_assets(self) -> list[Asset]:
+        target = self.output_table or self.ddl_output_table
+        runtime = [target.as_asset()] if target is not None else []
+        return list(resolve_target_assets(self, runtime))
+
+    def _publish_outcome(
+        self,
+        context: Mapping[str, Any] | None,
+        summary: modes.OperationSummary,
+        *,
+        dry: bool = False,
+    ) -> None:
+        self.last_summary = summary
+        if dry or summary.dry_run:
+            suppress_auto_outlets(self, self._target_assets() or None)
+            return
+        rows_measured = not (
+            isinstance(self.mode, modes.ExecuteDDL) and summary.rows_loaded == 0
+        )
+        publish_write_metrics(
+            self,
+            context,
+            summary=summary,
+            target_assets=self._target_assets(),
+            metrics=WriteMetrics(rows_measured=rows_measured),
         )
 
     def render_template_fields(
@@ -1887,6 +1985,7 @@ class SQLToTableOperator(BaseSQLOperator):
         summary = _finalize_sql_outcome(
             src, handle, context=context, durable=self.durable, job=job
         )
+        self._publish_outcome(context, summary)
         self.log.info(summary.to_log_summary())
         return 'ddl'
 
@@ -1961,6 +2060,7 @@ class SQLToTableOperator(BaseSQLOperator):
             summary = _finalize_sql_outcome(
                 src, handle, context=context, durable=self.durable, job=job
             )
+            self._publish_outcome(context, summary)
             self.log.info(summary.to_log_summary())
             return str(dst)
         except _DEFERRED_CLS:
@@ -1988,6 +2088,7 @@ class SQLToTableOperator(BaseSQLOperator):
             )
         else:
             summary = src.execute_ddl(self.sql, dry_run=dry, params=self.query_params)
+        self._publish_outcome(context, summary, dry=dry)
         self.log.info(summary.to_log_summary())
         return 'ddl'
 
@@ -2400,7 +2501,7 @@ class SQLToTableOperator(BaseSQLOperator):
                         on_table_created=on_created,
                         **exec_kw,
                     )
-                self.last_summary = s
+                self._publish_outcome(context, s, dry=dry)
             else:
                 s = self._run_cross_conn_write(
                     src,
@@ -2416,7 +2517,7 @@ class SQLToTableOperator(BaseSQLOperator):
                     existed_before=existed_before,
                     on_created=on_created,
                 )
-                self.last_summary = s
+                self._publish_outcome(context, s, dry=dry)
                 if dry:
                     return str(dst)
             self.log.info(s.to_log_summary())
@@ -2501,7 +2602,7 @@ class SQLToTableOperator(BaseSQLOperator):
             self._active_staging_registry = None
         self.last_execution_plan = result.plan
         self.last_execution_result = result
-        self.last_summary = result.summary
+        self._publish_outcome(context, result.summary, dry=self.is_dry_run)
         self.log.info(result.summary.to_log_summary())
         return str(dst)
 
@@ -2589,6 +2690,7 @@ class SQLToTableOperator(BaseSQLOperator):
                 durable=self.durable,
                 timeout=timeout_s,
             )
+            self._publish_outcome(context, summary)
             self.log.info(summary.to_log_summary())
             default_ret = 'ddl' if self.output_table is None else str(self.output_table)
             return str(state.get('return_value') or default_ret)
@@ -2850,12 +2952,17 @@ class DataFrameToTableOperator(BaseOperator):
         poll_interval: float = 4.0,
         cancel_on_kill: bool = True,
         job_timeout_ms: int | None = None,
+        _airsql_auto_outlets: Sequence[Asset] | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         if dataframe is None and dataframe_callable is None:
             raise ValueError('Either dataframe or dataframe_callable must be provided.')
         op_kw, extra = split_operator_kwargs(kwargs)
+        auto_list, user_supplied = _resolve_table_auto_outlets(
+            op_kw, output_table, _airsql_auto_outlets
+        )
         super().__init__(**op_kw)
+        init_auto_outlets(self, auto_list, user_supplied=user_supplied)
         self.dataframe, self.output_table = dataframe, output_table
         self.dataframe_callable = dataframe_callable
         self.op_args: tuple[Any, ...] = tuple(op_args) if op_args is not None else ()
@@ -2870,7 +2977,26 @@ class DataFrameToTableOperator(BaseOperator):
         self.cancel_on_kill = cancel_on_kill
         self.job_timeout_ms = job_timeout_ms
         self._active_bq_job: tuple[str, str | None, str | None] | None = None
+        self._last_df_schema: dict[str, str] = {}
+        self.last_summary: modes.OperationSummary | None = None
         self.dynamic_params = _attach_dyn(self, extra, dynamic_params)
+
+    def _publish_outcome(
+        self,
+        context: Mapping[str, Any] | None,
+        summary: modes.OperationSummary,
+        *,
+        dry: bool = False,
+    ) -> None:
+        self.last_summary = summary
+        target_assets = resolve_target_assets(self, [self.output_table.as_asset()])
+        publish_write_metrics(
+            self,
+            context,
+            summary=summary,
+            target_assets=target_assets,
+            dry_run=dry or summary.dry_run,
+        )
 
     def _resolve_df_backend(self) -> Backend:
         if self.job_timeout_ms is not None:
@@ -2924,6 +3050,10 @@ class DataFrameToTableOperator(BaseOperator):
             raise TypeError(
                 f'{label} must return a pandas DataFrame or provide dataframe='
             )
+        self._last_df_schema = {
+            str(col): str(dtype)
+            for col, dtype in zip(df.columns, df.dtypes, strict=False)
+        }
         return df
 
     def _run_df_stage_dml(
@@ -2988,6 +3118,7 @@ class DataFrameToTableOperator(BaseOperator):
             durable=self.durable,
             job=dml_job,
         )
+        self._publish_outcome(context, summary)
         self.log.info(summary.to_log_summary())
         return return_value
 
@@ -3058,6 +3189,7 @@ class DataFrameToTableOperator(BaseOperator):
         summary = _finalize_load_outcome(
             bk, handle, context=context, durable=self.durable, job=job
         )
+        self._publish_outcome(context, summary)
         self.log.info(summary.to_log_summary())
         return str(out)
 
@@ -3256,6 +3388,7 @@ class DataFrameToTableOperator(BaseOperator):
                     timestamp_column=ts,
                     on_table_created=on_created,
                 )
+            self._publish_outcome(context, s, dry=dry)
             self.log.info(s.to_log_summary())
             return str(out)
         finally:
@@ -3376,6 +3509,7 @@ class DataFrameToTableOperator(BaseOperator):
                     bk, handle, context=context, durable=self.durable, timeout=timeout_s
                 )
             )
+            self._publish_outcome(context, summary)
             self.log.info(summary.to_log_summary())
             return str(state.get('return_value') or self.output_table)
         except _DEFERRED_CLS:
@@ -3409,6 +3543,35 @@ class DataFrameToTableOperator(BaseOperator):
                 _cleanup_deferred_temp(
                     self.log, bk, self.output_table.conn_id, handle, state
                 )
+
+    def get_openlineage_facets_on_start(self) -> object:
+        """Return OpenLineage facets from operator inlets and outlets."""
+        return _build_operator_openlineage(
+            self.inlets,
+            self.outlets,
+            self.output_table,
+            extra_schemas=(
+                {self.output_table.get_asset_uri(): self._last_df_schema}
+                if self._last_df_schema
+                else None
+            ),
+        )
+
+    def get_openlineage_facets_on_complete(
+        self, task_instance: object = None
+    ) -> object:
+        """Return OpenLineage facets on task completion."""
+        _ = task_instance
+        return _build_operator_openlineage(
+            self.inlets,
+            self.outlets,
+            self.output_table,
+            extra_schemas=(
+                {self.output_table.get_asset_uri(): self._last_df_schema}
+                if self._last_df_schema
+                else None
+            ),
+        )
 
 
 class SQLCheckOperator(BaseSQLCheckOperator):
@@ -3849,14 +4012,24 @@ class SQLCheckOperator(BaseSQLCheckOperator):
 
     def get_openlineage_facets_on_start(self) -> object:
         """Return OpenLineage facets from operator inlets and outlets."""
-        return build_openlineage_facets(self.inlets or [], self.outlets or [])
+        return _build_operator_openlineage(
+            self.inlets,
+            self.outlets,
+            self.source_table,
+            tuple(self.sources.values()),
+        )
 
     def get_openlineage_facets_on_complete(
         self, task_instance: object = None
     ) -> object:
         """Return OpenLineage facets on task completion."""
         _ = task_instance
-        return build_openlineage_facets(self.inlets or [], self.outlets or [])
+        return _build_operator_openlineage(
+            self.inlets,
+            self.outlets,
+            self.source_table,
+            tuple(self.sources.values()),
+        )
 
 
 class _FixedSQLModeOperator(SQLToTableOperator):
@@ -4209,10 +4382,12 @@ class _SQLExportOperator(BaseSQLOperator):
                 dry_run=dry_run_flag,
             )
         )
-        if 'outlets' not in kwargs:
-            outlets = _storage_asset_list(stored_path)
-            if outlets:
-                kwargs['outlets'] = outlets
+        user_supplied = 'outlets' in kwargs
+        auto_outlets: list[Asset] = []
+        if not user_supplied:
+            auto_outlets = _storage_asset_list(stored_path)
+            if auto_outlets:
+                kwargs['outlets'] = list(auto_outlets)
         super().__init__(
             sql=sql,
             source_conn=eff_source_conn,
@@ -4221,6 +4396,7 @@ class _SQLExportOperator(BaseSQLOperator):
             dynamic_params=dynamic_params,
             **kwargs,
         )
+        init_auto_outlets(self, auto_outlets, user_supplied=user_supplied)
         self.path: ObjectStoragePath | str = stored_path
         self.storage_conn_id = storage_conn_id
         self.batch_size = batch_size
@@ -4268,6 +4444,14 @@ class _SQLExportOperator(BaseSQLOperator):
             log=self.log,
         )
         self.last_summary = result.summary
+        publish_write_metrics(
+            self,
+            context,
+            summary=result.summary,
+            target_assets=resolve_target_assets(self, _storage_asset_list(self.path)),
+            dry_run=self.is_dry_run,
+            metrics=WriteMetrics(prefer_extracted_rows=True),
+        )
         self.log.info(result.summary.to_log_summary())
         return result.ref
 
@@ -4302,6 +4486,7 @@ class _SQLLoadOperator(BaseOperator):
         op_args: Sequence[Any] | None = None,
         op_kwargs: Mapping[str, Any] | None = None,
         _sql_provider: SQLProvider | None = None,
+        _airsql_auto_outlets: Sequence[Asset] | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         if not isinstance(output_table, Table):
@@ -4340,7 +4525,9 @@ class _SQLLoadOperator(BaseOperator):
             )
         dry_leg = bool(kwargs.pop('dry_run', False))
         op_kw, extra = split_operator_kwargs(kwargs)
-        op_kw.setdefault('outlets', [output_table.as_asset()])
+        auto_list, user_supplied = _resolve_table_auto_outlets(
+            op_kw, output_table, _airsql_auto_outlets
+        )
         if 'inlets' not in op_kw and stored_path is not None:
             inlet_source = (
                 cast('Mapping[str, Any]', stored_path).get('path')
@@ -4351,6 +4538,7 @@ class _SQLLoadOperator(BaseOperator):
             if inlets:
                 op_kw['inlets'] = inlets
         super().__init__(**op_kw)
+        init_auto_outlets(self, auto_list, user_supplied=user_supplied)
         self.output_table = output_table
         self.path = stored_path
         self.if_exists = if_exists
@@ -4406,14 +4594,22 @@ class _SQLLoadOperator(BaseOperator):
 
     def get_openlineage_facets_on_start(self) -> object:
         """Return OpenLineage facets from operator inlets and outlets."""
-        return build_openlineage_facets(self.inlets or [], self.outlets or [])
+        return _build_operator_openlineage(
+            self.inlets,
+            self.outlets,
+            self.output_table,
+        )
 
     def get_openlineage_facets_on_complete(
         self, task_instance: object = None
     ) -> object:
         """Return OpenLineage facets on task completion."""
         _ = task_instance
-        return build_openlineage_facets(self.inlets or [], self.outlets or [])
+        return _build_operator_openlineage(
+            self.inlets,
+            self.outlets,
+            self.output_table,
+        )
 
     def _resolve_target_backend(self) -> Backend:
         eff_loc = self.location or self.output_table.location
@@ -4475,7 +4671,9 @@ class _SQLLoadOperator(BaseOperator):
         self.op_kwargs = dict(_resolve_inputs(self.op_kwargs, context, input_render_fn))
         self._render_load_fields(context, jinja_env)
 
-    def _execute_resolved_load(self, resolved_source: object) -> str:
+    def _execute_resolved_load(
+        self, resolved_source: object, context: 'Context | None' = None
+    ) -> str:
         if resolved_source is None:
             raise ValueError(
                 'Provide path=... on @sql.load or return a path reference from '
@@ -4500,6 +4698,13 @@ class _SQLLoadOperator(BaseOperator):
             log=self.log,
         )
         self.last_summary = result.summary
+        publish_write_metrics(
+            self,
+            context,
+            summary=result.summary,
+            target_assets=resolve_target_assets(self, [self.output_table.as_asset()]),
+            dry_run=self.is_dry_run,
+        )
         self.log.info(result.summary.to_log_summary())
         return str(self.output_table)
 
@@ -4508,4 +4713,4 @@ class _SQLLoadOperator(BaseOperator):
         resolved_source = (
             _resolve_xcom(self.path, context) if self.path is not None else None
         )
-        return self._execute_resolved_load(resolved_source)
+        return self._execute_resolved_load(resolved_source, context)

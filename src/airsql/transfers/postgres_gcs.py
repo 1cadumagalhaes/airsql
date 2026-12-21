@@ -8,7 +8,14 @@ from typing import TYPE_CHECKING, Any
 from airflow.sdk import Asset, BaseOperator, ObjectStoragePath
 
 from airsql import modes
-from airsql._lineage import build_openlineage_facets
+from airsql._assets import (
+    WriteMetrics,
+    init_auto_outlets,
+    publish_write_metrics,
+    resolve_target_assets,
+    suppress_auto_outlets,
+)
+from airsql._lineage import build_openlineage_facets, is_transient_staging_uri
 from airsql.enums import PostgresExportFormat
 from airsql.storage import (
     build_write_adapter,
@@ -21,7 +28,7 @@ from airsql.storage import (
 from airsql.transfers import _common as cmn
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Collection, Iterable, Mapping, Sequence
 
     from airflow.sdk import Context
 
@@ -50,6 +57,31 @@ def _raw_uri_text(value: StoragePathLike) -> str:
 
 def _keep_raw_path(value: StoragePathLike) -> ObjectStoragePath | str:
     return str(value) if isinstance(value, Path) else value
+
+
+def _is_transient_asset(asset: object) -> bool:
+    uri = getattr(asset, 'uri', None)
+    return isinstance(uri, str) and is_transient_staging_uri(uri)
+
+
+def _strip_transient_assets(assets: Iterable[Any] | None) -> list[Any]:
+    return [asset for asset in (assets or ()) if not _is_transient_asset(asset)]
+
+
+def _filter_asset(asset: Asset) -> list[Asset]:
+    return [] if is_transient_staging_uri(asset.uri) else [asset]
+
+
+def _default_outlets(op: PostgresToGCSOperator) -> list[Asset]:
+    if op.destination_path is not None:
+        if (
+            isinstance(op.destination_path, ObjectStoragePath)
+            or '://' in op.destination_path
+        ):
+            parsed_dest, _ = parse_storage_path(op.destination_path)
+            return _filter_asset(Asset(uri=to_asset_uri(parsed_dest)))
+        return []
+    return _filter_asset(cmn.gcs_asset(op.bucket_name, op.object_name))
 
 
 def export_postgres_to_gcs(
@@ -105,6 +137,7 @@ class PostgresToGCSOperator(BaseOperator):
         storage_conn_id: str | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
+        user_supplied_outlets = 'outlets' in kwargs
         super().__init__(**kwargs)
         if destination_path is not None and any(
             v is not None for v in (bucket_name, bucket, object_name, filename)
@@ -143,25 +176,42 @@ class PostgresToGCSOperator(BaseOperator):
         if emit_asset:
             if not self.inlets:
                 self.inlets = (
-                    [cmn.table_asset('postgres', postgres_conn_id, source_table)]
+                    _filter_asset(
+                        cmn.table_asset('postgres', postgres_conn_id, source_table)
+                    )
                     if source_table
                     else []
                 )
             if not self.outlets:
-                if self.destination_path is not None:
-                    if (
-                        isinstance(self.destination_path, ObjectStoragePath)
-                        or '://' in self.destination_path
-                    ):
-                        parsed_dest, _ = parse_storage_path(self.destination_path)
-                        self.outlets = [Asset(uri=to_asset_uri(parsed_dest))]
-                    else:
-                        self.outlets = []
-                else:
-                    self.outlets = [cmn.gcs_asset(self.bucket_name, self.object_name)]
+                self.outlets = _default_outlets(self)
+        self.inlets = _strip_transient_assets(self.inlets)
+        self.outlets = _strip_transient_assets(self.outlets)
+        init_auto_outlets(
+            self,
+            [o for o in (self.outlets or ()) if isinstance(o, Asset)],
+            user_supplied=user_supplied_outlets or not emit_asset,
+        )
+
+    def _openlineage_schemas(self) -> dict[str, dict[str, str]]:
+        if not self.schema_overrides:
+            return {}
+        col_map = dict(self.schema_overrides)
+        schemas: dict[str, dict[str, str]] = {}
+        for asset in self.outlets or []:
+            if not is_transient_staging_uri(asset.uri):
+                schemas[asset.uri] = dict(col_map)
+        for asset in self.inlets or []:
+            if not is_transient_staging_uri(asset.uri) and asset.uri not in schemas:
+                schemas[asset.uri] = dict(col_map)
+        return schemas
 
     def get_openlineage_facets_on_start(self) -> object:
         """Return OpenLineage facets from operator inlets and outlets."""
+        schemas = self._openlineage_schemas()
+        if schemas:
+            return build_openlineage_facets(
+                self.inlets or [], self.outlets or [], schemas=schemas
+            )
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
     def get_openlineage_facets_on_complete(
@@ -169,6 +219,11 @@ class PostgresToGCSOperator(BaseOperator):
     ) -> object:
         """Return OpenLineage facets on task completion."""
         _ = task_instance
+        schemas = self._openlineage_schemas()
+        if schemas:
+            return build_openlineage_facets(
+                self.inlets or [], self.outlets or [], schemas=schemas
+            )
         return build_openlineage_facets(self.inlets or [], self.outlets or [])
 
     def _validate(self) -> None:
@@ -227,9 +282,22 @@ class PostgresToGCSOperator(BaseOperator):
                 return None
         return eff_gcp_conn
 
+    def _publish_export_metrics(
+        self, context: Mapping[str, Any] | None, dest_uri: str
+    ) -> None:
+        target_assets = resolve_target_assets(self, [Asset(uri=dest_uri)])
+        publish_write_metrics(
+            self,
+            context,
+            summary=self.last_summary,
+            target_assets=target_assets,
+            metrics=WriteMetrics(prefer_extracted_rows=True),
+        )
+
     def _execute_destination_path(
         self,
         destination_path: ObjectStoragePath | str,
+        context: Context | None = None,
     ) -> str:
         dest_parsed, dest_conn = parse_storage_path(destination_path)
         sch_parsed, sch_conn = (
@@ -238,6 +306,7 @@ class PostgresToGCSOperator(BaseOperator):
             else (None, None)
         )
         if self._dry_run:
+            suppress_auto_outlets(self)
             self.last_uploaded_objects = {}
             u = to_asset_uri(dest_parsed)
             self.log.info('[DRY RUN] Export PG -> %s', u)
@@ -273,6 +342,7 @@ class PostgresToGCSOperator(BaseOperator):
             self.actual_export_format = res.export_format
             self.last_summary = res.summary
             self.last_uploaded_objects = dict(res.uploaded_objects)
+            self._publish_export_metrics(context, res.gcs_uri)
             return res.gcs_uri
 
         dest_resolved, _ = resolve_filesystem(
@@ -315,15 +385,17 @@ class PostgresToGCSOperator(BaseOperator):
         self.actual_export_format = res.export_format
         self.last_summary = res.summary
         self.last_uploaded_objects = adapter.map_receipts_to_uris(res.uploaded_objects)
-        return adapter.uri_for_key(res.object_name)
+        dest_uri = adapter.uri_for_key(res.object_name)
+        self._publish_export_metrics(context, dest_uri)
+        return dest_uri
 
     def execute(self, context: Context) -> str:
         """Execute PostgreSQL-to-GCS export or return immediately in dry-run mode."""
-        _ = context
         if self.destination_path is not None:
-            return self._execute_destination_path(self.destination_path)
+            return self._execute_destination_path(self.destination_path, context)
         bkt, obj, st = self.bucket_name, self.object_name, self.source_table
         if self._dry_run:
+            suppress_auto_outlets(self)
             self.last_uploaded_objects = {}
             u = f'gs://{bkt}/{obj}'
             self.log.info('[DRY RUN] Export PG -> %s', u)
@@ -354,4 +426,5 @@ class PostgresToGCSOperator(BaseOperator):
         self.object_name = self.filename = res.object_name
         self.actual_export_format, self.last_summary = res.export_format, res.summary
         self.last_uploaded_objects = dict(res.uploaded_objects)
+        self._publish_export_metrics(context, res.gcs_uri)
         return res.gcs_uri

@@ -85,9 +85,9 @@ class TestPostgresToBigQueryContracts:
             destination_project_dataset_table='proj.ds.dst',
             gcs_bucket='staging-bkt',
         )
-        assert op.inlets == [Asset(uri='airsql://postgres/postgres_conn/public.src')]
+        assert op.inlets == [Asset(uri='airsql://database/postgres_conn/public.src')]
         assert op.outlets == [
-            Asset(uri='airsql://bigquery/google_cloud_default/proj.ds.dst')
+            Asset(uri='airsql://database/google_cloud_default/proj.ds.dst')
         ]
         assert op.get_openlineage_facets_on_start() is None
         assert op.get_openlineage_facets_on_complete() is None
@@ -101,7 +101,7 @@ class TestPostgresToBigQueryContracts:
         )
         assert sql_op.inlets == []
         assert sql_op.outlets == [
-            Asset(uri='airsql://bigquery/google_cloud_default/proj.ds.dst')
+            Asset(uri='airsql://database/google_cloud_default/proj.ds.dst')
         ]
 
         disabled = PostgresToBigQueryOperator(
@@ -149,11 +149,11 @@ class TestPostgresToBigQueryContracts:
         lineage = cast('FakeOperatorLineage', op.get_openlineage_facets_on_start())
         assert isinstance(lineage, FakeOperatorLineage)
         assert (lineage.inputs[0].namespace, lineage.inputs[0].name) == (
-            'airsql://postgres/postgres_conn',
+            'airsql://database/postgres_conn',
             'public.src',
         )
         assert (lineage.outputs[0].namespace, lineage.outputs[0].name) == (
-            'airsql://bigquery/google_cloud_default',
+            'airsql://database/google_cloud_default',
             'proj.ds.dst',
         )
 
