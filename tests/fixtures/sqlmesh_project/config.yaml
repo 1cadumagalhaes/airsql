@@ -1,0 +1,13 @@
+gateways:
+  postgres_analytics:
+    connection:
+      type: postgres
+      host: localhost
+      port: 5432
+      database: analytics
+      # Placeholder connection settings; supply credentials via environment variables in production.
+
+model_defaults:
+  dialect: postgres
+
+default_gateway: postgres_analytics

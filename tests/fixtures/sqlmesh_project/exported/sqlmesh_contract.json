@@ -1,0 +1,157 @@
+{
+  "contract_version": "airsql_sqlmesh_contract_v1",
+  "artifact_id": "commerce-sqlmesh-2026-01-15-rev1",
+  "generated_at": "2026-01-15T00:00:00Z",
+  "expires_at": null,
+  "max_age_seconds": null,
+  "bundle_name": "sqlmesh_analytics",
+  "bundle_version": "2026.01.15-rev1",
+  "source_metadata": {
+    "project_name": "commerce_sqlmesh",
+    "sqlmesh_version": "0.237.0",
+    "sqlglot_version": "30.8.0",
+    "git_sha": "81afb74",
+    "migrated_from_dbt": true,
+    "dbt_project_name": "commerce_dbt"
+  },
+  "environment": {
+    "name": "prod",
+    "gateway": "postgres_analytics",
+    "dialect": "postgres",
+    "default_catalog": null,
+    "default_schema": "analytics",
+    "airflow_conn_id": null
+  },
+  "ownership": {
+    "scheduling": "airsql",
+    "snapshots": "none",
+    "backfills": "airsql",
+    "physical_naming": "explicit_physical",
+    "publication": "airsql_owned",
+    "allow_sqlmesh_state_mutation": false
+  },
+  "relations": [
+    {
+      "name": "raw.orders",
+      "physical_name": "raw.orders",
+      "ownership": "external_source",
+      "access": "read_only",
+      "gateway": "postgres_analytics",
+      "dialect": "postgres",
+      "project": null,
+      "location": null,
+      "snapshot_version": null,
+      "managed_by_environment": null
+    },
+    {
+      "name": "sqlmesh_managed.customer_segments",
+      "physical_name": "analytics.customer_segments",
+      "ownership": "sqlmesh_managed",
+      "access": "read_only",
+      "gateway": "postgres_analytics",
+      "dialect": "postgres",
+      "project": null,
+      "location": null,
+      "snapshot_version": "snap_customer_segments_v3",
+      "managed_by_environment": "prod"
+    }
+  ],
+  "models": [
+    {
+      "name": "analytics.stg_orders",
+      "physical_name": "analytics.stg_orders",
+      "kind": "FULL",
+      "language": "sql",
+      "ownership": "airsql_owned",
+      "task_id": null,
+      "gateway": "postgres_analytics",
+      "dialect": "postgres",
+      "project": null,
+      "location": null,
+      "rendered_sql": null,
+      "rendered_sql_path": "rendered/analytics__stg_orders.sql",
+      "rendered_sql_sha256": "bc38cdbc5e22cfcf0aab47ee67118c45cea14f4b737c320daf4f46de45d39b46",
+      "depends_on": [],
+      "sources": [
+        "raw.orders"
+      ],
+      "interval": {
+        "unit": "day",
+        "cron": "@daily",
+        "start_date": "2026-01-01",
+        "end_date": null,
+        "boundary_mode": "half_open",
+        "sql_interval_params": [
+          "start_ts",
+          "end_ts"
+        ]
+      },
+      "audits": [],
+      "macros": [],
+      "pre_statements": [],
+      "post_statements": [],
+      "python_env_keys": [],
+      "description": "Paid orders filtered to the active daily half-open interval.",
+      "columns": {
+        "order_id": "integer",
+        "customer_id": "integer",
+        "order_date": "text",
+        "created_at": "text",
+        "amount_cents": "integer"
+      }
+    },
+    {
+      "name": "analytics.daily_customer_revenue",
+      "physical_name": "analytics.daily_customer_revenue",
+      "kind": "FULL",
+      "language": "sql",
+      "ownership": "airsql_owned",
+      "task_id": null,
+      "gateway": "postgres_analytics",
+      "dialect": "postgres",
+      "project": null,
+      "location": null,
+      "rendered_sql": null,
+      "rendered_sql_path": "rendered/analytics__daily_customer_revenue.sql",
+      "rendered_sql_sha256": "98d6bdb86e82e5b5eacdd8dd028936167d8cd7b42bbea68c14b240d7a86252ac",
+      "depends_on": [
+        "analytics.stg_orders"
+      ],
+      "sources": [
+        "sqlmesh_managed.customer_segments"
+      ],
+      "interval": {
+        "unit": "day",
+        "cron": "@daily",
+        "start_date": "2026-01-01",
+        "end_date": null,
+        "boundary_mode": "half_open",
+        "sql_interval_params": [
+          "start_ds",
+          "end_ds_inclusive"
+        ]
+      },
+      "audits": [],
+      "macros": [],
+      "pre_statements": [],
+      "post_statements": [],
+      "python_env_keys": [],
+      "description": "Daily paid order counts and revenue by read-only SQLMesh-managed customer segment.",
+      "columns": {
+        "metric_date": "text",
+        "interval_end_date": "text",
+        "segment": "text",
+        "order_count": "integer",
+        "gross_revenue_cents": "integer"
+      }
+    }
+  ],
+  "artifacts": {
+    "rendered/analytics__stg_orders.sql": {
+      "sha256": "bc38cdbc5e22cfcf0aab47ee67118c45cea14f4b737c320daf4f46de45d39b46"
+    },
+    "rendered/analytics__daily_customer_revenue.sql": {
+      "sha256": "98d6bdb86e82e5b5eacdd8dd028936167d8cd7b42bbea68c14b240d7a86252ac"
+    }
+  }
+}
