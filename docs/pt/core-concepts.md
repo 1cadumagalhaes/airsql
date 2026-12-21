@@ -325,6 +325,150 @@ Texto SQL, credenciais e segredos (redigidos) nunca são gravados em `extra`. Va
 
 O suporte a OpenLineage é estritamente opcional e importado sob demanda (*lazy*): o pacote `openlineage` nunca é importado durante o parsing da DAG. Quando `airsql[openlineage]` está instalado, os operadores SQL, de DataFrame e de transferência emitem `Dataset` e `SchemaDatasetFacet` com base nos esquemas disponíveis, filtrando incondicionalmente URIs transitórias de staging (`_airsql_xstg_*` e `_airsql_xjoin_*`).
 
+### Chaves Lógicas de Partição em Assets
+
+Os 13 decorators de escrita `@sql.*` (`@sql.query`, `@sql.append`, `@sql.replace`, `@sql.truncate`, `@sql.merge`, `@sql.delete_insert`, `@sql.ddl`, `@sql.load_dataframe`, `@sql.merge_dataframe`, `@sql.extract_and_load`, `@sql.extract_and_merge`, `@sql.export` e `@sql.load`), os operadores SQL/DataFrame/export/load (`SQLToTableOperator` e subclasses, `DataFrameToTableOperator`, `_SQLExportOperator`, `_SQLLoadOperator`) e os operadores de transferência aceitam o parâmetro opt-in `asset_partition_key`:
+
+- `None` (padrão): comportamento tradicional sem partição (inalterado e compatível com Apache Airflow `>= 3.3.1`).
+- `str`: uma chave literal (por exemplo `'2026-01-15'`) ou template Jinja (por exemplo `'{{ ds }}'`). Chaves concretas devem ser não vazias, sem caracteres de controle e com no máximo 250 caracteres (`MAX_PARTITION_KEY_LENGTH`).
+- `Sequence[str]`: sequência não vazia de chaves (ou templates Jinja) para backfills seletivos de múltiplas partições (por exemplo `['2026-01-15', '2026-01-16']`).
+- `Callable[[Mapping[str, Any]], str | Sequence[str] | None]`: callable de 1 argumento invocado com o `context` da task (como `extract_partition_key` de `airsql.partitions`). Retornar `None` não emite chave de partição.
+
+!!! warning "Requisito de versão do Apache Airflow"
+    Chaves lógicas de partição em assets e alinhamento de múltiplas fontes exigem **Apache Airflow >= 3.4.0** (`apache-airflow-task-sdk >= 1.4.0`, verificado no Airflow 3.4.1 via `OutletEventAccessor.add_partitions`). Quando solicitado em versões mais antigas sem suporte nativo a partições, o AirSQL falha de forma explícita com `UnsupportedAirflowPartitioningError` (também importável de `airsql.partitions`). O comportamento padrão sem partição (`asset_partition_key=None`) permanece inalterado e compatível com Airflow `>= 3.3.1`.
+
+#### Separação em relação ao particionamento físico de tabelas
+
+`asset_partition_key` é estritamente uma **chave lógica de evento de asset no Airflow**. O AirSQL **nunca** infere sobrescrita de partição física (`partition_by`, `partition_type`, `partition_column`, `postgres_partition_by`, decorators `$YYYYMMDD` ou alteração do modo de escrita) a partir dela, e as URIs de `Asset` permanecem no formato canônico `airsql://database/<conn_id>/<fq_table>`.
+
+#### Semântica em dry-run, falha, skip, retry, backfill e roteamento
+
+- **Dry-run e no-ops vazios:** `dry_run=True` (e `BigQueryLoadRecordsOperator(records=[])`) suprime auto-outlets, emite **zero** eventos de partição e **nunca invoca** callables de `asset_partition_key`.
+- **Falhas e skips:** tasks com falha e tasks puladas (`AirflowSkipException`) emitem zero eventos de partição.
+- **Retries:** eventos de partição são emitidos apenas na tentativa bem-sucedida (e, em tasks BigQuery deferrable, apenas em `execute_complete()`).
+- **Backfills seletivos:** passar uma chave ou `Sequence[str]` publica somente as chaves solicitadas (deduplicadas preservando a ordem).
+- **Roteamento no Airflow 3.4:** eventos particionados (`partition_key != None`) enfileiram consumidoras configuradas com `PartitionedAssetTimetable` via `AssetPartitionDagRun` (APDR), enquanto eventos sem partição (`partition_key=None`) enfileiram consumidoras tradicionais via `AssetDagRunQueue`.
+
+### Alinhamento de Partições de Múltiplas Fontes
+
+`airsql.partitions` encapsula timetables e mappers nativos do Airflow 3.4+ para que DAGs downstream só disparem quando todas as fontes upstream exigidas publicarem a mesma janela de partição:
+
+| Helper | Finalidade |
+|--------|------------|
+| `align_daily_assets(sources, *, input_format='...', output_format='...', timezone='UTC', identity=False)` | Alinha uma ou mais fontes em partições diárias. Ao passar um dicionário `input_format` por fonte, use `table.as_asset()` como chave, pois `Table` não é hashable. |
+| `align_hourly_to_daily_rollup(*, hourly_sources, daily_sources=(), hourly_input_format='...', daily_input_format='...', output_format='...', timezone='UTC', wait_policy=None, min_hours=None, max_missing_hours=None)` | Agrega partições horárias em janelas diárias (`DayWindow`) e opcionalmente as alinha com fontes diárias correspondentes. |
+| `align_partitioned_assets(sources, *, mappers=None, default_mapper=None, batch_asset_events=True)` | Construtor base que retorna um `PartitionedAssetTimetable` validado sobre `AssetAll` (use `table.as_asset()` como chave de `mappers`, pois `Table` não é hashable). |
+| `daily_partition_mapper(*, input_format=..., output_format=..., timezone='UTC', max_downstream_keys=None)` | Envolve `StartOfDayMapper` com formatos e fuso horário validados (`DAILY_PARTITION_KEY_FORMAT = '%Y-%m-%d'`). |
+| `hourly_to_daily_rollup_mapper(*, input_format=..., output_format=..., timezone='UTC', wait_policy=None, min_hours=None, max_missing_hours=None, max_downstream_keys=None)` | Envolve `RollupMapper` + `DayWindow` sobre `StartOfDayMapper` (`HOURLY_PARTITION_KEY_FORMAT = '%Y-%m-%dT%H:%M:%S'`, `COMPACT_HOURLY_PARTITION_KEY_FORMAT = '%Y-%m-%dT%H'`). |
+| `identity_partition_mapper(*, max_downstream_keys=None)` | Envolve `IdentityMapper` para repassar chaves sem transformação. |
+| `daily_partition_schedule(...)` / `hourly_partition_schedule(...)` | Envolvem `CronPartitionTimetable` para agendar produtoras particionadas em cadência diária (`'0 0 * * *'`) ou horária (`'0 * * * *'`). |
+| `extract_partition_key(context, *, required=False)` | Extrai e valida `partition_key` do contexto da task ou de `dag_run`. |
+| `supports_asset_partition_keys()` / `require_asset_partition_keys()` | Verifica ou exige suporte a `OutletEventAccessor.add_partitions`. |
+| `supports_partition_alignment()` / `require_partition_alignment()` | Verifica ou exige os símbolos do SDK de alinhamento de partições do Airflow 3.4+. |
+
+```python
+from datetime import UTC, datetime
+
+from airflow.sdk import DAG
+
+from airsql import Table
+from airsql.decorators import sql
+from airsql.partitions import (
+    align_daily_assets,
+    align_hourly_to_daily_rollup,
+    extract_partition_key,
+)
+
+DAILY_ORDERS = Table(
+    conn_id='pg_analytics', table_name='analytics.daily_orders', db_type='postgres'
+)
+DAILY_PAYMENTS = Table(
+    conn_id='pg_analytics', table_name='analytics.daily_payments', db_type='postgres'
+)
+DAILY_RECONCILIATION = Table(
+    conn_id='pg_analytics',
+    table_name='analytics.daily_reconciliation',
+    db_type='postgres',
+)
+HOURLY_EVENTS = Table(
+    conn_id='bq_analytics',
+    table_name='analytics.hourly_events',
+    project='example-analytics',
+    location='US',
+    db_type='bigquery',
+)
+DAILY_EVENTS_ROLLUP = Table(
+    conn_id='bq_analytics',
+    table_name='analytics.daily_events_rollup',
+    project='example-analytics',
+    location='US',
+    db_type='bigquery',
+)
+
+# 1. Fontes diárias alinhadas (nunca mistura o dia D com o dia D+1)
+with DAG(
+    dag_id='daily_reconciliation',
+    start_date=datetime(2026, 1, 1, tzinfo=UTC),
+    schedule=align_daily_assets([DAILY_ORDERS, DAILY_PAYMENTS]),
+    catchup=False,
+) as daily_dag:
+
+    @sql.replace(
+        DAILY_RECONCILIATION,
+        source_table=[DAILY_ORDERS, DAILY_PAYMENTS],
+        asset_partition_key=extract_partition_key,
+    )
+    def reconcile() -> str:
+        return """
+        SELECT o.order_date, COUNT(*) AS order_count
+        FROM analytics.daily_orders AS o
+        LEFT JOIN analytics.daily_payments AS p
+            ON o.order_id = p.order_id
+           AND p.payment_date = CAST('{{ partition_key }}' AS DATE)
+        WHERE o.order_date = CAST('{{ partition_key }}' AS DATE)
+        GROUP BY o.order_date
+        """
+
+    reconcile()
+
+# 2. Rollup horário-para-diário alinhado com uma fonte diária
+with DAG(
+    dag_id='daily_events_rollup',
+    start_date=datetime(2026, 1, 1, tzinfo=UTC),
+    schedule=align_hourly_to_daily_rollup(
+        hourly_sources=[HOURLY_EVENTS],
+        daily_sources=[DAILY_ORDERS],
+        # Tolerância opcional: max_missing_hours=1 ou min_hours=22 (padrão WaitForAll)
+    ),
+    catchup=False,
+) as rollup_dag:
+
+    @sql.replace(
+        DAILY_EVENTS_ROLLUP,
+        source_table=[HOURLY_EVENTS, DAILY_ORDERS],
+        asset_partition_key=extract_partition_key,
+    )
+    def rollup() -> str:
+        return """
+        SELECT DATE('{{ partition_key }}') AS event_date, COUNT(*) AS event_count
+        FROM `example-analytics.analytics.hourly_events`
+        WHERE DATE(event_hour) = DATE('{{ partition_key }}')
+        GROUP BY event_date
+        """
+
+    rollup()
+```
+
+Veja `examples/partition_alignment_dag.py` para uma referência completa importável offline contendo produtoras (`daily_partition_schedule`, `hourly_partition_schedule`) e consumidoras alinhadas.
+
+#### Eventos Atrasados, Ausentes e Duplicados
+
+| Condição do evento | Comportamento em runtime |
+|--------------------|--------------------------|
+| **Eventos atrasados** (*late* / fora de ordem) | Um evento de uma partição anterior entra ou cria o `AssetPartitionDagRun` (APDR) pendente daquela chave específica de forma independente de dias mais novos, sem travar nem contaminar outras janelas. Se a partição já tiver disparado (por exemplo, com `MinimumCount`), a chegada tardia abre um novo APDR pendente sem mutar o `DagRun` já criado. |
+| **Eventos ausentes** (*missing*) | Com `AssetAll` (`&`) e a política padrão `WaitForAll()`, qualquer fonte ou hora ausente mantém o APDR pendente (`created_dag_run_id IS NULL`), garantindo que janelas incompletas ou desalinhadas **nunca** disparem ou publiquem resultado downstream. Para tolerar faltas limitadas em rollups horários-para-diários, configure `MinimumCount` via `max_missing_hours` (ex.: `max_missing_hours=1` tolera até 1 hora ausente) ou `min_hours` (ex.: `min_hours=22`). |
+| **Eventos duplicados** (*duplicate*) | Enquanto um APDR está pendente, o Airflow deduplica as chaves de origem registradas por asset usando um conjunto de chaves distintas — portanto, emitir a mesma hora duas vezes nunca satisfaz uma janela de 24 horas quando outra hora está faltando. Reemitir uma chave de partição *após* o consumo do APDR cria um novo APDR pendente, permitindo backfills pontuais e reprocessamentos intencionais. |
+
 ## Contratos de Schema
 
 Um contrato de schema compara o schema de origem (resultado de uma consulta SQL, DataFrame ou arquivos do GCS) com o schema da tabela de destino antes da escrita e decide, de acordo com políticas explícitas, se a operação é compatível, precisa evoluir o destino, deve gerar apenas avisos ou deve falhar com `SchemaContractError`. Funciona em PostgreSQL, BigQuery e no carregamento GCS → PostgreSQL.

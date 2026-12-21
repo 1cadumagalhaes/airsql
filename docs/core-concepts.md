@@ -107,6 +107,150 @@ SQL text and credentials/secrets are never emitted (operation strings containing
 
 OpenLineage integration is strictly optional and lazily imported (`openlineage` is never imported at DAG parse time). When `airsql[openlineage]` is installed, SQL, DataFrame, and transfer operators emit OpenLineage `Dataset` objects with `SchemaDatasetFacet` when column schemas are available, while unconditionally filtering transient `_airsql_xstg_*` and `_airsql_xjoin_*` staging URIs.
 
+### Logical Asset Partition Keys
+
+All 13 `@sql.*` write decorators (`@sql.query`, `@sql.append`, `@sql.replace`, `@sql.truncate`, `@sql.merge`, `@sql.delete_insert`, `@sql.ddl`, `@sql.load_dataframe`, `@sql.merge_dataframe`, `@sql.extract_and_load`, `@sql.extract_and_merge`, `@sql.export`, and `@sql.load`), SQL/DataFrame/export/load operators, and transfer operators accept an opt-in `asset_partition_key` parameter:
+
+- `None` (default): unpartitioned asset event behavior (unchanged, compatible with Apache Airflow `>= 3.3.1`).
+- `str`: a literal partition key (e.g., `'2026-01-15'`) or Jinja template (e.g., `'{{ ds }}'`). Concrete keys must be non-empty, contain no control characters, and stay within 250 characters (`MAX_PARTITION_KEY_LENGTH`).
+- `Sequence[str]`: one or more keys (or Jinja templates) for selective multi-partition backfills (e.g., `['2026-01-15', '2026-01-16']`).
+- `Callable[[Mapping[str, Any]], str | Sequence[str] | None]`: a 1-argument callable invoked with the task context (for example, `extract_partition_key` from `airsql.partitions`). Returning `None` emits no partition key.
+
+!!! warning "Apache Airflow version requirement"
+    Logical asset partition keys and multi-source partition alignment require **Apache Airflow >= 3.4.0** (`apache-airflow-task-sdk >= 1.4.0`, verified on Airflow 3.4.1 via `OutletEventAccessor.add_partitions`). When requested on an older Airflow version lacking native partition support, AirSQL fails clearly with `UnsupportedAirflowPartitioningError` (importable from `airsql._assets` or `airsql.partitions`). Default unpartitioned behavior (`asset_partition_key=None`) remains compatible with Airflow `>= 3.3.1`.
+
+#### Separation from Physical Table Partitioning
+
+`asset_partition_key` is strictly a **logical Airflow event partition key**. AirSQL **never** infers physical table partition overwrites (`partition_by`, `partition_type`, `partition_column`, `postgres_partition_by`, `$YYYYMMDD` table decorators, or write-mode rewrites) from it. Asset URIs remain canonical: `airsql://database/<conn_id>/<fq_table>`.
+
+#### Dry-Run, Failure, Skip, Retry, and Routing Semantics
+
+- **Dry runs and empty no-ops:** `dry_run=True` (and `BigQueryLoadRecordsOperator(records=[])`) suppresses auto-outlets, emits zero partition events, and **never invokes** an `asset_partition_key` callable.
+- **Failures and skips:** Failed tasks and skipped tasks (`AirflowSkipException`) emit zero partition events.
+- **Retries:** Partition events are emitted only on the succeeding attempt (and on deferrable BigQuery tasks, only in `execute_complete()`).
+- **Selective backfills:** Passing a single key or a `Sequence[str]` emits only the requested partition key(s), deduplicated in order.
+- **Airflow 3.4 routing nuance:** Partitioned events (`partition_key != None`) queue `PartitionedAssetTimetable` consumers via Airflow's Asset Partitioned Dag Run (APDR) mechanism, whereas unpartitioned events (`partition_key=None`) queue standard asset-triggered consumers via `AssetDagRunQueue`.
+
+### Multi-Source Partition Alignment
+
+`airsql.partitions` wraps Airflow 3.4+ native partitioning timetables and mappers so downstream DAGs only trigger once every required upstream source has reported a matching partition window:
+
+| Helper | Purpose |
+|--------|---------|
+| `align_daily_assets(sources, *, input_format='...', output_format='...', timezone='UTC', identity=False)` | Align one or more sources onto daily partition keys. When passing a per-source `input_format` mapping, key entries by `table.as_asset()` because `Table` is unhashable. |
+| `align_hourly_to_daily_rollup(*, hourly_sources, daily_sources=(), hourly_input_format='...', daily_input_format='...', output_format='...', timezone='UTC', wait_policy=None, min_hours=None, max_missing_hours=None)` | Roll up hourly source partitions into daily windows and optionally align them with matching daily sources. |
+| `align_partitioned_assets(sources, *, mappers=None, default_mapper=None, batch_asset_events=True)` | Lower-level builder returning a validated `PartitionedAssetTimetable` over `AssetAll` (key any `mappers` dict by `table.as_asset()` because `Table` is unhashable). |
+| `daily_partition_mapper(...)` | Wraps `StartOfDayMapper` with validated format strings and timezone (`DAILY_PARTITION_KEY_FORMAT = '%Y-%m-%d'`). |
+| `hourly_to_daily_rollup_mapper(...)` | Wraps `RollupMapper` + `DayWindow` over `StartOfDayMapper` (`HOURLY_PARTITION_KEY_FORMAT = '%Y-%m-%dT%H:%M:%S'`, `COMPACT_HOURLY_PARTITION_KEY_FORMAT = '%Y-%m-%dT%H'`). |
+| `identity_partition_mapper(...)` | Wraps `IdentityMapper` for pass-through keys. |
+| `daily_partition_schedule(...)` / `hourly_partition_schedule(...)` | Wrap `CronPartitionTimetable` to schedule partitioned producers on daily (`'0 0 * * *'`) or hourly (`'0 * * * *'`) cadences. |
+| `extract_partition_key(context, *, required=False)` | Extract and validate `partition_key` from the Airflow task context or `dag_run`. |
+| `supports_asset_partition_keys()` / `require_asset_partition_keys()` | Probe or assert support for `OutletEventAccessor.add_partitions`. |
+| `supports_partition_alignment()` / `require_partition_alignment()` | Probe or assert support for the Airflow 3.4+ partition alignment SDK symbols. |
+
+```python
+from datetime import UTC, datetime
+
+from airflow.sdk import DAG
+
+from airsql import Table
+from airsql.decorators import sql
+from airsql.partitions import (
+    align_daily_assets,
+    align_hourly_to_daily_rollup,
+    extract_partition_key,
+)
+
+DAILY_ORDERS = Table(
+    conn_id='pg_analytics', table_name='analytics.daily_orders', db_type='postgres'
+)
+DAILY_PAYMENTS = Table(
+    conn_id='pg_analytics', table_name='analytics.daily_payments', db_type='postgres'
+)
+DAILY_RECONCILIATION = Table(
+    conn_id='pg_analytics',
+    table_name='analytics.daily_reconciliation',
+    db_type='postgres',
+)
+HOURLY_EVENTS = Table(
+    conn_id='bq_analytics',
+    table_name='analytics.hourly_events',
+    project='example-analytics',
+    location='US',
+    db_type='bigquery',
+)
+DAILY_EVENTS_ROLLUP = Table(
+    conn_id='bq_analytics',
+    table_name='analytics.daily_events_rollup',
+    project='example-analytics',
+    location='US',
+    db_type='bigquery',
+)
+
+# 1. Matching daily sources (never mixes day D with day D+1)
+with DAG(
+    dag_id='daily_reconciliation',
+    start_date=datetime(2026, 1, 1, tzinfo=UTC),
+    schedule=align_daily_assets([DAILY_ORDERS, DAILY_PAYMENTS]),
+    catchup=False,
+) as daily_dag:
+
+    @sql.replace(
+        DAILY_RECONCILIATION,
+        source_table=[DAILY_ORDERS, DAILY_PAYMENTS],
+        asset_partition_key=extract_partition_key,
+    )
+    def reconcile() -> str:
+        return """
+        SELECT o.order_date, COUNT(*) AS order_count
+        FROM analytics.daily_orders AS o
+        LEFT JOIN analytics.daily_payments AS p
+            ON o.order_id = p.order_id
+           AND p.payment_date = CAST('{{ partition_key }}' AS DATE)
+        WHERE o.order_date = CAST('{{ partition_key }}' AS DATE)
+        GROUP BY o.order_date
+        """
+
+    reconcile()
+
+# 2. Hourly-to-daily rollup paired with a daily source
+with DAG(
+    dag_id='daily_events_rollup',
+    start_date=datetime(2026, 1, 1, tzinfo=UTC),
+    schedule=align_hourly_to_daily_rollup(
+        hourly_sources=[HOURLY_EVENTS],
+        daily_sources=[DAILY_ORDERS],
+        # Optional tolerance: max_missing_hours=1 or min_hours=22 (defaults to WaitForAll)
+    ),
+    catchup=False,
+) as rollup_dag:
+
+    @sql.replace(
+        DAILY_EVENTS_ROLLUP,
+        source_table=[HOURLY_EVENTS, DAILY_ORDERS],
+        asset_partition_key=extract_partition_key,
+    )
+    def rollup() -> str:
+        return """
+        SELECT DATE('{{ partition_key }}') AS event_date, COUNT(*) AS event_count
+        FROM `example-analytics.analytics.hourly_events`
+        WHERE DATE(event_hour) = DATE('{{ partition_key }}')
+        GROUP BY event_date
+        """
+
+    rollup()
+```
+
+See `examples/partition_alignment_dag.py` for a complete offline-importable reference containing both producers and aligned consumers.
+
+#### Late, Missing, and Duplicate Events
+
+| Event condition | Runtime behavior |
+|-----------------|------------------|
+| **Late events** (out-of-order arrival) | An event for an earlier partition key joins or creates that specific key's pending `AssetPartitionDagRun` (APDR) independently of newer partitions, without blocking or corrupting newer days. If that partition already fired (for example, under `MinimumCount`), a late event starts a new pending APDR rather than mutating the already-created `DagRun`. |
+| **Missing events** | Under `AssetAll` (`&`) and the default `WaitForAll()` policy, any missing source or missing hourly partition keeps the APDR pending (`created_dag_run_id IS NULL`), so incomplete or mismatched windows **never** trigger or publish a downstream result. To tolerate bounded dropouts in hourly-to-daily rollups, configure `MinimumCount` via `max_missing_hours` (e.g., `max_missing_hours=1` tolerates up to 1 missing hour) or `min_hours` (e.g., `min_hours=22`). |
+| **Duplicate events** | While an APDR is pending, Airflow deduplicates logged source keys per asset using a set of distinct keys — so emitting the same hour twice never satisfies a 24-hour rollup when another hour is missing. Re-emitting a partition key *after* an APDR has already been consumed creates a fresh pending APDR, enabling intentional single-partition backfills and refreshes. |
+
 ## PostgreSQL Temporary Tables
 
 `Table(temporary=True, ...)` marks a PostgreSQL working table. Two modes control where the table lives, how it is named, and what cleans it up:
