@@ -1159,6 +1159,74 @@ def test_approval_token_and_verification_redact_secrets() -> None:
     _assert_no_canary(res.explain(), [secret])
 
 
+def test_verify_approval_token_require_run_binding() -> None:
+    plan = _base_plan()
+    run = _base_run(map_index=0)
+    issued = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    now = issued + timedelta(minutes=1)
+
+    unbound = create_approval_token(plan, run_identity=None, issued_at=issued)
+    bound = create_approval_token(plan, run_identity=run, issued_at=issued)
+
+    # require_run_binding=True rejects unbound token even when current_run is supplied.
+    unbound_res = verify_approval_token(
+        unbound, plan, current_run=run, now=now, require_run_binding=True
+    )
+    assert unbound_res.status is ApprovalStatus.RUN_MISMATCH
+    assert unbound_res.valid is False
+    assert unbound_res.reason == 'missing_token_run_identity'
+
+    # require_run_binding=True rejects missing current_run for both bound and unbound tokens.
+    no_current_bound = verify_approval_token(
+        bound, plan, current_run=None, now=now, require_run_binding=True
+    )
+    assert no_current_bound.status is ApprovalStatus.RUN_MISMATCH
+    assert no_current_bound.valid is False
+    assert no_current_bound.reason == 'missing_current_run_identity'
+
+    no_current_unbound = verify_approval_token(
+        unbound, plan, current_run=None, now=now, require_run_binding=True
+    )
+    assert no_current_unbound.status is ApprovalStatus.RUN_MISMATCH
+    assert no_current_unbound.valid is False
+    assert no_current_unbound.reason == 'missing_token_run_identity'
+
+    # Default require_run_binding=False stays backwards-compatible.
+    assert (
+        verify_approval_token(unbound, plan, current_run=run, now=now).status
+        is ApprovalStatus.VALID
+    )
+    assert (
+        verify_approval_token(unbound, plan, current_run=None, now=now).status
+        is ApprovalStatus.VALID
+    )
+
+
+def test_verify_approval_token_require_expiry() -> None:
+    plan = _base_plan()
+    issued = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    now = issued + timedelta(minutes=1)
+
+    no_expiry = create_approval_token(plan, issued_at=issued, expires_at=None)
+    rejected = verify_approval_token(no_expiry, plan, now=now, require_expiry=True)
+    assert rejected.status is ApprovalStatus.INVALID_TOKEN
+    assert rejected.valid is False
+    assert rejected.reason == 'missing_approval_expiry'
+
+    # Default require_expiry=False stays backwards-compatible.
+    assert (
+        verify_approval_token(no_expiry, plan, now=now).status is ApprovalStatus.VALID
+    )
+
+    with_expiry = create_approval_token(
+        plan, issued_at=issued, expires_at=issued + timedelta(hours=1)
+    )
+    assert (
+        verify_approval_token(with_expiry, plan, now=now, require_expiry=True).status
+        is ApprovalStatus.VALID
+    )
+
+
 # ---------------------------------------------------------------------------
 # 8. Lazy-import guard
 # ---------------------------------------------------------------------------

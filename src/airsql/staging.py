@@ -122,6 +122,7 @@ __all__ = [
     'bind_check_sql_to_candidate',
     'build_candidate_table',
     'execute_staged_replace',
+    'is_staging_candidate_table',
     'post_publish_check',
     'pre_publish_check',
     'render_staged_check_sql',
@@ -861,10 +862,22 @@ def _build_pg_candidate(
     *,
     strategy: StagedStrategy,
     staging_schema: str | None,
+    persistent: bool = False,
 ) -> Table:
     tgt_schema, raw_rel = target.split_postgres_name()
     slug = _sanitize_slug(raw_rel.strip('"'), max_len=_PG_SLUG_MAX)
     cand_name = f'_airsql_stg_{slug}_{token}'
+    if persistent:
+        eff_schema = staging_schema if staging_schema is not None else tgt_schema
+        return Table(
+            conn_id=target.conn_id,
+            table_name=f'{eff_schema}.{cand_name}',
+            temporary=False,
+            db_type='postgres',
+            postgres_partition_by=target.postgres_partition_by,
+            postgres_partition_type=target.postgres_partition_type,
+            postgres_partition_expression=target.postgres_partition_expression,
+        )
     if staging_schema is not None:
         if strategy == 'swap':
             return Table(
@@ -912,6 +925,7 @@ def build_candidate_table(
     staging_schema: str | None = None,
     staging_dataset: str | None = None,
     default_project: str | None = None,
+    persistent: bool = False,
 ) -> Table:
     """Build a collision-free candidate ``Table`` for a single attempt."""
     if dialect not in _SUPPORTED_DIALECTS:
@@ -919,7 +933,11 @@ def build_candidate_table(
     token = _effective_token(attempt)
     if dialect == 'postgres':
         return _build_pg_candidate(
-            target, token, strategy=strategy, staging_schema=staging_schema
+            target,
+            token,
+            strategy=strategy,
+            staging_schema=staging_schema,
+            persistent=persistent,
         )
     project, dataset, raw_rel = _split_bq_target_parts(target, default_project)
     eff_dataset = staging_dataset or dataset
@@ -1761,7 +1779,82 @@ def _invoke_approval_token_callable(
     return cast('ApprovalToken | Mapping[str, Any]', fn(plan))
 
 
-def verify_staged_approval(
+def _unqualified_relation_name(table: Table) -> str:
+    raw = table.table_name.strip()
+    if not raw:
+        return ''
+    parts = [part.strip().strip('"`') for part in raw.split('.')]
+    return parts[-1] if parts else ''
+
+
+def _same_bq_table_ref(candidate: Table, target: Table) -> bool:
+    try:
+        cand_id = candidate.bigquery_table_id()
+        tgt_id = target.bigquery_table_id()
+    except ValueError:
+        c_parts = [p.strip().strip('`') for p in candidate.table_name.split('.')]
+        t_parts = [p.strip().strip('`') for p in target.table_name.split('.')]
+        return c_parts == t_parts
+    c_parts = [p.strip('`') for p in cand_id.split('.')]
+    t_parts = [p.strip('`') for p in tgt_id.split('.')]
+    if len(c_parts) == len(t_parts):
+        return c_parts == t_parts
+    return c_parts[-2:] == t_parts[-2:]
+
+
+def _same_pg_table_ref(candidate: Table, target: Table) -> bool:
+    c_schema, c_name = candidate.effective_postgres_name()
+    t_schema, t_name = target.effective_postgres_name()
+    c_norm = (
+        c_schema.strip('"').lower() if c_schema is not None else None,
+        c_name.strip('"').lower(),
+    )
+    t_norm = (
+        t_schema.strip('"').lower() if t_schema is not None else None,
+        t_name.strip('"').lower(),
+    )
+    return c_norm == t_norm
+
+
+def _refers_to_same_table(candidate: Table, target: Table) -> bool:
+    if candidate.conn_id != target.conn_id:
+        return False
+    cand_dialect = candidate.db_type
+    tgt_dialect = target.db_type
+    if (
+        cand_dialect is not None
+        and tgt_dialect is not None
+        and cand_dialect != tgt_dialect
+    ):
+        return False
+    eff_dialect = cand_dialect or tgt_dialect
+    if (
+        eff_dialect == 'bigquery'
+        or candidate.project is not None
+        or target.project is not None
+    ):
+        return _same_bq_table_ref(candidate, target)
+    return _same_pg_table_ref(candidate, target)
+
+
+def is_staging_candidate_table(
+    candidate: Table,
+    target: Table | None = None,
+) -> bool:
+    """Return True iff ``candidate`` is a prefixed AirSQL staging relation.
+
+    When ``target`` is supplied, also rejects candidates that resolve to the
+    same relation as ``target`` on the same connection and dialect.
+    """
+    if not isinstance(candidate, Table):
+        return False
+    unqualified = _unqualified_relation_name(candidate)
+    if not unqualified.startswith('_airsql_stg_'):
+        return False
+    return not (target is not None and _refers_to_same_table(candidate, target))
+
+
+def verify_staged_approval(  # noqa: PLR0913
     config: StagedValidationConfig,
     *,
     definition: Any = None,  # noqa: ANN401
@@ -1771,6 +1864,9 @@ def verify_staged_approval(
     context: Mapping[str, Any] | None = None,
     routing_decision: Any = None,  # noqa: ANN401
     parameters: Mapping[str, Any] | None = None,
+    source_freshness: Mapping[str, Any] | None = None,
+    expected_task_id: str | None = None,
+    require_expiry: bool = False,
 ) -> ApprovalVerification | None:
     """Verify an approval token before promoting a staged candidate."""
     if config.approval_token is None:
@@ -1811,7 +1907,13 @@ def verify_staged_approval(
         if callable(config.approval_token)
         else config.approval_token
     )
-    current_run = RunFreshnessIdentity.from_airflow_context(context)
+    current_run = RunFreshnessIdentity.from_airflow_context(
+        context,
+        fallback_task_id=expected_task_id or 'airsql',
+        source_freshness=source_freshness,
+    )
+    if expected_task_id is not None and current_run is not None:
+        current_run = replace(current_run, task_id=expected_task_id)
     if config.require_approval_run_binding and current_run is None:
         raise StaleApprovalError(
             ApprovalVerification(
@@ -1827,6 +1929,8 @@ def verify_staged_approval(
         current_run=current_run,
         now=config.approval_now,
         secret_key=config.approval_secret_key,
+        require_run_binding=config.require_approval_run_binding,
+        require_expiry=require_expiry,
     ).require_valid()
 
 

@@ -2666,8 +2666,17 @@ def create_approval_token(
 def _check_run_binding(
     token: ApprovalToken,
     current_run: RunFreshnessIdentity | None,
+    *,
+    require_run_binding: bool = False,
 ) -> ApprovalVerification | None:
     if token.run_identity is None:
+        if require_run_binding:
+            return ApprovalVerification(
+                status=ApprovalStatus.RUN_MISMATCH,
+                valid=False,
+                token_id=token.token_id,
+                reason='missing_token_run_identity',
+            )
         return None
     if current_run is None:
         return ApprovalVerification(
@@ -2682,27 +2691,19 @@ def _check_run_binding(
         current_run.run_id,
         current_run.task_id,
     ):
-        return ApprovalVerification(
-            status=ApprovalStatus.RUN_MISMATCH,
-            valid=False,
-            token_id=token.token_id,
-            reason='run_identity_mismatch',
-        )
-    if bound.map_index != current_run.map_index:
-        return ApprovalVerification(
-            status=ApprovalStatus.MAP_INDEX_MISMATCH,
-            valid=False,
-            token_id=token.token_id,
-            reason='map_index_mismatch',
-        )
-    if bound._freshness_tuple() != current_run._freshness_tuple():
-        return ApprovalVerification(
-            status=ApprovalStatus.FRESHNESS_MISMATCH,
-            valid=False,
-            token_id=token.token_id,
-            reason='freshness_mismatch',
-        )
-    return None
+        status, reason = ApprovalStatus.RUN_MISMATCH, 'run_identity_mismatch'
+    elif bound.map_index != current_run.map_index:
+        status, reason = ApprovalStatus.MAP_INDEX_MISMATCH, 'map_index_mismatch'
+    elif bound._freshness_tuple() != current_run._freshness_tuple():
+        status, reason = ApprovalStatus.FRESHNESS_MISMATCH, 'freshness_mismatch'
+    else:
+        return None
+    return ApprovalVerification(
+        status=status,
+        valid=False,
+        token_id=token.token_id,
+        reason=reason,
+    )
 
 
 def _parse_and_check_token(
@@ -2771,6 +2772,8 @@ def _check_token_expiry(
 def _check_token_timestamps(
     token: ApprovalToken,
     now: datetime | None,
+    *,
+    require_expiry: bool = False,
 ) -> ApprovalVerification | None:
     issued_dt = _parse_iso_utc(token.issued_at_iso)
     if issued_dt is None:
@@ -2789,6 +2792,13 @@ def _check_token_timestamps(
             reason='approval_token_issued_in_future',
         )
     if token.expires_at_iso is None:
+        if require_expiry:
+            return ApprovalVerification(
+                status=ApprovalStatus.INVALID_TOKEN,
+                valid=False,
+                token_id=token.token_id,
+                reason='missing_approval_expiry',
+            )
         return None
     return _check_token_expiry(token.token_id, token.expires_at_iso, issued_dt, now_dt)
 
@@ -2800,6 +2810,8 @@ def verify_approval_token(
     current_run: RunFreshnessIdentity | None = None,
     now: datetime | None = None,
     secret_key: bytes | None = None,
+    require_run_binding: bool = False,
+    require_expiry: bool = False,
 ) -> ApprovalVerification:
     """Verify integrity, expiry, run binding, version, and plan match.
 
@@ -2813,8 +2825,10 @@ def verify_approval_token(
     parsed = _parse_and_check_token(token, secret_key=secret_key)
     if isinstance(parsed, ApprovalVerification):
         return parsed
-    failure = _check_token_timestamps(parsed, now) or _check_run_binding(
-        parsed, current_run
+    failure = _check_token_timestamps(
+        parsed, now, require_expiry=require_expiry
+    ) or _check_run_binding(
+        parsed, current_run, require_run_binding=require_run_binding
     )
     if failure is not None:
         return failure
