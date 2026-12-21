@@ -1,0 +1,652 @@
+{
+  "benchmark": "airsql_release_qualification_74",
+  "timestamp_utc": "2026-12-21T07:53:42.883412+00:00",
+  "environment_mode": "live_postgres_16_docker",
+  "docker_image": "postgres:16-alpine",
+  "postgres_server_version": "PostgreSQL 16.16 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+  "host": {
+    "os": "Linux",
+    "kernel": "7.0.0-1017-oracle",
+    "machine": "aarch64",
+    "cpu_count": 2,
+    "total_ram_mib": 11924.4,
+    "python_version": "3.12.16"
+  },
+  "cli_params": {
+    "orders_rows": 50000,
+    "customers_rows": 5000,
+    "campaigns_rows": 50,
+    "repeats": 3,
+    "output_json": "benchmarks/results/release_qualification.json"
+  },
+  "dataset": {
+    "customers_rows": 5000,
+    "orders_rows": 50000,
+    "campaigns_rows": 50,
+    "join_input_rows": 55050,
+    "tables": {
+      "crm.customers": {
+        "rows": 5000,
+        "pg_relation_size_bytes": 1114112,
+        "pg_total_relation_size_bytes": 1277952
+      },
+      "orders.orders": {
+        "rows": 50000,
+        "pg_relation_size_bytes": 9756672,
+        "pg_total_relation_size_bytes": 10928128
+      },
+      "mart.campaigns": {
+        "rows": 50,
+        "pg_relation_size_bytes": 8192,
+        "pg_total_relation_size_bytes": 32768
+      }
+    },
+    "total_source_relation_bytes": 10878976,
+    "total_source_total_relation_bytes": 12238848,
+    "projected_payload_csv_bytes": {
+      "customers": 178117,
+      "orders_paid": 710594,
+      "campaigns": 791,
+      "total_remote": 888711,
+      "total_all": 889502
+    }
+  },
+  "parity_verified": true,
+  "leftover_staging_tables": 0,
+  "paths": {
+    "native": {
+      "path_label": "same_engine_sql",
+      "comparable_group": "primary_cross_engine_join",
+      "throughput_basis": "engine_bytes_moved_mib / (worker_slot_ms / 1000); engine_bytes_moved = sum of pg_relation_size for source tables",
+      "repeats": 3,
+      "worker_slot_ms": {
+        "min": 799.988,
+        "median": 804.599,
+        "max": 813.105
+      },
+      "peak_rss_vm_hwm_mib": {
+        "median": 198.3086,
+        "max": 198.4102
+      },
+      "peak_rss_ru_maxrss_mib": {
+        "median": 198.0938,
+        "max": 198.2344
+      },
+      "rows_input": 55050,
+      "rows_output": 3500,
+      "throughput_input_rows_per_sec_median": 68419.19,
+      "throughput_output_rows_per_sec_median": 4349.99,
+      "bytes_moved": 0,
+      "bytes_moved_mib": 0.0,
+      "bytes_moved_source": "worker_moves_zero_rows",
+      "engine_bytes_moved": 10878976,
+      "engine_bytes_moved_mib": 10.375,
+      "engine_bytes_moved_source": "sum_source_pg_relation_size_bytes",
+      "throughput_mib_per_sec_median": 12.89,
+      "result_row_count": 3500,
+      "result_checksum_sha256": "a758f68532e70edc7f91770f1efed168d0f07f10d9f0032451a98dd2c4e5ad86",
+      "leftover_staging_tables": 0,
+      "samples": [
+        {
+          "path": "native",
+          "path_label": "same_engine_sql",
+          "repeat": 1,
+          "worker_slot_ms": 799.988,
+          "peak_rss_vm_hwm_mib": 196.5234,
+          "peak_rss_ru_maxrss_mib": 196.3281,
+          "rows_input": 55050,
+          "rows_output": 3500,
+          "throughput_input_rows_per_sec": 68813.51,
+          "throughput_output_rows_per_sec": 4375.06,
+          "bytes_moved": 0,
+          "bytes_moved_mib": 0.0,
+          "bytes_moved_source": "worker_moves_zero_rows",
+          "engine_bytes_moved": 10878976,
+          "engine_bytes_moved_mib": 10.375,
+          "engine_bytes_moved_source": "sum_source_pg_relation_size_bytes",
+          "throughput_mib_per_sec": 12.97,
+          "result_row_count": 3500,
+          "result_checksum_sha256": "a758f68532e70edc7f91770f1efed168d0f07f10d9f0032451a98dd2c4e5ad86",
+          "leftover_staging_tables": 0,
+          "native_sources": [
+            "customers",
+            "orders",
+            "campaigns"
+          ],
+          "staged_sources": [],
+          "federated_sources": [],
+          "output_relation_bytes": 524288
+        },
+        {
+          "path": "native",
+          "path_label": "same_engine_sql",
+          "repeat": 2,
+          "worker_slot_ms": 813.105,
+          "peak_rss_vm_hwm_mib": 198.3086,
+          "peak_rss_ru_maxrss_mib": 198.0938,
+          "rows_input": 55050,
+          "rows_output": 3500,
+          "throughput_input_rows_per_sec": 67703.44,
+          "throughput_output_rows_per_sec": 4304.49,
+          "bytes_moved": 0,
+          "bytes_moved_mib": 0.0,
+          "bytes_moved_source": "worker_moves_zero_rows",
+          "engine_bytes_moved": 10878976,
+          "engine_bytes_moved_mib": 10.375,
+          "engine_bytes_moved_source": "sum_source_pg_relation_size_bytes",
+          "throughput_mib_per_sec": 12.76,
+          "result_row_count": 3500,
+          "result_checksum_sha256": "a758f68532e70edc7f91770f1efed168d0f07f10d9f0032451a98dd2c4e5ad86",
+          "leftover_staging_tables": 0,
+          "native_sources": [
+            "customers",
+            "orders",
+            "campaigns"
+          ],
+          "staged_sources": [],
+          "federated_sources": [],
+          "output_relation_bytes": 524288
+        },
+        {
+          "path": "native",
+          "path_label": "same_engine_sql",
+          "repeat": 3,
+          "worker_slot_ms": 804.599,
+          "peak_rss_vm_hwm_mib": 198.4102,
+          "peak_rss_ru_maxrss_mib": 198.2344,
+          "rows_input": 55050,
+          "rows_output": 3500,
+          "throughput_input_rows_per_sec": 68419.19,
+          "throughput_output_rows_per_sec": 4349.99,
+          "bytes_moved": 0,
+          "bytes_moved_mib": 0.0,
+          "bytes_moved_source": "worker_moves_zero_rows",
+          "engine_bytes_moved": 10878976,
+          "engine_bytes_moved_mib": 10.375,
+          "engine_bytes_moved_source": "sum_source_pg_relation_size_bytes",
+          "throughput_mib_per_sec": 12.89,
+          "result_row_count": 3500,
+          "result_checksum_sha256": "a758f68532e70edc7f91770f1efed168d0f07f10d9f0032451a98dd2c4e5ad86",
+          "leftover_staging_tables": 0,
+          "native_sources": [
+            "customers",
+            "orders",
+            "campaigns"
+          ],
+          "staged_sources": [],
+          "federated_sources": [],
+          "output_relation_bytes": 524288
+        }
+      ]
+    },
+    "staged": {
+      "path_label": "cross_engine_staged_move",
+      "comparable_group": "primary_cross_engine_join",
+      "throughput_basis": "bytes_moved_mib / (worker_slot_ms / 1000); bytes_moved = staged extract UTF-8 CSV wire bytes moved via worker",
+      "repeats": 3,
+      "worker_slot_ms": {
+        "min": 1738.762,
+        "median": 1754.729,
+        "max": 1804.435
+      },
+      "peak_rss_vm_hwm_mib": {
+        "median": 303.3125,
+        "max": 303.4453
+      },
+      "peak_rss_ru_maxrss_mib": {
+        "median": 303.3125,
+        "max": 303.4453
+      },
+      "rows_input": 55050,
+      "rows_output": 3500,
+      "throughput_input_rows_per_sec_median": 31372.37,
+      "throughput_output_rows_per_sec_median": 1994.61,
+      "bytes_moved": 1063711,
+      "bytes_moved_mib": 1.0144,
+      "bytes_moved_source": "extract_sql_copy_csv_utf8_bytes",
+      "engine_bytes_moved": 0,
+      "engine_bytes_moved_mib": 0.0,
+      "engine_bytes_moved_source": "worker_moves_staged_sources",
+      "throughput_mib_per_sec_median": 0.58,
+      "result_row_count": 3500,
+      "result_checksum_sha256": "a758f68532e70edc7f91770f1efed168d0f07f10d9f0032451a98dd2c4e5ad86",
+      "leftover_staging_tables": 0,
+      "samples": [
+        {
+          "path": "staged",
+          "path_label": "cross_engine_staged_move",
+          "repeat": 1,
+          "worker_slot_ms": 1754.729,
+          "peak_rss_vm_hwm_mib": 303.4453,
+          "peak_rss_ru_maxrss_mib": 303.4453,
+          "rows_input": 55050,
+          "rows_output": 3500,
+          "throughput_input_rows_per_sec": 31372.37,
+          "throughput_output_rows_per_sec": 1994.61,
+          "bytes_moved": 1063711,
+          "bytes_moved_mib": 1.0144,
+          "bytes_moved_source": "extract_sql_copy_csv_utf8_bytes",
+          "engine_bytes_moved": 0,
+          "engine_bytes_moved_mib": 0.0,
+          "engine_bytes_moved_source": "worker_moves_staged_sources",
+          "throughput_mib_per_sec": 0.58,
+          "result_row_count": 3500,
+          "result_checksum_sha256": "a758f68532e70edc7f91770f1efed168d0f07f10d9f0032451a98dd2c4e5ad86",
+          "leftover_staging_tables": 0,
+          "native_sources": [
+            "campaigns"
+          ],
+          "staged_sources": [
+            "customers",
+            "orders"
+          ],
+          "federated_sources": [],
+          "cleaned_staging_tables_count": 2,
+          "extract_wire_bytes_by_source": {
+            "customers": 178117,
+            "orders": 885594
+          },
+          "spec_bytes_staged_by_source": {
+            "customers": null,
+            "orders": null
+          },
+          "projected_columns_by_source": {
+            "customers": [
+              "customer_id",
+              "customer_name",
+              "segment"
+            ],
+            "orders": [
+              "order_id",
+              "customer_id",
+              "campaign_id",
+              "amount",
+              "status"
+            ]
+          },
+          "pushed_predicates_by_source": {
+            "customers": [],
+            "orders": [
+              "status = 'paid'"
+            ]
+          }
+        },
+        {
+          "path": "staged",
+          "path_label": "cross_engine_staged_move",
+          "repeat": 2,
+          "worker_slot_ms": 1804.435,
+          "peak_rss_vm_hwm_mib": 303.3125,
+          "peak_rss_ru_maxrss_mib": 303.3125,
+          "rows_input": 55050,
+          "rows_output": 3500,
+          "throughput_input_rows_per_sec": 30508.17,
+          "throughput_output_rows_per_sec": 1939.67,
+          "bytes_moved": 1063711,
+          "bytes_moved_mib": 1.0144,
+          "bytes_moved_source": "extract_sql_copy_csv_utf8_bytes",
+          "engine_bytes_moved": 0,
+          "engine_bytes_moved_mib": 0.0,
+          "engine_bytes_moved_source": "worker_moves_staged_sources",
+          "throughput_mib_per_sec": 0.56,
+          "result_row_count": 3500,
+          "result_checksum_sha256": "a758f68532e70edc7f91770f1efed168d0f07f10d9f0032451a98dd2c4e5ad86",
+          "leftover_staging_tables": 0,
+          "native_sources": [
+            "campaigns"
+          ],
+          "staged_sources": [
+            "customers",
+            "orders"
+          ],
+          "federated_sources": [],
+          "cleaned_staging_tables_count": 2,
+          "extract_wire_bytes_by_source": {
+            "customers": 178117,
+            "orders": 885594
+          },
+          "spec_bytes_staged_by_source": {
+            "customers": null,
+            "orders": null
+          },
+          "projected_columns_by_source": {
+            "customers": [
+              "customer_id",
+              "customer_name",
+              "segment"
+            ],
+            "orders": [
+              "order_id",
+              "customer_id",
+              "campaign_id",
+              "amount",
+              "status"
+            ]
+          },
+          "pushed_predicates_by_source": {
+            "customers": [],
+            "orders": [
+              "status = 'paid'"
+            ]
+          }
+        },
+        {
+          "path": "staged",
+          "path_label": "cross_engine_staged_move",
+          "repeat": 3,
+          "worker_slot_ms": 1738.762,
+          "peak_rss_vm_hwm_mib": 303.2656,
+          "peak_rss_ru_maxrss_mib": 303.2656,
+          "rows_input": 55050,
+          "rows_output": 3500,
+          "throughput_input_rows_per_sec": 31660.46,
+          "throughput_output_rows_per_sec": 2012.93,
+          "bytes_moved": 1063711,
+          "bytes_moved_mib": 1.0144,
+          "bytes_moved_source": "extract_sql_copy_csv_utf8_bytes",
+          "engine_bytes_moved": 0,
+          "engine_bytes_moved_mib": 0.0,
+          "engine_bytes_moved_source": "worker_moves_staged_sources",
+          "throughput_mib_per_sec": 0.58,
+          "result_row_count": 3500,
+          "result_checksum_sha256": "a758f68532e70edc7f91770f1efed168d0f07f10d9f0032451a98dd2c4e5ad86",
+          "leftover_staging_tables": 0,
+          "native_sources": [
+            "campaigns"
+          ],
+          "staged_sources": [
+            "customers",
+            "orders"
+          ],
+          "federated_sources": [],
+          "cleaned_staging_tables_count": 2,
+          "extract_wire_bytes_by_source": {
+            "customers": 178117,
+            "orders": 885594
+          },
+          "spec_bytes_staged_by_source": {
+            "customers": null,
+            "orders": null
+          },
+          "projected_columns_by_source": {
+            "customers": [
+              "customer_id",
+              "customer_name",
+              "segment"
+            ],
+            "orders": [
+              "order_id",
+              "customer_id",
+              "campaign_id",
+              "amount",
+              "status"
+            ]
+          },
+          "pushed_predicates_by_source": {
+            "customers": [],
+            "orders": [
+              "status = 'paid'"
+            ]
+          }
+        }
+      ]
+    },
+    "federated": {
+      "path_label": "postgres_fdw_federated",
+      "comparable_group": "primary_cross_engine_join",
+      "throughput_basis": "engine_bytes_moved_mib / (worker_slot_ms / 1000); engine_bytes_moved = projected UTF-8 CSV wire bytes read via postgres_fdw",
+      "repeats": 3,
+      "worker_slot_ms": {
+        "min": 939.725,
+        "median": 958.078,
+        "max": 964.48
+      },
+      "peak_rss_vm_hwm_mib": {
+        "median": 197.4766,
+        "max": 198.2852
+      },
+      "peak_rss_ru_maxrss_mib": {
+        "median": 197.1602,
+        "max": 198.1211
+      },
+      "rows_input": 55050,
+      "rows_output": 3500,
+      "throughput_input_rows_per_sec_median": 57458.76,
+      "throughput_output_rows_per_sec_median": 3653.15,
+      "bytes_moved": 0,
+      "bytes_moved_mib": 0.0,
+      "bytes_moved_source": "worker_moves_zero_rows",
+      "engine_bytes_moved": 888711,
+      "engine_bytes_moved_mib": 0.8475,
+      "engine_bytes_moved_source": "postgres_fdw_projected_copy_csv_utf8_bytes",
+      "throughput_mib_per_sec_median": 0.88,
+      "result_row_count": 3500,
+      "result_checksum_sha256": "a758f68532e70edc7f91770f1efed168d0f07f10d9f0032451a98dd2c4e5ad86",
+      "leftover_staging_tables": 0,
+      "samples": [
+        {
+          "path": "federated",
+          "path_label": "postgres_fdw_federated",
+          "repeat": 1,
+          "worker_slot_ms": 958.078,
+          "peak_rss_vm_hwm_mib": 198.2852,
+          "peak_rss_ru_maxrss_mib": 198.1211,
+          "rows_input": 55050,
+          "rows_output": 3500,
+          "throughput_input_rows_per_sec": 57458.76,
+          "throughput_output_rows_per_sec": 3653.15,
+          "bytes_moved": 0,
+          "bytes_moved_mib": 0.0,
+          "bytes_moved_source": "worker_moves_zero_rows",
+          "engine_bytes_moved": 888711,
+          "engine_bytes_moved_mib": 0.8475,
+          "engine_bytes_moved_source": "postgres_fdw_projected_copy_csv_utf8_bytes",
+          "throughput_mib_per_sec": 0.88,
+          "result_row_count": 3500,
+          "result_checksum_sha256": "a758f68532e70edc7f91770f1efed168d0f07f10d9f0032451a98dd2c4e5ad86",
+          "leftover_staging_tables": 0,
+          "federation_scope": "postgres_16_loopback_postgres_fdw",
+          "native_sources": [
+            "campaigns"
+          ],
+          "staged_sources": [],
+          "federated_sources": [
+            "customers",
+            "orders"
+          ],
+          "fdw_wire_bytes_by_source": {
+            "customers": 178117,
+            "orders": 710594
+          }
+        },
+        {
+          "path": "federated",
+          "path_label": "postgres_fdw_federated",
+          "repeat": 2,
+          "worker_slot_ms": 964.48,
+          "peak_rss_vm_hwm_mib": 197.0547,
+          "peak_rss_ru_maxrss_mib": 196.8516,
+          "rows_input": 55050,
+          "rows_output": 3500,
+          "throughput_input_rows_per_sec": 57077.36,
+          "throughput_output_rows_per_sec": 3628.9,
+          "bytes_moved": 0,
+          "bytes_moved_mib": 0.0,
+          "bytes_moved_source": "worker_moves_zero_rows",
+          "engine_bytes_moved": 888711,
+          "engine_bytes_moved_mib": 0.8475,
+          "engine_bytes_moved_source": "postgres_fdw_projected_copy_csv_utf8_bytes",
+          "throughput_mib_per_sec": 0.88,
+          "result_row_count": 3500,
+          "result_checksum_sha256": "a758f68532e70edc7f91770f1efed168d0f07f10d9f0032451a98dd2c4e5ad86",
+          "leftover_staging_tables": 0,
+          "federation_scope": "postgres_16_loopback_postgres_fdw",
+          "native_sources": [
+            "campaigns"
+          ],
+          "staged_sources": [],
+          "federated_sources": [
+            "customers",
+            "orders"
+          ],
+          "fdw_wire_bytes_by_source": {
+            "customers": 178117,
+            "orders": 710594
+          }
+        },
+        {
+          "path": "federated",
+          "path_label": "postgres_fdw_federated",
+          "repeat": 3,
+          "worker_slot_ms": 939.725,
+          "peak_rss_vm_hwm_mib": 197.4766,
+          "peak_rss_ru_maxrss_mib": 197.1602,
+          "rows_input": 55050,
+          "rows_output": 3500,
+          "throughput_input_rows_per_sec": 58581.0,
+          "throughput_output_rows_per_sec": 3724.5,
+          "bytes_moved": 0,
+          "bytes_moved_mib": 0.0,
+          "bytes_moved_source": "worker_moves_zero_rows",
+          "engine_bytes_moved": 888711,
+          "engine_bytes_moved_mib": 0.8475,
+          "engine_bytes_moved_source": "postgres_fdw_projected_copy_csv_utf8_bytes",
+          "throughput_mib_per_sec": 0.9,
+          "result_row_count": 3500,
+          "result_checksum_sha256": "a758f68532e70edc7f91770f1efed168d0f07f10d9f0032451a98dd2c4e5ad86",
+          "leftover_staging_tables": 0,
+          "federation_scope": "postgres_16_loopback_postgres_fdw",
+          "native_sources": [
+            "campaigns"
+          ],
+          "staged_sources": [],
+          "federated_sources": [
+            "customers",
+            "orders"
+          ],
+          "fdw_wire_bytes_by_source": {
+            "customers": 178117,
+            "orders": 710594
+          }
+        }
+      ],
+      "federation_scope": "postgres_16_loopback_postgres_fdw"
+    },
+    "staged_gcs_stream_copy": {
+      "path_label": "streaming_pg_to_gcs_to_pg_copy",
+      "comparable_group": "supplementary_streaming_copy",
+      "throughput_basis": "bytes_moved_mib / (worker_slot_ms / 1000); bytes_moved = exact GCS stream CSV payload bytes",
+      "repeats": 3,
+      "worker_slot_ms": {
+        "min": 987.699,
+        "median": 993.381,
+        "max": 1077.521
+      },
+      "peak_rss_vm_hwm_mib": {
+        "median": 243.75,
+        "max": 244.3008
+      },
+      "peak_rss_ru_maxrss_mib": {
+        "median": 243.75,
+        "max": 244.3008
+      },
+      "rows_input": 50000,
+      "rows_output": 50000,
+      "throughput_input_rows_per_sec_median": 50333.16,
+      "throughput_output_rows_per_sec_median": 50333.16,
+      "bytes_moved": 8763656,
+      "bytes_moved_mib": 8.3577,
+      "bytes_moved_source": "in_memory_gcs_stream_object_bytes",
+      "engine_bytes_moved": 0,
+      "engine_bytes_moved_mib": 0.0,
+      "engine_bytes_moved_source": "supplementary_copy_transfer",
+      "throughput_mib_per_sec_median": 8.41,
+      "result_row_count": 50000,
+      "result_checksum_sha256": "9319c3a95cb7982619c8e9e8f116a7aa7e015ea8e6740596acb4b423a2fbddca",
+      "leftover_staging_tables": 0,
+      "samples": [
+        {
+          "path": "staged_gcs_stream_copy",
+          "path_label": "streaming_pg_to_gcs_to_pg_copy",
+          "repeat": 1,
+          "worker_slot_ms": 993.381,
+          "peak_rss_vm_hwm_mib": 244.3008,
+          "peak_rss_ru_maxrss_mib": 244.3008,
+          "rows_input": 50000,
+          "rows_output": 50000,
+          "throughput_input_rows_per_sec": 50333.16,
+          "throughput_output_rows_per_sec": 50333.16,
+          "bytes_moved": 8763656,
+          "bytes_moved_mib": 8.3577,
+          "bytes_moved_source": "in_memory_gcs_stream_object_bytes",
+          "engine_bytes_moved": 0,
+          "engine_bytes_moved_mib": 0.0,
+          "engine_bytes_moved_source": "supplementary_copy_transfer",
+          "throughput_mib_per_sec": 8.41,
+          "result_row_count": 50000,
+          "result_checksum_sha256": "9319c3a95cb7982619c8e9e8f116a7aa7e015ea8e6740596acb4b423a2fbddca",
+          "leftover_staging_tables": 0,
+          "temp_files_created": 0,
+          "stream_format": "csv"
+        },
+        {
+          "path": "staged_gcs_stream_copy",
+          "path_label": "streaming_pg_to_gcs_to_pg_copy",
+          "repeat": 2,
+          "worker_slot_ms": 1077.521,
+          "peak_rss_vm_hwm_mib": 242.9336,
+          "peak_rss_ru_maxrss_mib": 242.9336,
+          "rows_input": 50000,
+          "rows_output": 50000,
+          "throughput_input_rows_per_sec": 46402.81,
+          "throughput_output_rows_per_sec": 46402.81,
+          "bytes_moved": 8763656,
+          "bytes_moved_mib": 8.3577,
+          "bytes_moved_source": "in_memory_gcs_stream_object_bytes",
+          "engine_bytes_moved": 0,
+          "engine_bytes_moved_mib": 0.0,
+          "engine_bytes_moved_source": "supplementary_copy_transfer",
+          "throughput_mib_per_sec": 7.76,
+          "result_row_count": 50000,
+          "result_checksum_sha256": "9319c3a95cb7982619c8e9e8f116a7aa7e015ea8e6740596acb4b423a2fbddca",
+          "leftover_staging_tables": 0,
+          "temp_files_created": 0,
+          "stream_format": "csv"
+        },
+        {
+          "path": "staged_gcs_stream_copy",
+          "path_label": "streaming_pg_to_gcs_to_pg_copy",
+          "repeat": 3,
+          "worker_slot_ms": 987.699,
+          "peak_rss_vm_hwm_mib": 243.75,
+          "peak_rss_ru_maxrss_mib": 243.75,
+          "rows_input": 50000,
+          "rows_output": 50000,
+          "throughput_input_rows_per_sec": 50622.69,
+          "throughput_output_rows_per_sec": 50622.69,
+          "bytes_moved": 8763656,
+          "bytes_moved_mib": 8.3577,
+          "bytes_moved_source": "in_memory_gcs_stream_object_bytes",
+          "engine_bytes_moved": 0,
+          "engine_bytes_moved_mib": 0.0,
+          "engine_bytes_moved_source": "supplementary_copy_transfer",
+          "throughput_mib_per_sec": 8.46,
+          "result_row_count": 50000,
+          "result_checksum_sha256": "9319c3a95cb7982619c8e9e8f116a7aa7e015ea8e6740596acb4b423a2fbddca",
+          "leftover_staging_tables": 0,
+          "temp_files_created": 0,
+          "stream_format": "csv"
+        }
+      ]
+    }
+  },
+  "unverified_live_cloud_combinations": [
+    "BigQuery",
+    "GCS",
+    "BigQuery EXTERNAL_QUERY",
+    "AlloyDB FDW",
+    "BigQuery External/BigLake tables",
+    "BigQuery Storage Read API",
+    "Trino"
+  ]
+}
