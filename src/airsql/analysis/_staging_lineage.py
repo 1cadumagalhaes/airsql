@@ -1995,11 +1995,17 @@ def _resolve_mapped_staging(
             mode=mapping.mode,
         )
     )
-    collector.visited_staging_tables.append(staging_label)
+    is_staged_hop = mapping.mode == 'staged'
+    if is_staged_hop:
+        collector.visited_staging_tables.append(staging_label)
     next_state = _HopState(
         via_ctes=state.via_ctes,
-        via_staging_tables=_dedup_tuple((*state.via_staging_tables, staging_label)),
-        staged=True,
+        via_staging_tables=(
+            _dedup_tuple((*state.via_staging_tables, staging_label))
+            if is_staged_hop
+            else state.via_staging_tables
+        ),
+        staged=state.staged or is_staged_hop,
         transformation=state.transformation,
         source_alias=state.source_alias,
         binding_name=mapping.binding_name or state.binding_name,
@@ -2494,7 +2500,9 @@ def _collect_analysis_source_refs(
                             else None
                         ),
                         staged=mapping.mode == 'staged',
-                        via_staging_tables=(staging_label,),
+                        via_staging_tables=(
+                            (staging_label,) if mapping.mode == 'staged' else ()
+                        ),
                     )
                 )
             continue
