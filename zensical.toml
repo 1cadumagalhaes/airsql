@@ -25,7 +25,8 @@ nav = [
     { "Architecture" = [
       { "Local Execution Engines" = "architecture/local-engines.md" },
       { "dbt Compiled Model Interop" = "architecture/dbt-interop.md" },
-      { "SQLMesh Interop Contract" = "architecture/sqlmesh-interop.md" }
+      { "SQLMesh Interop Contract" = "architecture/sqlmesh-interop.md" },
+      { "HITL Approvals" = "architecture/hitl-approvals.md" }
     ]},
     { "Release Notes" = "changelog.md" }
   ]},
@@ -34,6 +35,7 @@ nav = [
     { "Offline CLI" = "usage/cli.md" },
     { "dbt Compiled Models" = "usage/dbt.md" },
     { "SQLMesh Interoperability" = "usage/sqlmesh.md" },
+    { "HITL Approvals" = "usage/approvals.md" },
     { Query = [
       "usage/query/index.md",
       { "Return DataFrame" = "usage/query/dataframe.md" },
@@ -217,6 +219,7 @@ markdown_description = "AirSQL is a decorator-based SQL execution and transfer f
   { "architecture/local-engines.md" = "Evidence-based DuckDB 2.0.1 vs DataFusion 56.0.0 local execution engine comparison, security isolation, spill behavior, and planner policy rules (#87, #64, #49)" },
   { "architecture/dbt-interop.md" = "Architecture evaluation, go/no-go decision, version gate, bundle freshness pairing, SQL security boundary, and planner-backed cross-engine placement for compiled dbt models (#52)" },
   { "architecture/sqlmesh-interop.md" = "Versioned, dependency-free SQLMesh interoperability contract (airsql_sqlmesh_contract_v1), ownership boundaries, interval semantics, and fail-closed parity matrix (#89)" },
+  { "architecture/hitl-approvals.md" = "Zero-open-transaction 4-stage HITL approval lifecycle, persistent staging isolation, cryptographic plan/run/HMAC token binding, and fail-closed Asset/OpenLineage guarantees (#73)" },
 ]
 "Offline CLI" = [
   { "usage/cli.md" = "Offline CI CLI for validating SQL, explaining cross-engine plans, and inspecting column lineage without running a DAG" },
@@ -226,6 +229,9 @@ markdown_description = "AirSQL is a decorator-based SQL execution and transfer f
 ]
 "SQLMesh Interoperability" = [
   { "usage/sqlmesh.md" = "Export SQLMesh models in an isolated CI environment and run them as native AirSQL Airflow 3 DAG tasks with DAG bundle pinning and read-only SQLMesh-managed relations (#90)" },
+]
+"HITL Approvals" = [
+  { "usage/approvals.md" = "Opt-in Airflow 3 Human-in-the-Loop approvals for high-risk staged materializations with ApprovalPolicy triggers, HMAC-SHA256 tokens, redacted previews, RBAC, and teardown cleanup (#73)" },
 ]
 "Query Decorators" = [
   { "usage/index.md" = "Overview of AirSQL decorators, SQL sensors, and cross-database transfer operators" },
