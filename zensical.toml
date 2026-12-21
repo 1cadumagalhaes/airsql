@@ -26,8 +26,10 @@ nav = [
       { "Local Execution Engines" = "architecture/local-engines.md" },
       { "dbt Compiled Model Interop" = "architecture/dbt-interop.md" },
       { "SQLMesh Interop Contract" = "architecture/sqlmesh-interop.md" },
-      { "HITL Approvals" = "architecture/hitl-approvals.md" }
+      { "HITL Approvals" = "architecture/hitl-approvals.md" },
+      { "Bounded Async Metadata I/O" = "architecture/async-metadata.md" }
     ]},
+    { "Release Checklist (1.0)" = "release-checklist-1.0.md" },
     { "Release Notes" = "changelog.md" }
   ]},
   { Usage = [
@@ -67,9 +69,18 @@ nav = [
       { "BigQuery Copy & Load" = "usage/transfers/bigquery-copy-load.md" }
     ]}
   ]},
+  { Guides = [
+    { "Interoperability" = "guides/interoperability.md" },
+    { "XCom & Storage" = "guides/xcom-storage.md" },
+    { "Migrations" = [
+      { "AirSQL 0.x to 1.0" = "migrations/airsql-0x-to-1x.md" },
+      { "From Astro SDK" = "migrations/astro-sdk.md" }
+    ]}
+  ]},
   { Examples = "examples/index.md" },
   { "API Reference" = [
     "reference/index.md",
+    { "Public API Freeze (1.0)" = "reference/public-api-freeze.md" },
     { "Core" = "reference/core.md" },
     { "Analysis" = "reference/analysis.md" },
     { "Planner" = "reference/planner.md" },
@@ -220,6 +231,13 @@ markdown_description = "AirSQL is a decorator-based SQL execution and transfer f
   { "architecture/dbt-interop.md" = "Architecture evaluation, go/no-go decision, version gate, bundle freshness pairing, SQL security boundary, and planner-backed cross-engine placement for compiled dbt models (#52)" },
   { "architecture/sqlmesh-interop.md" = "Versioned, dependency-free SQLMesh interoperability contract (airsql_sqlmesh_contract_v1), ownership boundaries, interval semantics, and fail-closed parity matrix (#89)" },
   { "architecture/hitl-approvals.md" = "Zero-open-transaction 4-stage HITL approval lifecycle, persistent staging isolation, cryptographic plan/run/HMAC token binding, and fail-closed Asset/OpenLineage guarantees (#73)" },
+  { "architecture/async-metadata.md" = "Bounded native asyncio execution for independent metadata I/O with per-connection caps, anti-starvation ordering, non-blocking sync hook offloading, and secret-redacted error semantics (#72)" },
+]
+"Guides & Migrations" = [
+  { "guides/interoperability.md" = "Interoperability boundaries for dbt, SQLMesh, dlt, cross-engine joins, BigQuery EXTERNAL_QUERY federation, and when to prefer native Airflow operators" },
+  { "guides/xcom-storage.md" = "DataFrame, Polars, and Parquet XCom serialization, object-storage offloading, and payload fidelity patterns across Airflow 3" },
+  { "migrations/airsql-0x-to-1x.md" = "Complete upgrade path from AirSQL 0.19 through 0.20, 0.21–0.26, and 1.0.0rc1 to 1.0.0 including minimal-core packaging, pre-flight checks, and rollback boundaries" },
+  { "migrations/astro-sdk.md" = "Mapping guide for migrating pipelines from Astronomer Astro SDK to AirSQL on Airflow 3" },
 ]
 "Offline CLI" = [
   { "usage/cli.md" = "Offline CI CLI for validating SQL, explaining cross-engine plans, and inspecting column lineage without running a DAG" },
@@ -267,6 +285,7 @@ markdown_description = "AirSQL is a decorator-based SQL execution and transfer f
 "Examples & Reference" = [
   { "examples/index.md" = "End-to-end Airflow 3 DAG examples combining @sql.* decorators, sensors, and transfers" },
   { "reference/index.md" = "API reference index for core classes, decorators, operators, sensors, and transfers" },
+  { "reference/public-api-freeze.md" = "Frozen AirSQL 1.0.0 public API surface, SemVer commitment, decorators, 25 modules, 86 exception classes, retry contracts, deprecations, and 12 optional extras" },
   { "reference/core.md" = "Table and File core configuration and connection utilities API reference" },
   { "reference/analysis.md" = "Scoped SQL binding, physical table rewriting, and column-level lineage API reference (airsql.analysis)" },
   { "reference/planner.md" = "Dialect translation guard, projection pruning, safe predicate pushdown, named cross-engine binding, offline explain plans, and plan fingerprinting (airsql.planner)" },
@@ -276,6 +295,7 @@ markdown_description = "AirSQL is a decorator-based SQL execution and transfer f
   { "reference/transfers.md" = "PostgresToGCSOperator, GCSToPostgresOperator, PostgresToBigQueryOperator, BigQueryToPostgresOperator, BigQueryCopyTableOperator, BigQueryLoadRecordsOperator, MultiTransferOperator, and lookback_where API reference" },
 ]
 "Optional" = [
+  { "release-checklist-1.0.md" = "Actionable AirSQL 1.0.0rc1 to 1.0.0 GA release checklist covering API freeze, compatibility CI, minimal-core packaging cutover, upgrade/rollback evidence, and sign-off" },
   { "changelog.md" = "Release notes, v2 breaking changes, and Airflow 3 migration history" },
   { "about/index.md" = "Project background, design goals, and MIT license" },
   { "pt/index.md" = "Portuguese overview page for AirSQL" },
