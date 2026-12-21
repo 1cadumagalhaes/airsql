@@ -43,6 +43,7 @@ TRACKED_PACKAGES: tuple[str, ...] = (
     'apache-airflow-providers-common-sql',
     'apache-airflow-providers-google',
     'apache-airflow-providers-postgres',
+    'apache-airflow-providers-trino',
     'apache-airflow-providers-openlineage',
     'apache-airflow-providers-standard',
     'apache-airflow-providers-common-io',
@@ -54,6 +55,7 @@ TRACKED_PACKAGES: tuple[str, ...] = (
     'psycopg',
     'db-dtypes',
     'sqlglot',
+    'duckdb',
 )
 
 DOCUMENTED_INCOMPATIBILITIES: tuple[dict[str, str], ...] = (
@@ -170,6 +172,8 @@ PROFILES: tuple[str, ...] = (
     'dataframe',
     'openlineage',
     'analysis',
+    'trino',
+    'duckdb',
 )
 
 _CORE_REQUIRED: tuple[str, ...] = (
@@ -237,6 +241,24 @@ _PROFILE_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'openlineage_facets',
         ),
     ),
+    'trino': (
+        _CORE_REQUIRED,
+        (
+            'upstream_kwargs_postgres',
+            'upstream_kwargs_google',
+            'xcom_serde_dataframe',
+            'openlineage_facets',
+        ),
+    ),
+    'duckdb': (
+        _CORE_REQUIRED,
+        (
+            'upstream_kwargs_postgres',
+            'upstream_kwargs_google',
+            'xcom_serde_dataframe',
+            'openlineage_facets',
+        ),
+    ),
 }
 
 _EXTRAS_MODULES: dict[str, str] = {
@@ -249,6 +271,9 @@ _EXTRAS_MODULES: dict[str, str] = {
     'bigquery_client': 'google.cloud.bigquery',
     'openlineage': 'openlineage',
     'sqlglot': 'sqlglot',
+    'trino': 'airflow.providers.trino',
+    'trino_client': 'trino',
+    'duckdb': 'duckdb',
 }
 _ALL_EXTRAS_PRESENT: tuple[str, ...] = tuple(_EXTRAS_MODULES)
 _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -265,7 +290,7 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'google',
             'bigquery_client',
         ),
-        ('openlineage',),
+        ('openlineage', 'trino', 'trino_client', 'duckdb'),
     ),
     'core': ((), _ALL_EXTRAS_PRESENT),
     'postgres': (
@@ -278,11 +303,22 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'db_dtypes',
             'openlineage',
             'sqlglot',
+            'trino',
+            'trino_client',
+            'duckdb',
         ),
     ),
     'bigquery': (
         ('google', 'bigquery_client', 'db_dtypes'),
-        ('postgres', 'psycopg', 'openlineage', 'sqlglot'),
+        (
+            'postgres',
+            'psycopg',
+            'openlineage',
+            'sqlglot',
+            'trino',
+            'trino_client',
+            'duckdb',
+        ),
     ),
     'dataframe': (
         ('pandas', 'pyarrow'),
@@ -294,6 +330,9 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'db_dtypes',
             'openlineage',
             'sqlglot',
+            'trino',
+            'trino_client',
+            'duckdb',
         ),
     ),
     'openlineage': (
@@ -307,6 +346,9 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'google',
             'bigquery_client',
             'sqlglot',
+            'trino',
+            'trino_client',
+            'duckdb',
         ),
     ),
     'analysis': (
@@ -320,6 +362,39 @@ _BOUNDARY_EXPECTATIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             'google',
             'bigquery_client',
             'openlineage',
+            'trino',
+            'trino_client',
+            'duckdb',
+        ),
+    ),
+    'trino': (
+        ('trino', 'trino_client'),
+        (
+            'psycopg',
+            'pyarrow',
+            'db_dtypes',
+            'postgres',
+            'google',
+            'bigquery_client',
+            'openlineage',
+            'sqlglot',
+            'duckdb',
+        ),
+    ),
+    'duckdb': (
+        ('duckdb',),
+        (
+            'psycopg',
+            'pandas',
+            'pyarrow',
+            'db_dtypes',
+            'postgres',
+            'google',
+            'bigquery_client',
+            'openlineage',
+            'sqlglot',
+            'trino',
+            'trino_client',
         ),
     ),
 }
@@ -510,7 +585,9 @@ def validate_callable_kwargs(
         )
 
 
-def _guard_python_and_pandas(versions: Mapping[str, str]) -> None:
+def _guard_python_and_pandas(
+    versions: Mapping[str, str], *, profile: str | None = None
+) -> None:
     if sys.version_info < (3, 12):  # noqa: UP036
         raise AssertionError(
             'Unsupported Python < 3.12: AirSQL requires Python 3.12 or 3.13.'
@@ -522,7 +599,7 @@ def _guard_python_and_pandas(versions: Mapping[str, str]) -> None:
         raise AssertionError(
             f'Unsupported pandas {pandas_ver}: AirSQL requires pandas >= 3.0.1.'
         )
-    if versions.get('pyarrow', 'missing') == 'missing':
+    if profile != 'trino' and versions.get('pyarrow', 'missing') == 'missing':
         raise AssertionError(
             'Missing pyarrow: AirSQL requires pyarrow >= 23.0.1 alongside pandas.'
         )
@@ -566,7 +643,7 @@ def _guard_airflow(versions: Mapping[str, str]) -> None:
         )
 
 
-def _check_environment_versions() -> str:
+def _check_environment_versions(profile: str | None = None) -> str:
     versions = _installed_versions()
     for package in (
         'airsql',
@@ -579,7 +656,7 @@ def _check_environment_versions() -> str:
             versions.get(package, 'missing') != 'missing',
             f'required package {package!r} is not installed',
         )
-    _guard_python_and_pandas(versions)
+    _guard_python_and_pandas(versions, profile=profile)
     _guard_airflow(versions)
     return '; '.join(f'{name}={versions[name]}' for name in TRACKED_PACKAGES)
 
@@ -2090,7 +2167,15 @@ def _verify_extras_contract() -> None:
 
     _assert_condition(
         set(CANONICAL_EXTRAS)
-        == {'postgres', 'bigquery', 'dataframe', 'openlineage', 'analysis'},
+        == {
+            'postgres',
+            'bigquery',
+            'dataframe',
+            'openlineage',
+            'analysis',
+            'trino',
+            'duckdb',
+        },
         f'CANONICAL_EXTRAS keys changed: {sorted(CANONICAL_EXTRAS)}',
     )
     _assert_condition(
@@ -2101,6 +2186,14 @@ def _verify_extras_contract() -> None:
     _assert_condition(
         CANONICAL_EXTRAS['analysis'] == ('sqlglot>=30.40.0',),
         f'analysis floor changed: {CANONICAL_EXTRAS["analysis"]}',
+    )
+    _assert_condition(
+        CANONICAL_EXTRAS['trino'] == ('apache-airflow-providers-trino>=6.4.0',),
+        f'trino floor changed: {CANONICAL_EXTRAS["trino"]}',
+    )
+    _assert_condition(
+        CANONICAL_EXTRAS['duckdb'] == ('duckdb>=1.4.4',),
+        f'duckdb floor changed: {CANONICAL_EXTRAS["duckdb"]}',
     )
     _assert_condition(
         EXTRA_ALIASES == {'google': 'bigquery', 'pandas': 'dataframe'},
@@ -2116,6 +2209,8 @@ def _verify_extras_contract() -> None:
             'pandas',
             'openlineage',
             'analysis',
+            'trino',
+            'duckdb',
             'all',
         },
         f'OPTIONAL_EXTRAS keys changed: {sorted(OPTIONAL_EXTRAS)}',
@@ -2164,6 +2259,46 @@ def _verify_extras_contract() -> None:
     ):
         _assert_condition(
             token in str(analysis_error),
+            f'MissingExtraError guidance missing {token!r}',
+        )
+    trino_error = MissingExtraError(
+        package='apache-airflow-providers-trino',
+        extra='trino',
+        feature='Trino backend',
+    )
+    _assert_condition(
+        isinstance(trino_error, ImportError)
+        and trino_error.package == 'apache-airflow-providers-trino'
+        and trino_error.extra == 'trino',
+        'MissingExtraError attributes changed for trino extra',
+    )
+    for token in (
+        'airsql[trino]',
+        'uv add "airsql[trino]"',
+        'pip install "airsql[trino]"',
+    ):
+        _assert_condition(
+            token in str(trino_error),
+            f'MissingExtraError guidance missing {token!r}',
+        )
+    duckdb_error = MissingExtraError(
+        package='duckdb',
+        extra='duckdb',
+        feature='DuckDB backend',
+    )
+    _assert_condition(
+        isinstance(duckdb_error, ImportError)
+        and duckdb_error.package == 'duckdb'
+        and duckdb_error.extra == 'duckdb',
+        'MissingExtraError attributes changed for duckdb extra',
+    )
+    for token in (
+        'airsql[duckdb]',
+        'uv add "airsql[duckdb]"',
+        'pip install "airsql[duckdb]"',
+    ):
+        _assert_condition(
+            token in str(duckdb_error),
             f'MissingExtraError guidance missing {token!r}',
         )
 
@@ -2778,7 +2913,7 @@ def run_compatibility_suite(
         )
     root = repo_root or Path(__file__).resolve().parent.parent
     checks: dict[str, Callable[[], str]] = {
-        'environment_versions': _check_environment_versions,
+        'environment_versions': lambda: _check_environment_versions(profile),
         'example_dags_parse': lambda: _check_example_dags_parse(root),
         'decorators_public_api': _check_decorators_public_api,
         'operators_public_api': _check_operators_public_api,

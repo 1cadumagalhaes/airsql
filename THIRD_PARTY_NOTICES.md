@@ -126,6 +126,8 @@ dependencies become strictly opt-in extras.
 | `pandas` (alias of `dataframe`) | `pyarrow` | `>=23.0.1` | https://github.com/apache/arrow | Apache-2.0 |
 | `openlineage` | `apache-airflow-providers-openlineage` | `>=2.10.0` | https://github.com/apache/airflow | Apache-2.0 |
 | `analysis` | `sqlglot` | `>=30.40.0` | https://github.com/tobymao/sqlglot | MIT |
+| `trino` | `apache-airflow-providers-trino` | `>=6.4.0` | https://github.com/apache/airflow | Apache-2.0 |
+| `duckdb` | `duckdb` | `>=1.4.4` | https://github.com/duckdb/duckdb | MIT |
 | `all` | `apache-airflow-providers-postgres` | `>=6.5.4` | https://github.com/apache/airflow | Apache-2.0 |
 | `all` | `psycopg[binary,pool]` | `>=3.3.0` | https://github.com/psycopg/psycopg | LGPL-3.0-only |
 | `all` | `sqlalchemy` | `>=2.0.0` | https://www.sqlalchemy.org | MIT |
@@ -135,6 +137,8 @@ dependencies become strictly opt-in extras.
 | `all` | `pyarrow` | `>=23.0.1` | https://github.com/apache/arrow | Apache-2.0 |
 | `all` | `apache-airflow-providers-openlineage` | `>=2.10.0` | https://github.com/apache/airflow | Apache-2.0 |
 | `all` | `sqlglot` | `>=30.40.0` | https://github.com/tobymao/sqlglot | MIT |
+| `all` | `apache-airflow-providers-trino` | `>=6.4.0` | https://github.com/apache/airflow | Apache-2.0 |
+| `all` | `duckdb` | `>=1.4.4` | https://github.com/duckdb/duckdb | MIT |
 
 Optional extras are user-selected and not installed by default (except during the
 `0.20.x` compatibility period described above, where their packages remain in the

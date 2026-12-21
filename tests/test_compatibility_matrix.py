@@ -29,6 +29,8 @@ EXPECTED_MATRIX_NAMES = {
     'extra-dataframe-py312',
     'extra-openlineage-py312',
     'extra-analysis-py312',
+    'extra-trino-py312',
+    'extra-duckdb-py312',
     'extra-default-py312',
 }
 EXPECTED_MINIMUM_PINS = {
@@ -37,6 +39,7 @@ EXPECTED_MINIMUM_PINS = {
     'apache-airflow-providers-postgres': '6.5.4',
     'apache-airflow-providers-google': '19.5.0',
     'apache-airflow-providers-openlineage': '2.10.0',
+    'apache-airflow-providers-trino': '6.4.0',
     'pandas': '3.0.1',
     'pyarrow': '23.0.1',
     'pydantic': '2.12.5',
@@ -44,6 +47,7 @@ EXPECTED_MINIMUM_PINS = {
     'psycopg': '3.3.0',
     'db-dtypes': '1.4.4',
     'sqlglot': '30.40.0',
+    'duckdb': '1.4.4',
 }
 
 
@@ -368,6 +372,8 @@ def test_compatibility_workflow_triggers_and_matrix(workflow: dict[str, Any]) ->
         'dataframe',
         'openlineage',
         'analysis',
+        'trino',
+        'duckdb',
         'default',
     } <= {entry['profile'] for entry in include}
     for entry in include:
@@ -402,6 +408,12 @@ def test_compatibility_workflow_matches_packaging_floors(
     assert extras_floors['sqlglot'] == '30.40.0'
     assert pyproject_floors['sqlglot'] == '30.40.0'
     assert pins['sqlglot'] == '30.40.0'
+    assert extras_floors['apache-airflow-providers-trino'] == '6.4.0'
+    assert pyproject_floors['apache-airflow-providers-trino'] == '6.4.0'
+    assert pins['apache-airflow-providers-trino'] == '6.4.0'
+    assert extras_floors['duckdb'] == '1.4.4'
+    assert pyproject_floors['duckdb'] == '1.4.4'
+    assert pins['duckdb'] == '1.4.4'
     assert pins['apache-airflow'] == '3.3.1'
 
     for package, version in pins.items():
