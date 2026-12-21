@@ -24,7 +24,11 @@ if TYPE_CHECKING:
     from typing import Literal
 
     from airsql.cli.commands import CLICommandInput
-    from airsql.cli.loader import LoadedDefinition, LoadedSchemaSnapshot
+    from airsql.cli.loader import (
+        LoadedDefinition,
+        LoadedSchemaSnapshot,
+        LoadedStagingMapping,
+    )
 
 __all__ = ['build_parser', 'main']
 
@@ -37,6 +41,7 @@ _OPTIONS_WITH_VALUE = frozenset({
     '--sql-file',
     '--definition',
     '--schema',
+    '--staging-map',
     '--dialect',
     '--default-catalog',
     '--default-schema',
@@ -234,10 +239,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help='Online cost estimator name (requires --estimate-cost).',
     )
-    subparsers.add_parser(
+    lineage_parser = subparsers.add_parser(
         'lineage',
         parents=[shared],
         help='Extract offline source, CTE, and column lineage.',
+    )
+    lineage_parser.add_argument(
+        '--staging-map',
+        type=Path,
+        action='append',
+        default=[],
+        help='Static staging-to-logical table mapping JSON/TOML/YAML (repeatable).',
     )
     return parser
 
@@ -352,6 +364,7 @@ def _load_command_input(
         load_definition,
         load_schema_snapshot,
         load_sql_text,
+        load_staging_mappings,
         merge_schema_snapshots,
     )
 
@@ -374,6 +387,10 @@ def _load_command_input(
         if args.schema
         else None
     )
+    staging_map_paths = getattr(args, 'staging_map', None) or ()
+    staging_mappings: tuple[LoadedStagingMapping, ...] = tuple(
+        item for path in staging_map_paths for item in load_staging_mappings(path)
+    )
     cli_sql, cli_has_templates = load_sql_text(sql=args.sql, sql_file=sql_file)
     sql, sql_status, unresolved_reason, has_templates = _resolve_sql_fields(
         cli_sql,
@@ -388,6 +405,7 @@ def _load_command_input(
         has_templates=has_templates,
         definition=definition,
         schema_snapshot=schema_snapshot,
+        staging_mappings=staging_mappings,
         dialect=args.dialect,
         authored_dialect=getattr(args, 'authored_dialect', None),
         execution_dialect=getattr(args, 'execution_dialect', None),

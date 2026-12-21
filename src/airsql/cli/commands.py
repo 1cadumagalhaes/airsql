@@ -20,8 +20,13 @@ from airsql.cli.exit_codes import (
 from airsql.planner.capabilities import EngineKind, redact_secrets, write_mode_kind
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
+    from airsql.analysis import (
+        LogicalDatasetRef,
+        StagedColumnLineageResult,
+        StagingSourceMapping,
+    )
     from airsql.analysis.types import (
         AnalysisDialect,
         BoundSource,
@@ -31,7 +36,11 @@ if TYPE_CHECKING:
         TableColumnsInput,
         TableIdentifier,
     )
-    from airsql.cli.loader import LoadedDefinition, LoadedSchemaSnapshot
+    from airsql.cli.loader import (
+        LoadedDefinition,
+        LoadedSchemaSnapshot,
+        LoadedStagingMapping,
+    )
     from airsql.planner.capabilities import WriteModeKind
     from airsql.planner.cross_engine import (
         CrossEnginePlanRequest,
@@ -69,6 +78,7 @@ class CLICommandInput:
     has_templates: bool = False
     definition: LoadedDefinition | None = None
     schema_snapshot: LoadedSchemaSnapshot | None = None
+    staging_mappings: tuple[LoadedStagingMapping, ...] = ()
     dialect: str | None = None
     authored_dialect: str | None = None
     execution_dialect: str | None = None
@@ -399,9 +409,50 @@ def _format_destination(definition: LoadedDefinition | None) -> dict[str, Any] |
     }
 
 
+def _merge_staging_mappings(
+    inp: CLICommandInput,
+    definition: LoadedDefinition | None,
+) -> tuple[LoadedStagingMapping, ...]:
+    if definition is None or not definition.staging_mappings:
+        return inp.staging_mappings
+    if not inp.staging_mappings:
+        return definition.staging_mappings
+    return (*definition.staging_mappings, *inp.staging_mappings)
+
+
+def _to_analysis_staging_mappings(
+    items: Sequence[LoadedStagingMapping],
+    *,
+    dialect: AnalysisDialect,
+) -> tuple[StagingSourceMapping, ...]:
+    if not items:
+        return ()
+    from airsql.analysis import StagingSourceMapping  # noqa: PLC0415
+
+    return tuple(
+        StagingSourceMapping(
+            staging_table=item.staging_table,
+            source_table=item.source_table,
+            binding_name=item.binding_name,
+            source_dialect=(
+                _normalize_dialect_name(item.source_dialect)
+                if item.source_dialect is not None
+                else dialect
+            ),
+            extract_sql=item.extract_sql,
+            projected_columns=item.projected_columns,
+            column_mapping=item.column_mapping,
+            mode=item.mode,
+        )
+        for item in items
+    )
+
+
 def _missing_sql_response(
     command: Literal['validate', 'explain', 'lineage'],
     resolved: _ResolvedInput,
+    *,
+    staging_mappings: Sequence[LoadedStagingMapping] = (),
 ) -> tuple[dict[str, Any], ExitCode]:
     diag = _missing_sql_diagnostic(resolved)
     error = {'code': diag['code'], 'message': diag['message']}
@@ -454,10 +505,16 @@ def _missing_sql_response(
             'ok': False,
             'status': 'unknown',
             'lineage_status': 'unknown',
+            'lineage_level': 'dataset_only',
+            'plan_mode': 'unknown',
             'exit_code': int(ExitCode.VALIDATION_ERROR),
             'offline': True,
             'dialect': resolved.authored_dialect,
             'destination': _format_destination(resolved.definition),
+            'logical_sources': _declared_logical_sources(
+                resolved, staging_mappings=staging_mappings
+            ),
+            'staging_steps': [],
             'sources': [],
             'unique_sources': [],
             'ctes': [],
@@ -535,6 +592,7 @@ def _prepare_schema(
     dialect: AnalysisDialect,
     default_catalog: str | None,
     default_schema: str | None,
+    staging_mappings: Sequence[LoadedStagingMapping] = (),
 ) -> _SchemaPrep:
     if not schemas:
         return _SchemaPrep(
@@ -565,6 +623,16 @@ def _prepare_schema(
             by_key=by_key,
             dialect=dialect,
         )
+    if staging_mappings:
+        _register_staging_mapping_schemas(
+            staging_mappings,
+            expanded=expanded,
+            by_key=by_key,
+            by_unqualified=by_unqualified,
+            dialect=dialect,
+            default_catalog=default_catalog,
+            default_schema=default_schema,
+        )
     referenced, warnings = _select_referenced_schema(
         by_key,
         raw_sources,
@@ -578,6 +646,107 @@ def _prepare_schema(
         by_unqualified_name=by_unqualified,
         warnings=warnings,
     )
+
+
+def _ref_to_identifier(
+    ref: str | Table,
+    *,
+    dialect: AnalysisDialect,
+) -> TableIdentifier | None:
+    if isinstance(ref, str):
+        try:
+            return _safe_parse_identifier(ref, dialect=dialect)
+        except ValueError:
+            return None
+    return _safe_table_identifier(ref, dialect=dialect)
+
+
+def _lookup_mapping_source_cols(
+    item: LoadedStagingMapping,
+    by_key: Mapping[tuple[str | None, str | None, str], dict[str, str]],
+    *,
+    dialect: AnalysisDialect,
+    default_catalog: str | None,
+    default_schema: str | None,
+) -> dict[str, str] | None:
+    src_dialect = _DIALECT_ALIASES.get(
+        (item.source_dialect or '').strip().lower(), dialect
+    )
+    source_id = _ref_to_identifier(item.source_table, dialect=src_dialect)
+    if source_id is not None:
+        cols = by_key.get(source_id.normalized_key(dialect))
+        if cols is not None:
+            return cols
+        resolved_id = source_id.with_defaults(
+            default_catalog=default_catalog,
+            default_schema=default_schema,
+        )
+        cols = by_key.get(resolved_id.normalized_key(dialect))
+        if cols is not None:
+            return cols
+    if item.binding_name:
+        binding_id = _ref_to_identifier(item.binding_name, dialect=dialect)
+        if binding_id is not None:
+            return by_key.get(binding_id.normalized_key(dialect))
+    return None
+
+
+def _derive_cli_staging_cols(
+    item: LoadedStagingMapping,
+    src_cols: Mapping[str, str] | None,
+) -> dict[str, str] | None:
+    if item.column_mapping:
+        return {
+            out_col: (src_cols.get(in_col, 'UNKNOWN') if src_cols else 'UNKNOWN')
+            for out_col, in_col in item.column_mapping.items()
+        }
+    if item.projected_columns:
+        return {
+            col: (src_cols.get(col, 'UNKNOWN') if src_cols else 'UNKNOWN')
+            for col in item.projected_columns
+        }
+    if src_cols:
+        return dict(src_cols)
+    return None
+
+
+def _register_staging_mapping_schemas(
+    staging_mappings: Sequence[LoadedStagingMapping],
+    *,
+    expanded: dict[TableIdentifier, dict[str, str]],
+    by_key: dict[tuple[str | None, str | None, str], dict[str, str]],
+    by_unqualified: dict[str, list[str]],
+    dialect: AnalysisDialect,
+    default_catalog: str | None,
+    default_schema: str | None,
+) -> None:
+    for _ in range(max(1, len(staging_mappings))):
+        changed = False
+        for item in staging_mappings:
+            staging_id = _ref_to_identifier(item.staging_table, dialect=dialect)
+            if staging_id is None:
+                continue
+            staging_key = staging_id.normalized_key(dialect)
+            if staging_key in by_key:
+                continue
+            src_cols = _lookup_mapping_source_cols(
+                item,
+                by_key,
+                dialect=dialect,
+                default_catalog=default_catalog,
+                default_schema=default_schema,
+            )
+            derived = _derive_cli_staging_cols(item, src_cols)
+            if not derived:
+                continue
+            expanded[staging_id] = derived
+            by_key[staging_key] = derived
+            by_unqualified.setdefault(staging_key[2], []).append(
+                staging_id.qualified_name
+            )
+            changed = True
+        if not changed:
+            break
 
 
 def _register_binding_aliases(
@@ -714,6 +883,7 @@ def _run_analysis(
     sql: str,
     *,
     dialect: AnalysisDialect,
+    staging_mappings: Sequence[LoadedStagingMapping] = (),
 ) -> tuple[SQLAnalysisResult, _SchemaPrep, list[dict[str, Any]]]:
     from airsql.analysis import analyze_sql, bind_sql_sources  # noqa: PLC0415
 
@@ -739,6 +909,7 @@ def _run_analysis(
         dialect=dialect,
         default_catalog=resolved.default_catalog,
         default_schema=resolved.default_schema,
+        staging_mappings=staging_mappings,
     )
     analysis = analyze_sql(
         sql,
@@ -1457,21 +1628,281 @@ def _explain_error_payload(
     )
 
 
+def _serialize_traced_output_columns(
+    analysis: SQLAnalysisResult,
+    traced: StagedColumnLineageResult,
+) -> list[dict[str, Any]]:
+    traced_by_ordinal = {col.ordinal: col for col in traced.output_columns}
+    out: list[dict[str, Any]] = []
+    for col in analysis.output_columns:
+        traced_col = traced_by_ordinal.get(col.ordinal)
+        if traced_col is not None:
+            traced_dict = traced_col.to_dict()
+            entry: dict[str, Any] = {
+                'name': traced_dict['name'],
+                'ordinal': traced_dict['ordinal'],
+                'is_star': traced_dict['is_star'],
+                'is_computed': traced_dict['is_computed'],
+                'lineage_complete': traced_dict['lineage_complete'],
+                'lineage_status': traced_dict['lineage_status'],
+                'source_columns': traced_dict['source_columns'],
+                'via_staging_tables': traced_dict['via_staging_tables'],
+            }
+        else:
+            entry = {
+                'name': col.name,
+                'ordinal': col.ordinal,
+                'is_star': col.is_star,
+                'is_computed': col.is_computed,
+                'lineage_complete': col.lineage_complete,
+                'lineage_status': 'complete' if col.lineage_complete else 'unknown',
+                'source_columns': [ref.to_dict() for ref in col.source_columns],
+                'via_staging_tables': [],
+            }
+        if (
+            col.expression_sql
+            and redact_secrets(col.expression_sql) != col.expression_sql
+        ):
+            entry['expression_sql'] = '[REDACTED]'
+        out.append(entry)
+    return out
+
+
+def _combine_lineage_status(
+    analysis: SQLAnalysisResult,
+    traced: StagedColumnLineageResult,
+    *,
+    has_errors: bool,
+) -> tuple[
+    Literal['complete', 'partial', 'unknown'],
+    Literal['column', 'partial_column', 'dataset_only'],
+]:
+    base_status = _compute_lineage_status(analysis, has_errors=has_errors)
+    if traced.lineage_status == 'unknown':
+        status: Literal['complete', 'partial', 'unknown'] = 'unknown'
+    elif traced.lineage_status == 'partial' or has_errors or base_status != 'complete':
+        if not traced.edges and (
+            analysis.has_unresolved_stars
+            or any(not col.lineage_complete for col in traced.output_columns)
+        ):
+            status = 'unknown'
+        else:
+            status = 'partial'
+    else:
+        status = 'complete'
+    if status == 'complete':
+        level: Literal['column', 'partial_column', 'dataset_only'] = 'column'
+    elif traced.edges:
+        level = 'partial_column'
+    else:
+        level = 'dataset_only'
+    return status, level
+
+
+def _declared_ref_from_mapping(
+    item: LoadedStagingMapping,
+    *,
+    dialect: AnalysisDialect,
+) -> LogicalDatasetRef | None:
+    from airsql.analysis import (  # noqa: PLC0415
+        LogicalDatasetRef,
+        is_transient_staging_table,
+    )
+
+    if is_transient_staging_table(item.source_table):
+        return None
+    src_dialect = _DIALECT_ALIASES.get(
+        (item.source_dialect or '').strip().lower(), dialect
+    )
+    ident = _ref_to_identifier(item.source_table, dialect=src_dialect)
+    if ident is None or is_transient_staging_table(ident):
+        return None
+    stg_ident = _ref_to_identifier(item.staging_table, dialect=dialect)
+    stg_label = (
+        stg_ident.qualified_name
+        if stg_ident is not None
+        else (
+            item.staging_table
+            if isinstance(item.staging_table, str)
+            else item.staging_table.table_name
+        )
+    )
+    is_str = isinstance(item.source_table, str)
+    return LogicalDatasetRef(
+        identifier=ident,
+        conn_id=None if is_str else item.source_table.conn_id,
+        asset_uri=None if is_str else item.source_table.get_asset_uri(),
+        binding_name=item.binding_name,
+        engine=None if is_str else item.source_table.db_type,
+        staged=item.mode == 'staged',
+        via_staging_tables=(stg_label,),
+    )
+
+
+def _declared_logical_sources(
+    resolved: _ResolvedInput,
+    *,
+    staging_mappings: Sequence[LoadedStagingMapping] = (),
+) -> list[dict[str, Any]]:
+    has_def_sources = resolved.definition is not None and bool(
+        resolved.definition.sources
+    )
+    if not has_def_sources and not staging_mappings:
+        return []
+    from airsql.analysis import (  # noqa: PLC0415
+        LogicalDatasetRef,
+        is_transient_staging_table,
+    )
+
+    dialect = _DIALECT_ALIASES.get(
+        resolved.authored_dialect.strip().lower(), 'postgres'
+    )
+    refs: list[LogicalDatasetRef] = []
+    if resolved.definition is not None:
+        for binding_name, table in resolved.definition.sources.items():
+            if is_transient_staging_table(table):
+                continue
+            ident = _safe_table_identifier(table, dialect=dialect)
+            if ident is None or is_transient_staging_table(ident):
+                continue
+            refs.append(
+                LogicalDatasetRef(
+                    identifier=ident,
+                    conn_id=table.conn_id,
+                    asset_uri=table.get_asset_uri(),
+                    binding_name=binding_name,
+                    engine=table.db_type,
+                    staged=False,
+                )
+            )
+    for item in staging_mappings:
+        ref = _declared_ref_from_mapping(item, dialect=dialect)
+        if ref is not None:
+            refs.append(ref)
+    merged: dict[
+        tuple[tuple[str | None, str | None, str], str, str], LogicalDatasetRef
+    ] = {}
+    for ref in refs:
+        key = (
+            ref.identifier.normalized_key(dialect),
+            ref.conn_id or '',
+            ref.binding_name or '',
+        )
+        existing = merged.get(key)
+        if existing is None:
+            merged[key] = ref
+            continue
+        via = tuple(
+            dict.fromkeys((*existing.via_staging_tables, *ref.via_staging_tables))
+        )
+        merged[key] = LogicalDatasetRef(
+            identifier=existing.identifier,
+            conn_id=existing.conn_id or ref.conn_id,
+            asset_uri=existing.asset_uri or ref.asset_uri,
+            binding_name=existing.binding_name or ref.binding_name,
+            engine=existing.engine or ref.engine,
+            staged=existing.staged or ref.staged,
+            via_staging_tables=via,
+        )
+    ordered = sorted(
+        merged.values(),
+        key=lambda r: (
+            r.identifier.qualified_name,
+            r.conn_id or '',
+            r.binding_name or '',
+        ),
+    )
+    return [ref.to_dict() for ref in ordered]
+
+
+def _optional_cross_engine_plan(
+    inp: CLICommandInput,
+    resolved: _ResolvedInput,
+    sql: str,
+) -> SQLExecutionPlan | None:
+    definition = resolved.definition
+    if (
+        definition is None
+        or not definition.has_cross_engine_spec
+        or not definition.sources
+    ):
+        return None
+    from airsql.analysis.types import SQLAnalysisError  # noqa: PLC0415
+    from airsql.planner.cross_engine import (  # noqa: PLC0415
+        CrossEnginePlanError,
+        plan_cross_engine_sql,
+    )
+
+    try:
+        request = _build_definition_plan_request(inp, resolved, sql)
+        return plan_cross_engine_sql(request)
+    except (SQLAnalysisError, CrossEnginePlanError, CLIUsageError, ValueError):
+        return None
+
+
 def run_lineage(inp: CLICommandInput) -> tuple[dict[str, Any], ExitCode]:
     """Extract deterministic offline source, CTE, and column lineage."""
     resolved = _resolve_input(inp)
+    loaded_mappings = _merge_staging_mappings(inp, resolved.definition)
     if resolved.sql is None:
-        return _missing_sql_response('lineage', resolved)
+        return _missing_sql_response(
+            'lineage', resolved, staging_mappings=loaded_mappings
+        )
 
+    from airsql.analysis import trace_staged_column_lineage  # noqa: PLC0415
     from airsql.analysis.types import SQLAnalysisError  # noqa: PLC0415
 
     try:
         authored = _normalize_dialect_name(resolved.authored_dialect)
-        analysis, _prep, diags = _run_analysis(resolved, resolved.sql, dialect=authored)
+        analysis, prep, diags = _run_analysis(
+            resolved,
+            resolved.sql,
+            dialect=authored,
+            staging_mappings=loaded_mappings,
+        )
+        analysis_mappings = _to_analysis_staging_mappings(
+            loaded_mappings, dialect=authored
+        )
     except SQLAnalysisError as exc:
         diag, exit_code = _error_from_analysis(exc)
-        return _lineage_error_payload(resolved, diag, exit_code=exit_code)
+        return _lineage_error_payload(
+            resolved,
+            diag,
+            exit_code=exit_code,
+            staging_mappings=loaded_mappings,
+        )
 
+    optional_plan = _optional_cross_engine_plan(inp, resolved, resolved.sql)
+    table_bindings = (
+        resolved.definition.sources
+        if resolved.definition is not None and resolved.definition.sources
+        else None
+    )
+    traced = trace_staged_column_lineage(
+        resolved.sql,
+        dialect=authored,
+        schema=prep.analysis_schema or _as_schema_catalog(resolved.schemas),
+        default_catalog=resolved.default_catalog,
+        default_schema=resolved.default_schema,
+        table_bindings=table_bindings,
+        staging_mappings=analysis_mappings,
+        destination=(
+            resolved.definition.destination if resolved.definition is not None else None
+        ),
+        plan=optional_plan,
+        strict=False,
+    )
+    diags.extend(
+        _diagnostic(
+            code=diag.code.value,
+            severity=diag.severity.value,
+            message=diag.message,
+            source=diag.source,
+            column=diag.column,
+            scope_path=diag.scope_path,
+        )
+        for diag in traced.diagnostics
+    )
     sorted_diags = _sort_diagnostics(diags)
     has_errors = _has_blocking_diagnostics(
         sorted_diags,
@@ -1479,22 +1910,28 @@ def run_lineage(inp: CLICommandInput) -> tuple[dict[str, Any], ExitCode]:
         strict_stars=inp.strict_stars,
     )
     exit_code = ExitCode.VALIDATION_ERROR if has_errors else ExitCode.OK
-    lineage_status = _compute_lineage_status(analysis, has_errors=has_errors)
+    lineage_status, lineage_level = _combine_lineage_status(
+        analysis, traced, has_errors=has_errors
+    )
     payload: dict[str, Any] = {
         'schema_version': _SCHEMA_VERSION,
         'command': 'lineage',
         'ok': not has_errors,
         'status': lineage_status,
         'lineage_status': lineage_status,
+        'lineage_level': lineage_level,
+        'plan_mode': traced.plan_mode,
         'exit_code': int(exit_code),
         'offline': True,
         'dialect': authored,
         'destination': _format_destination(resolved.definition),
+        'logical_sources': [src.to_dict() for src in traced.logical_sources],
+        'staging_steps': [step.to_dict() for step in traced.staging_steps],
         'sources': _serialize_sources(analysis),
         'unique_sources': _serialize_unique_sources(analysis),
         'ctes': _serialize_ctes(analysis),
-        'output_columns': _serialize_output_columns(analysis),
-        'edges': _serialize_edges(analysis),
+        'output_columns': _serialize_traced_output_columns(analysis, traced),
+        'edges': [edge.to_dict() for edge in traced.edges],
         'diagnostics': sorted_diags,
         'runtime_facts': offline_runtime_facts(has_templates=resolved.has_templates),
         'error': _summarize_error(
@@ -1509,6 +1946,7 @@ def _lineage_error_payload(
     diag: dict[str, Any],
     *,
     exit_code: ExitCode,
+    staging_mappings: Sequence[LoadedStagingMapping] = (),
 ) -> tuple[dict[str, Any], ExitCode]:
     return (
         {
@@ -1517,10 +1955,16 @@ def _lineage_error_payload(
             'ok': False,
             'status': 'unknown',
             'lineage_status': 'unknown',
+            'lineage_level': 'dataset_only',
+            'plan_mode': 'unknown',
             'exit_code': int(exit_code),
             'offline': True,
             'dialect': resolved.authored_dialect,
             'destination': _format_destination(resolved.definition),
+            'logical_sources': _declared_logical_sources(
+                resolved, staging_mappings=staging_mappings
+            ),
+            'staging_steps': [],
             'sources': [],
             'unique_sources': [],
             'ctes': [],
