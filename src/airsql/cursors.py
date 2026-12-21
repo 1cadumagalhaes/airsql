@@ -296,6 +296,14 @@ def _check_no_secret(text: str, label: str) -> None:
             raise CursorConfigurationError(f'{label} appears to contain a credential')
 
 
+def _validate_template_upper_bound(value: str) -> None:
+    if not value.strip():
+        raise CursorConfigurationError('upper_bound template cannot be empty')
+    _check_no_control_chars(value, 'upper_bound')
+    _check_no_injection(value, 'upper_bound')
+    _check_no_secret(value, 'upper_bound')
+
+
 def _validate_safe_optional_str(value: object, label: str) -> str | None:
     if value is None:
         return None
@@ -1277,7 +1285,12 @@ class IncrementalCursor:
             )
         self._validate_watermark_options()
         if self.upper_bound is not None:
-            normalize_cursor_value(self.upper_bound, self.spec.value_type)
+            if isinstance(self.upper_bound, str) and (
+                '{{' in self.upper_bound or '}}' in self.upper_bound
+            ):
+                _validate_template_upper_bound(self.upper_bound)
+            else:
+                normalize_cursor_value(self.upper_bound, self.spec.value_type)
 
     def _validate_watermark_options(self) -> None:
         strategy = self.watermark_strategy

@@ -128,6 +128,8 @@ _TABLE_WRITE_POP_KEYS = (
     'approval_token',
     'approval_secret_key',
     'staged_validation',
+    'cursor',
+    'cursor_store',
 )
 
 
@@ -344,6 +346,12 @@ class _SQLCallableMixin(DecoratedOperator):
         self.op_args = _ops._resolve_inputs(self.op_args, context, input_render_fn)
         self.op_kwargs = _ops._resolve_inputs(self.op_kwargs, context, input_render_fn)
         bound_args = _bound_args(self.python_callable, self.op_args, self.op_kwargs)
+        if getattr(self, 'cursor', None) is not None:
+            _ops._render_cursor_deferred_fields(
+                cast('Any', self), context, jinja_env, extra_vars=bound_args
+            )
+            self._fields_rendered = True
+            return
         _ops._render_sql(
             cast('Any', self),
             context,
@@ -375,41 +383,89 @@ class _SQLCallableMixin(DecoratedOperator):
     def execute(self, context: 'Context') -> Any:  # noqa: ANN401
         """Materialize the SQL for this attempt, then run the concrete operator."""
         ctx = cast('Mapping[str, Any]', context)
-        if not self._fields_rendered:
-            self.render_template_fields(ctx)
-        raw_sql, file_vars, bound_args = self._materialize_sql(ctx)
-        rctx = _render_context(
-            ctx, file_vars, self.template_vars, bound_args, self.source_table
-        )
-        render_fn = _ops._make_renderer(self, rctx, self._jinja_env)
-        self.sql = cast('str', _ops._rv(raw_sql, render_fn))
-        return super().execute(context)  # type: ignore[misc]
+        if getattr(self, 'cursor', None) is None:
+            if not self._fields_rendered:
+                self.render_template_fields(ctx)
+            raw_sql, file_vars, bound_args = self._materialize_sql(ctx)
+            rctx = _render_context(
+                ctx, file_vars, self.template_vars, bound_args, self.source_table
+            )
+            render_fn = _ops._make_renderer(self, rctx, self._jinja_env)
+            self.sql = cast('str', _ops._rv(raw_sql, render_fn))
+            return super().execute(context)  # type: ignore[misc]
+        op = cast('Any', self)
+        try:
+            if not self._fields_rendered:
+                self.render_template_fields(ctx)
+            cursor_vars = op._prepare_cursor_for_execution(ctx)
+            if op._is_duplicate_noop_cursor():
+                return op._finish_duplicate_noop_retry()
+            raw_sql, file_vars, bound_args = self._materialize_sql(
+                ctx, extra_context=cursor_vars
+            )
+            merged_args = {**bound_args, **cursor_vars}
+            rctx = _render_context(
+                ctx, file_vars, self.template_vars, merged_args, self.source_table
+            )
+            render_fn = _ops._make_renderer(self, rctx, self._jinja_env)
+            self.sql = cast('str', _ops._rv(raw_sql, render_fn))
+            op._cursor_sql_rendered = True
+            if op.query_params is not None:
+                op.query_params = cast(
+                    'dict[str, Any]', _ops._rv(op.query_params, render_fn)
+                )
+            _ops._render_where_and_mode(self, render_fn)
+            if op.cursor is not None and op.cursor.watermark_sql is not None:
+                op._cursor_rendered_watermark_sql = op._render_cursor_watermark_sql(
+                    rctx, cursor_vars
+                )
+            return super().execute(context)  # type: ignore[misc]
+        except _ops._DEFERRED_CLS:
+            raise
+        except BaseException as exc:
+            op._abort_active_cursor(type(exc).__name__)
+            raise
 
     def _materialize_sql(
-        self, context: Mapping[str, Any]
+        self,
+        context: Mapping[str, Any],
+        *,
+        extra_context: Mapping[str, Any] | None = None,
     ) -> tuple[str, dict[str, Any], dict[str, Any]]:
         args = tuple(self.op_args or ())
         op_kwargs = dict(self.op_kwargs or {})
         provider = self.definition.provider
         if isinstance(provider, SQLFileSource):
             bound = _bound_args(self.python_callable, args, op_kwargs)
-            return self._read_sql_file(provider, context, bound), {}, bound
+            return (
+                self._read_sql_file(provider, context, bound, extra_vars=extra_context),
+                {},
+                bound,
+            )
         # Seed with the call kwargs: ``context_merge`` swaps an empty context
         # for a new dict, so an empty runtime context would drop them.
         call_context: dict[str, Any] = {**op_kwargs, **dict(context)}
+        if extra_context:
+            call_context.update(extra_context)
         context_merge(cast('Context', call_context), op_kwargs)
         call_kwargs = determine_kwargs(self.python_callable, args, call_context)
         bound = _bound_args(self.python_callable, args, call_kwargs)
         result = self.python_callable(*args, **call_kwargs)
-        raw_sql, file_vars = self._materialize_callable_result(result, context, bound)
+        raw_sql, file_vars = self._materialize_callable_result(
+            result, context, bound, extra_vars=extra_context
+        )
         return raw_sql, file_vars, bound
 
     def _path_renderer(
         self,
         context: Mapping[str, Any],
         bound: Mapping[str, Any],
+        *,
+        extra_vars: Mapping[str, Any] | None = None,
     ) -> Callable[[str], str]:
         path_rctx: dict[str, Any] = {**dict(context), **self.template_vars, **bound}
+        if extra_vars:
+            path_rctx.update(extra_vars)
         if 'params' in path_rctx:
             path_rctx['params'] = _ops._sanitize_template_values(path_rctx['params'])
         return _ops._make_renderer(self, path_rctx, self._jinja_env)
@@ -419,8 +475,10 @@ class _SQLCallableMixin(DecoratedOperator):
         result: object,
         context: Mapping[str, Any],
         bound: Mapping[str, Any],
+        *,
+        extra_vars: Mapping[str, Any] | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        render_fn = self._path_renderer(context, bound)
+        render_fn = self._path_renderer(context, bound, extra_vars=extra_vars)
         if isinstance(result, str):
             self.last_active_bundle = None
             self.last_bundle_artifact = None
@@ -478,8 +536,10 @@ class _SQLCallableMixin(DecoratedOperator):
         provider: SQLFileSource,
         context: Mapping[str, Any],
         bound: Mapping[str, Any],
+        *,
+        extra_vars: Mapping[str, Any] | None = None,
     ) -> str:
-        render_fn = self._path_renderer(context, bound)
+        render_fn = self._path_renderer(context, bound, extra_vars=extra_vars)
         raw_sql, active_bundle, paired_artifact = resolve_file_artifact(
             provider,
             render_fn=render_fn,
