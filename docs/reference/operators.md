@@ -30,6 +30,15 @@ When `SQLToTableOperator` (and its subclasses such as `SQLQueryOperator` or `SQL
 
 See the [Planner API Reference](planner.md#cross-database-join-materialization-with-minimal-staging-62) and the [Query Guide](../usage/query/index.md#cross-database-joins-and-bigquery-federation) for details.
 
+## Asset Outlets, Write Metrics, and OpenLineage
+
+- **Canonical asset URIs:** `SQLToTableOperator`, `DataFrameToTableOperator`, `_SQLExportOperator`, `_SQLLoadOperator`, and `@sql.*` decorators emit canonical `airsql://database/<conn_id>/<fq_table>` outlets deterministically without connection lookups.
+- **Measured write metrics:** On real writes, operators publish `operation`, `rows` (`rows_extracted` for export operators, `rows_loaded` for writes/loads), `duration` (seconds, rounded to 4 decimals), and `bytes` (when available) to the exact matching `outlet_events[asset].extra`. SQL text, credentials/secrets, and unmeasured defaults (such as DDL row counts) are excluded.
+- **Dry-run, zero-row, and deferred semantics:** `dry_run=True` suppresses AirSQL-managed auto-outlets while preserving explicit user-supplied `outlets=[...]` (with no fabricated metrics). Real executed writes affecting 0 rows (`dry_run=False`, `rows_loaded=0`) still emit an `AssetEvent` with `rows: 0`. On deferrable BigQuery tasks, outlets and metrics are emitted once in `execute_complete()` upon final success.
+- **Lazy OpenLineage facets:** `get_openlineage_facets_on_start()` and `get_openlineage_facets_on_complete()` lazily import `openlineage` only when `airsql[openlineage]` is installed, extract `SchemaDatasetFacet` from `Table.schema_fields` and DataFrame dtypes, and unconditionally filter transient `_airsql_xstg_*` and `_airsql_xjoin_*` staging URIs.
+
+See [Core Concepts](../core-concepts.md#asset-lineage-write-metrics-and-dry-run-semantics) for the full canonical URI contract, legacy migration notes, and OpenLineage details.
+
 ## BaseSQLOperator
 
 ::: airsql.operators.BaseSQLOperator

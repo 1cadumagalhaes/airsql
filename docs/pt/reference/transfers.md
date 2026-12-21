@@ -5,6 +5,16 @@ description: "Referência da API para os operadores de transferência entre BigQ
 
 # Referência da API de Transferências
 
+## Assets, Métricas de Escrita e OpenLineage
+
+Todos os operadores de transferência (`PostgresToGCSOperator`, `GCSToPostgresOperator`, `PostgresToBigQueryOperator`, `BigQueryToPostgresOperator`, `BigQueryCopyTableOperator`, `BigQueryLoadRecordsOperator`, `MultiTransferOperator` e `MultiTransferWatcherSensor`) usam `emit_asset=True` por padrão:
+
+- **URIs canônicas e filtragem de staging:** tabelas de destino emitem URIs `airsql://database/<conn_id>/<fq_table>` (idênticas a `Table.as_asset()`) junto a URIs de storage (como `gs://...`), filtrando incondicionalmente URIs transitórias (`_airsql_xstg_*` e `_airsql_xjoin_*`) tanto em ativos inferidos quanto explícitos.
+- **Métricas em `outlet_events` e supressão em dry-run/no-op:** escritas reais publicam `operation`, `rows` (usando `rows_extracted` em `PostgresToGCSOperator` e `rows_loaded` nos demais), `duration` e `bytes` na entrada correspondente de `outlet_events[asset].extra`. Em `dry_run=True`, `BigQueryLoadRecordsOperator(records=[])` e itens falhos, ignorados ou em dry-run no `MultiTransferOperator` / `MultiTransferWatcherSensor`, os auto-outlets gerenciados pelo AirSQL são suprimidos enquanto `outlets` explícitos definidos por você são preservados.
+- **OpenLineage sob demanda:** facets de esquema (`Dataset` + `SchemaDatasetFacet`) são extraídos de forma *lazy* apenas quando `airsql[openlineage]` está instalado, sem importações no parse da DAG.
+
+Consulte também o [Guia de Transferências](../usage/transfers/index.md) e [Conceitos Fundamentais](../core-concepts.md).
+
 ## PostgresToGCSOperator
 
 ::: airsql.transfers.postgres_gcs.PostgresToGCSOperator

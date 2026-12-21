@@ -71,7 +71,7 @@ analysis = analyze_user_behavior(
 
 Para tabelas temporárias no PostgreSQL, `temporary=True` suporta `temporary_mode='schema'` (padrão, usando `temp_schema`) ou `temporary_mode='session'` (tabela temporária de sessão sem schema). Veja os detalhes, trade-offs e exemplos em [Tabelas Temporárias no PostgreSQL](#tabelas-temporarias-no-postgresql).
 
-Toda `Table` também gera um Airflow `Asset` via `.as_asset()` / `.get_asset_uri()` no formato unificado `airsql://{dialect}/{conn_id}/{fq_table}`.
+Toda `Table` também gera um Airflow `Asset` via `.as_asset()` / `.get_asset_uri()` no formato canônico `airsql://database/<conn_id>/<fq_table>`. Veja os detalhes completos de linhagem, métricas e dry-run em [Linhagem de Assets, Métricas de Escrita e Semântica de Dry-Run](#linhagem-de-assets-metricas-de-escrita-e-semantica-de-dry-run).
 
 ## Tabelas Temporárias no PostgreSQL
 
@@ -280,6 +280,50 @@ session_tmp = Table(
 ```
 
 Nesse passo a tabela passa a viver em `pg_temp_*`, é limpa automaticamente no fim da sessão e não exige schema dedicado. Em troca, todas as operações sobre ela precisam acontecer na mesma conexão/sessão (normalmente dentro da mesma task, com `with backend.session():`). Se o seu fluxo hoje compartilha a tabela temporária entre tasks ou conexões diferentes, permaneça no modo `schema` do Passo 2.
+
+## Linhagem de Assets, Métricas de Escrita e Semântica de Dry-Run
+
+O AirSQL integra-se nativamente ao modelo de `Asset` do Airflow e opcionalmente ao OpenLineage, com geração determinística de URIs, publicação segura de métricas medidas e supressão automática em execuções sem escrita real.
+
+### Contrato canônico de Asset URI
+
+`Table.get_asset_uri()`, `Table.as_asset()`, `build_asset_uri()` e todos os operadores de transferência emitem o formato canônico:
+
+```text
+airsql://database/<conn_id>/<fq_table>
+```
+
+Esse contrato é determinístico e independente de contexto: funciona de forma idêntica durante o parsing da DAG, em testes unitários e em tempo de execução, sem chamar `BaseHook.get_connection()` e sem inferir dialeto por substrings do `conn_id`.
+
+- **Normalização de `project` no BigQuery:** quando `project` é informado em uma tabela não PostgreSQL (como BigQuery), `build_asset_uri()` normaliza `<fq_table>` para `<project>.<dataset>.<table>` (substituindo o prefixo se `table_name` tiver três partes ou prefixando se tiver duas). No PostgreSQL (`dialect='postgres'`), `project` é ignorado.
+- **Isolamento por conexão:** o `<conn_id>` faz parte da URI, portanto tabelas com o mesmo `table_name` em conexões distintas produzem `Asset`s separados (por exemplo, `airsql://database/pg_staging/analytics.orders` vs `airsql://database/pg_prod/analytics.orders`).
+
+!!! note "Migração de URIs legadas"
+    Versões anteriores podiam emitir URIs com prefixo de dialeto (`airsql://postgres/...` ou `airsql://bigquery/...`). DAGs consumidoras agendadas por URI literal devem migrar para `Table(...).as_asset()` ou para o formato canônico `airsql://database/<conn_id>/<fq_table>`. O parser OpenLineage (`_parse_asset_uri`) mantém retrocompatibilidade ao interpretar URIs legadas prefixadas por dialeto.
+
+### Métricas de escrita em `outlet_events`
+
+Ao concluir uma escrita real com sucesso, os operadores do AirSQL anexam metadados medidos na entrada correspondente de `outlet_events[asset].extra`:
+
+- `operation`: nome da operação executada (por exemplo, modo de escrita ou transferência).
+- `rows`: contagem de linhas medida — usando `rows_extracted` em operadores de exportação (como `PostgresToGCSOperator`) e `rows_loaded` em cargas e escritas em tabela.
+- `duration`: duração medida em segundos, arredondada para 4 casas decimais.
+- `bytes`: volume em bytes quando disponível via `bytes_processed` ou `file_size_mb`.
+
+Texto SQL, credenciais e segredos (redigidos) nunca são gravados em `extra`. Valores padrão fabricados ou não medidos também são omitidos — por exemplo, operações DDL (`ExecuteDDL`) ou cópias sem contagem medida não incluem `rows`.
+
+### Dry-run, no-op, zero linhas, falha, skip e `outlets` explícitos
+
+| Cenário | Comportamento de Assets e `outlet_events` |
+|---|---|
+| `dry_run=True` ou `BigQueryLoadRecordsOperator(records=[])` | Suprime auto-outlets gerenciados pelo AirSQL antes de retornar, garantindo **zero** eventos de asset emitidos pelo AirSQL e **não** disparando DAGs consumidoras agendadas por `Asset` (inclusive quando o destino usa templates Jinja). |
+| Task com falha ou ignorada (`AirflowSkipException`) | Emite zero eventos de asset; o Airflow só materializa `outlet_events` quando a task termina com sucesso (ressalva: em execuções com sucesso parcial que concluem sem erro, apenas outlets não suprimidos são emitidos). |
+| Escrita real (`dry_run=False`) afetando 0 linhas | A operação foi executada de fato, portanto **emite** `AssetEvent` normalmente com `rows: 0` em `extra`. |
+| `outlets=[...]` explícitos do usuário | Sempre preservados (nunca removidos em `dry_run=True`), sem anexar métricas fabricadas do AirSQL durante dry-run. |
+
+### OpenLineage opcional e *lazy* (`airsql[openlineage]`)
+
+O suporte a OpenLineage é estritamente opcional e importado sob demanda (*lazy*): o pacote `openlineage` nunca é importado durante o parsing da DAG. Quando `airsql[openlineage]` está instalado, os operadores SQL, de DataFrame e de transferência emitem `Dataset` e `SchemaDatasetFacet` com base nos esquemas disponíveis, filtrando incondicionalmente URIs transitórias de staging (`_airsql_xstg_*` e `_airsql_xjoin_*`).
 
 ## Contratos de Schema
 

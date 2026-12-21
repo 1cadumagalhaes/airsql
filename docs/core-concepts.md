@@ -40,7 +40,7 @@ Tables can represent various database objects:
 - Partitioned tables (BigQuery `partition_by`/`partition_type` and PostgreSQL `postgres_partition_by`/`postgres_partition_type`)
 - Sharded tables
 
-Every `Table` also builds an Airflow `Asset` via `.as_asset()` / `.get_asset_uri()` using the unified URI format `airsql://{dialect}/{conn_id}/{fq_table}`, and can optionally carry a `schema_contract` enforced before materialization — see [Schema Contracts](#schema-contracts).
+Every `Table` also builds an Airflow `Asset` via `.as_asset()` / `.get_asset_uri()` using the canonical URI format `airsql://database/<conn_id>/<fq_table>` — see [Asset Lineage, Write Metrics, and Dry-Run Semantics](#asset-lineage-write-metrics-and-dry-run-semantics) — and can optionally carry a `schema_contract` enforced before materialization — see [Schema Contracts](#schema-contracts).
 
 ### Cross-Database References
 
@@ -65,6 +65,47 @@ summary = summarize_users(
 ```
 
 For moving query results across different connections, use `@sql.extract_and_load`, `@sql.extract_and_merge`, or the GCS-staged [transfer operators](usage/transfers/index.md).
+
+## Asset Lineage, Write Metrics, and Dry-Run Semantics
+
+### Canonical Asset URI Contract
+
+`Table.get_asset_uri()`, `Table.as_asset()`, `build_asset_uri()`, and all AirSQL transfer operators emit the canonical, deterministic, context-independent URI format:
+
+```text
+airsql://database/<conn_id>/<fq_table>
+```
+
+- **No parse-time connection lookups:** URIs are computed identically at DAG parse time, in unit tests, and at task runtime without calling `BaseHook.get_connection()` or guessing dialect from `conn_id` substrings.
+- **BigQuery `project` normalization:** When `project` is set on a non-PostgreSQL table, `build_asset_uri()` normalizes 2-part (`dataset.table`) and 3-part (`old_project.dataset.table`) names to `<project>.<dataset>.<table>`. For PostgreSQL (`dialect='postgres'`), `project` is ignored.
+- **Connection isolation:** Two tables with the same `table_name` on different `conn_id`s always produce distinct URIs (`airsql://database/conn_a/public.orders` vs `airsql://database/conn_b/public.orders`).
+
+!!! note "Legacy URI migration"
+    Earlier versions could produce dialect-prefixed URIs such as `airsql://postgres/...` or `airsql://bigquery/...`. Downstream asset-scheduled DAGs referencing literal URI strings should migrate to `Table(...).as_asset()` or `airsql://database/<conn_id>/<fq_table>`. Internal OpenLineage URI parsing (`_parse_asset_uri`) remains backwards-compatible with legacy dialect-prefixed URIs.
+
+### Write Metrics on `outlet_events`
+
+On real, successful writes, AirSQL attaches measured metadata to the matching `outlet_events[asset].extra` mapping:
+
+| Key | Description |
+|-----|-------------|
+| `operation` | Operation name (e.g., `load`, `export`, `bigquery_copy`, `bigquery_load`, `postgres_to_bigquery`, `bigquery_to_postgres`). |
+| `rows` | Measured row count (`rows_extracted` on export operators; `rows_loaded` on writes and loads). |
+| `duration` | Measured execution duration in seconds, rounded to 4 decimal places. |
+| `bytes` | Measured byte count when available from `bytes_processed` or `file_size_mb` (converted with `1024 * 1024`). |
+
+SQL text and credentials/secrets are never emitted (operation strings containing SQL statement prefixes or semicolons are dropped, and common secret patterns are redacted). Unmeasured or fabricated defaults are omitted — for example, DDL statements and unmeasured copy operations do not emit `rows`.
+
+### Dry-Run, No-Op, Zero-Row, Failure, Skip, and Explicit Outlets
+
+- **Dry runs and empty no-ops:** `dry_run=True` (and `BigQueryLoadRecordsOperator(records=[])`) suppresses AirSQL-managed auto-outlets before returning, so Airflow emits **zero** AirSQL asset events and does **not** trigger downstream asset-scheduled consumer DAGs (including with Jinja-templated destinations).
+- **Failures and skips:** Failed tasks and skipped tasks (`AirflowSkipException`) emit zero asset events. Airflow only emits `outlet_events` on task success (if a task writes partially before failing, no outlet event is emitted).
+- **Zero-row real writes:** Real executed writes that affect 0 rows (`dry_run=False`, `rows_loaded=0`) **do** emit an `AssetEvent` with `rows: 0`.
+- **Explicit user outlets:** User-supplied `outlets=[...]` are always preserved — AirSQL never removes them on `dry_run=True` and never attaches fabricated metrics to them during dry runs.
+
+### Optional Lazy OpenLineage (`airsql[openlineage]`)
+
+OpenLineage integration is strictly optional and lazily imported (`openlineage` is never imported at DAG parse time). When `airsql[openlineage]` is installed, SQL, DataFrame, and transfer operators emit OpenLineage `Dataset` objects with `SchemaDatasetFacet` when column schemas are available, while unconditionally filtering transient `_airsql_xstg_*` and `_airsql_xjoin_*` staging URIs.
 
 ## PostgreSQL Temporary Tables
 

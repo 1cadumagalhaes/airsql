@@ -5,6 +5,14 @@ description: "API reference for the transfer operators across BigQuery, PostgreS
 
 # Transfers API Reference
 
+All transfer operators (`PostgresToGCSOperator`, `GCSToPostgresOperator`, `PostgresToBigQueryOperator`, `BigQueryToPostgresOperator`, `BigQueryCopyTableOperator`, `BigQueryLoadRecordsOperator`, `MultiTransferOperator`, and `MultiTransferWatcherSensor`) default to `emit_asset=True`:
+
+- **Canonical asset URIs:** Table outlets emit `airsql://database/<conn_id>/<fq_table>` (matching `Table.as_asset()`) alongside storage URIs (`gs://...`, etc.). Transient staging URIs (`_airsql_xstg_*`, `_airsql_xjoin_*`) are stripped unconditionally from both inferred and explicit assets.
+- **Write metrics and dry-run handling:** Real writes publish measured `operation`, `rows` (`rows_extracted` on `PostgresToGCSOperator`, `rows_loaded` on loads/writes), `duration`, and `bytes` to matching `outlet_events[asset].extra`. `dry_run=True`, `BigQueryLoadRecordsOperator(records=[])`, and failed, skipped, or dry-run items in `MultiTransferOperator` / `MultiTransferWatcherSensor` suppress AirSQL auto-outlets while preserving explicit user-supplied `outlets`.
+- **Optional OpenLineage facets:** When `airsql[openlineage]` is installed, transfer operators lazily extract OpenLineage `Dataset` and `SchemaDatasetFacet` metadata without importing `openlineage` at DAG parse time.
+
+See the [Transfers Guide](../usage/transfers/index.md) and [Core Concepts](../core-concepts.md#asset-lineage-write-metrics-and-dry-run-semantics) for full URI, write-metric, and migration details.
+
 ## PostgresToGCSOperator
 
 ::: airsql.transfers.postgres_gcs.PostgresToGCSOperator
