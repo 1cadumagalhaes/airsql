@@ -27,12 +27,12 @@ Atualizando de uma versão anterior? Veja as [Notas de Migração](../../core-co
 | [`@sql.dataframe`](dataframe.md) | Executar SQL e retornar um DataFrame pandas | DataFrame |
 | [`@sql.records`](records.md) | Executar SQL e retornar lista de registros (`dict` ou tuplas via `as_dict`) | Lista de registros |
 | [`@sql.scalar`](scalar.md) | Executar SQL e retornar um único valor escalar | Valor escalar |
-| [`@sql.query`](query.md) | Executar SQL e gravar resultados em uma tabela | Referência de tabela |
+| [`@sql.query`](query.md) | Executar SQL e gravar resultados em uma tabela (aceita `mode=` *keyword-only* opcional) | Referência de tabela |
 | [`@sql.append`](append.md) | Executar SQL e adicionar a uma tabela existente | Referência de tabela |
 | [`@sql.replace`](replace.md) | Executar SQL e substituir todo o conteúdo da tabela (aceita `method='replace' \| 'truncate' \| 'reader_safe'`) | Referência de tabela |
 | [`@sql.truncate`](truncate.md) | Truncar a tabela e inserir novos dados | Referência de tabela |
 | [`@sql.merge`](merge.md) | Executar SQL e fazer merge/upsert na tabela | Referência de tabela |
-| [`modes.SCD2`](merge.md#slowly-changing-dimension-tipo-2-scd2) | Dimensão de Alteração Lenta Tipo 2 declarativa via `SQLToTableOperator(..., mode=modes.SCD2(...))` | Referência de tabela |
+| [`modes.SCD2`](merge.md#slowly-changing-dimension-tipo-2-scd2) | Dimensão de Alteração Lenta Tipo 2 declarativa via `@sql.query(..., mode=modes.SCD2(...))`, `SQLQueryOperator(..., mode=modes.SCD2(...))` ou `SQLToTableOperator(..., mode=modes.SCD2(...))` | Referência de tabela |
 | `@sql.delete_insert` | Excluir linhas por `delete_where` e inserir novos dados | Referência de tabela |
 | [`@sql.load_dataframe`](load-dataframe.md) | Carregar um DataFrame pandas em uma tabela | None |
 | [`@sql.merge_dataframe`](merge-dataframe.md) | Fazer merge/upsert de um DataFrame em uma tabela | None |

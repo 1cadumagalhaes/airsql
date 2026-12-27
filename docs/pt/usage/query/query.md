@@ -33,6 +33,7 @@ query_task.execute(context)
 | `source_conn` | `str` | Sim | ID de conexão do banco de dados de origem |
 | `dry_run` | `bool` | Não | Se True, simula sem gravar |
 | `pre_truncate` | `bool` | Não | Se True, trunca o destino antes de gravar |
+| `mode` | `modes.WriteMode \| None` | Não | Modo de escrita *keyword-only* opcional (padrão: `None`, que usa `modes.Append()`, ou `modes.Replace(truncate=True)` quando `pre_truncate=True`; ex.: `modes.SCD2`, `modes.DeleteInsert`, `modes.Replace`, `modes.Merge`). Mutuamente exclusivo com `pre_truncate=True` (`ValueError`); valores não-`WriteMode` levantam `TypeError` |
 | `dynamic_params` | `dict` | Não | Parâmetros para mapeamento dinâmico de tasks |
 
 ## Uso com Decorator
@@ -65,6 +66,7 @@ report_task = create_daily_report()
 | `sql_file` | `str` | Não | Caminho para o arquivo SQL |
 | `dry_run` | `bool` | Não | Se True, simula sem gravar |
 | `pre_truncate` | `bool` | Não | Se True, trunca antes de gravar |
+| `mode` | `modes.WriteMode \| None` | Não | Modo de escrita *keyword-only* opcional (padrão: `None`, que usa `modes.Append()`, ou `modes.Replace(truncate=True)` quando `pre_truncate=True`; ex.: `modes.SCD2`, `modes.DeleteInsert`, `modes.Replace`, `modes.Merge`). Mutuamente exclusivo com `pre_truncate=True` (`ValueError`); valores não-`WriteMode` levantam `TypeError` |
 | `**template_vars` | `Any` | Não | Variáveis passadas para o template Jinja |
 
 ## Exemplos
@@ -145,6 +147,32 @@ def refresh_user_cache():
     """
 ```
 
+### Modos de Escrita Explícitos (`mode=`)
+
+Passe o parâmetro *keyword-only* `mode` para selecionar explicitamente o modo de escrita — incluindo SCD2 declarativo via `modes.SCD2`, além de `modes.DeleteInsert`, `modes.Replace` e `modes.Merge` (`mode` é mutuamente exclusivo com `pre_truncate=True`, levantando `ValueError`; valores que não sejam `WriteMode` levantam `TypeError`):
+
+```python
+from airsql import Table, modes, sql
+
+
+@sql.query(
+    output_table=Table(conn_id='postgres_conn', table_name='analytics.dim_customers'),
+    source_conn='postgres_conn',
+    mode=modes.SCD2(
+        business_keys=('customer_id',),
+        tracked_columns=('segment', 'email'),
+        effective_at_column='updated_at',
+    ),
+)
+def build_dim_customers():
+    return """
+    SELECT customer_id, segment, email, updated_at
+    FROM staging.customers
+    """
+```
+
+Consulte [Slowly Changing Dimension Tipo 2 (SCD2)](merge.md#slowly-changing-dimension-tipo-2-scd2) para todos os parâmetros de `modes.SCD2` e suporte por backend.
+
 ### Modo Dry Run
 
 ```python
@@ -177,9 +205,9 @@ def custom_report(date_filter, status_filter):
 
 ## Comportamento
 
-1. Executa a consulta SQL contra o banco de dados de origem
-2. Carrega os resultados em um DataFrame pandas
-3. Grava o DataFrame na tabela de saída usando o modo append
+1. Resolve o modo de escrita a partir de `mode` quando informado (assumindo `modes.Append()` quando `mode=None` e `pre_truncate=False`, ou `modes.Replace(truncate=True)` quando `pre_truncate=True`; combinar `mode` com `pre_truncate=True` levanta `ValueError`, e valores que não sejam `WriteMode` levantam `TypeError`)
+2. Executa a consulta SQL contra o banco de dados de origem (ou aplica a estratégia nativa no warehouse para modos como `modes.SCD2`, `modes.DeleteInsert`, `modes.Replace` e `modes.Merge`)
+3. Grava os resultados na tabela de destino conforme o `WriteMode` resolvido
 4. Retorna a referência da tabela como string
 
 ## Joins Cross-Database e Federação

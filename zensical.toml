@@ -27,7 +27,8 @@ nav = [
       { "dbt Compiled Model Interop" = "architecture/dbt-interop.md" },
       { "SQLMesh Interop Contract" = "architecture/sqlmesh-interop.md" },
       { "HITL Approvals" = "architecture/hitl-approvals.md" },
-      { "Bounded Async Metadata I/O" = "architecture/async-metadata.md" }
+      { "Bounded Async Metadata I/O" = "architecture/async-metadata.md" },
+      { "Release Qualification (1.0)" = "architecture/release-qualification.md" }
     ]},
     { "Release Checklist (1.0)" = "release-checklist-1.0.md" },
     { "Release Notes" = "changelog.md" }
@@ -232,6 +233,7 @@ markdown_description = "AirSQL is a decorator-based SQL execution and transfer f
   { "architecture/sqlmesh-interop.md" = "Versioned, dependency-free SQLMesh interoperability contract (airsql_sqlmesh_contract_v1), ownership boundaries, interval semantics, and fail-closed parity matrix (#89)" },
   { "architecture/hitl-approvals.md" = "Zero-open-transaction 4-stage HITL approval lifecycle, persistent staging isolation, cryptographic plan/run/HMAC token binding, and fail-closed Asset/OpenLineage guarantees (#73)" },
   { "architecture/async-metadata.md" = "Bounded native asyncio execution for independent metadata I/O with per-connection caps, anti-starvation ordering, non-blocking sync hook offloading, and secret-redacted error semantics (#72)" },
+  { "architecture/release-qualification.md" = "Live PostgreSQL 16 qualification suite, isolated BigQuery/GCS baseline contracts (1edd245), reproducible performance benchmarks across native/staged/federated/streaming paths, and explicit unverified live-cloud matrix (#74)" },
 ]
 "Guides & Migrations" = [
   { "guides/interoperability.md" = "Interoperability boundaries for dbt, SQLMesh, dlt, cross-engine joins, BigQuery EXTERNAL_QUERY federation, and when to prefer native Airflow operators" },
@@ -257,7 +259,7 @@ markdown_description = "AirSQL is a decorator-based SQL execution and transfer f
   { "usage/query/dataframe.md" = "@sql.dataframe (SQLDataFrameOperator) returns a pandas DataFrame from source_conn" },
   { "usage/query/records.md" = "@sql.records (SQLRecordsOperator) returns list[dict] or list[tuple] from source_conn without pandas" },
   { "usage/query/scalar.md" = "@sql.scalar (SQLScalarOperator) returns a single scalar value from source_conn without pandas" },
-  { "usage/query/query.md" = "@sql.query (SQLQueryOperator) creates or writes output_table with pre_truncate and dry_run_flag" },
+  { "usage/query/query.md" = "@sql.query (SQLQueryOperator) creates or writes output_table with pre_truncate, dry_run_flag, and optional keyword-only mode (WriteMode)" },
   { "usage/query/append.md" = "@sql.append (SQLAppendOperator) inserts query rows into an existing output_table" },
   { "usage/query/replace.md" = "@sql.replace (SQLReplaceOperator) swaps output_table contents while keeping its schema" },
   { "usage/query/truncate.md" = "@sql.truncate (SQLTruncateOperator) truncates output_table before loading query results" },

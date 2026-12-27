@@ -5523,8 +5523,39 @@ class _FixedSQLModeOperator(SQLToTableOperator):
         )
 
 
+_WRITE_MODE_TYPES = (
+    modes.Append,
+    modes.Replace,
+    modes.FailIfExists,
+    modes.Merge,
+    modes.DeleteInsert,
+    modes.ExecuteDDL,
+    modes.SCD2,
+)
+
+
+def _resolve_query_mode(
+    mode: modes.WriteMode | None,
+    *,
+    pre_truncate: bool,
+) -> modes.WriteMode:
+    if mode is not None:
+        if pre_truncate:
+            raise ValueError(
+                "Cannot combine 'mode' with 'pre_truncate=True'; configure "
+                'truncation on the WriteMode directly '
+                '(e.g., modes.Replace(truncate=True)).'
+            )
+        if not isinstance(mode, _WRITE_MODE_TYPES):
+            raise TypeError(
+                f'mode must be a WriteMode instance, got {type(mode).__name__}'
+            )
+        return mode
+    return modes.Replace(truncate=True) if pre_truncate else modes.Append()
+
+
 class SQLQueryOperator(SQLToTableOperator):
-    """Compatibility SQL query operator."""
+    """Compatibility SQL query operator with optional explicit ``mode``."""
 
     def __init__(
         self,
@@ -5533,11 +5564,11 @@ class SQLQueryOperator(SQLToTableOperator):
         source_conn: str | None = None,
         dry_run_flag: bool = False,
         pre_truncate: bool = False,
+        *,
+        mode: modes.WriteMode | None = None,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
-        m: modes.WriteMode = (
-            modes.Replace(truncate=True) if pre_truncate else modes.Append()
-        )
+        m = _resolve_query_mode(mode, pre_truncate=pre_truncate)
         super().__init__(
             sql=sql,
             output_table=output_table,

@@ -363,7 +363,9 @@ def _collect_deprecations(repo_root: Path) -> dict[str, Any]:
                 'status': 'explicit_contract',
                 'detail': (
                     'modes.SCD2 has no @sql.scd2 decorator; invoke it via '
-                    'SQLToTableOperator(..., mode=modes.SCD2(...)) or '
+                    '@sql.query(output_table=..., mode=modes.SCD2(...)), '
+                    'SQLQueryOperator(..., mode=modes.SCD2(...)), '
+                    'SQLToTableOperator(..., mode=modes.SCD2(...)), or '
                     'backend.execute_sql_to_table(...).'
                 ),
             },

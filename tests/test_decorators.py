@@ -30,6 +30,13 @@ from airsql.operators import (
     SQLToTableOperator,
     SQLTruncateOperator,
 )
+from airsql.planner.capabilities import EngineKind
+from airsql.planner.fingerprint import (
+    PlanComponent,
+    SensitiveParameterPolicy,
+    _canonicalize_write_mode_component,
+    fingerprint_from_definition,
+)
 from airsql.table import Table
 from tests.conftest import FakeBigQueryHook, FakePGConn, FakePostgresHook
 
@@ -741,3 +748,158 @@ class TestSQLDecorators:
 
         with pytest.raises(ValueError, match='Unsupported df_type'):
             sql.dataframe(source_conn='postgres_conn', df_type='spark')  # ty: ignore[invalid-argument-type]
+
+    def test_query_decorator_mode_validation_forwarding_and_fingerprint(
+        self, conn_registry: dict[str, str]
+    ) -> None:
+        _ = conn_registry
+        target = Table(
+            conn_id='postgres_conn',
+            table_name='public.dim_customers',
+            db_type='postgres',
+        )
+        src = Table(
+            conn_id='postgres_conn',
+            table_name='public.raw_customers',
+            db_type='postgres',
+        )
+
+        @sql.query(output_table=target)
+        def default_q() -> str:
+            return 'SELECT 1'
+
+        @sql.query(output_table=target, pre_truncate=True)
+        def trunc_q() -> str:
+            return 'SELECT 1'
+
+        assert _op(default_q()).mode == modes.Append()
+        assert _op(trunc_q()).mode == modes.Replace(truncate=True)
+
+        scd2_mode = modes.SCD2(business_keys=('id',))
+        di_mode = modes.DeleteInsert(where="dt = '2026-01-01'")
+        rep_mode = modes.Replace(reader_safe=True)
+        merge_mode = modes.Merge(conflict_columns=('id',), update_where='src.v > dst.v')
+
+        @sql.query(
+            output_table=target,
+            source_conn='postgres_conn',
+            dry_run=True,
+            mode=scd2_mode,
+            deferrable=True,
+            durable=False,
+            sources={'raw': src},
+            execution_engine='postgres',
+            authored_dialect='postgres',
+            execution_dialect='postgres',
+            asset_partition_key='2026-01-01',
+        )
+        def scd2_q() -> str:
+            return 'SELECT id FROM raw'
+
+        @sql.query(output_table=target, mode=di_mode)
+        def di_q() -> str:
+            return 'SELECT 1 AS id'
+
+        @sql.query(output_table=target, mode=rep_mode)
+        def rep_q() -> str:
+            return 'SELECT 1 AS id'
+
+        @sql.query(output_table=target, mode=merge_mode)
+        def merge_q() -> str:
+            return 'SELECT 1 AS id'
+
+        scd2_op = _op(scd2_q())
+        assert scd2_op.mode == scd2_mode
+        assert scd2_op.is_dry_run is True
+        assert scd2_op.asset_partition_key == '2026-01-01'
+        assert scd2_op.deferrable is True
+        assert scd2_op.durable is False
+        assert dict(scd2_op.sources) == {'raw': src}
+        assert scd2_op.execution_engine == 'postgres'
+        assert scd2_op.authored_dialect == 'postgres'
+        assert scd2_op.execution_dialect == 'postgres'
+        assert scd2_op.definition.write_mode == scd2_mode
+        assert _op(di_q()).mode == di_mode
+        assert _op(rep_q()).mode == rep_mode
+        assert _op(merge_q()).mode == merge_mode
+
+        ref_op = SQLToTableOperator(
+            task_id='ref_scd2',
+            sql='SELECT id FROM raw',
+            output_table=target,
+            source_conn='postgres_conn',
+            mode=scd2_mode,
+        )
+        assert fingerprint_from_definition(scd2_op.definition).component_digest(
+            PlanComponent.WRITE_MODE
+        ) == fingerprint_from_definition(ref_op.definition).component_digest(
+            PlanComponent.WRITE_MODE
+        )
+        canonical = _canonicalize_write_mode_component(
+            scd2_op.mode,
+            engine=EngineKind.POSTGRES,
+            sensitive_policy=SensitiveParameterPolicy.HASH,
+        )
+        assert canonical['kind'] == 'scd2'
+
+        with pytest.raises(
+            ValueError, match="Cannot combine 'mode' with 'pre_truncate=True'"
+        ):
+            sql.query(
+                output_table=target,
+                pre_truncate=True,
+                mode=scd2_mode,
+            )
+
+        for bad_mode in ('scd2', 123, modes.LoadAppend(), modes.SCD2):
+            with pytest.raises(TypeError, match='mode must be a WriteMode instance'):
+                sql.query(output_table=target, mode=cast('Any', bad_mode))
+
+    def test_query_decorator_executes_explicit_modes_against_postgres_backend(
+        self, monkeypatch: pytest.MonkeyPatch, conn_registry: dict[str, str]
+    ) -> None:
+        _ = conn_registry
+        seen_modes: list[modes.WriteMode] = []
+
+        def fake_execute(
+            self: PostgresBackend,
+            sql_text: str,
+            output_table: Table,
+            mode: modes.WriteMode,
+            *,
+            dry_run: bool = False,
+            **kwargs: Any,
+        ) -> modes.OperationSummary:
+            _ = (self, sql_text, output_table, kwargs)
+            seen_modes.append(mode)
+            return modes.OperationSummary(
+                operation_type='sql_to_table', dry_run=dry_run
+            )
+
+        monkeypatch.setattr(PostgresBackend, 'execute_sql_to_table', fake_execute)
+
+        target = Table(
+            conn_id='postgres_conn',
+            table_name='public.dst',
+            db_type='postgres',
+        )
+        scd2_mode = modes.SCD2(business_keys=('id',))
+        di_mode = modes.DeleteInsert(where="dt = '2026-01-01'")
+        merge_mode = modes.Merge(conflict_columns=('id',), update_where='src.v > dst.v')
+
+        @sql.query(output_table=target, source_conn='postgres_conn', mode=scd2_mode)
+        def q_scd2() -> str:
+            return 'SELECT 1 AS id'
+
+        @sql.query(output_table=target, source_conn='postgres_conn', mode=di_mode)
+        def q_di() -> str:
+            return 'SELECT 1 AS id'
+
+        @sql.query(output_table=target, source_conn='postgres_conn', mode=merge_mode)
+        def q_merge() -> str:
+            return 'SELECT 1 AS id'
+
+        _op(q_scd2()).execute({})
+        _op(q_di()).execute({})
+        _op(q_merge()).execute({})
+        assert seen_modes == [scd2_mode, di_mode, merge_mode]

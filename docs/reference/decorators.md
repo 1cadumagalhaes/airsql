@@ -29,6 +29,8 @@ All 13 SQL decorators (`query`, `append`, `replace`, `truncate`, `merge`, `delet
       show_source: false
       members: false
 
+- **Optional write mode (`mode: modes.WriteMode | None = None`):** `@sql.query` accepts keyword-only `mode`, defaulting to `modes.Append()` (or `modes.Replace(truncate=True)` when `pre_truncate=True`). Passing `mode` together with `pre_truncate=True` raises `ValueError`, and non-`WriteMode` values raise `TypeError`. Use `@sql.query(..., mode=modes.SCD2(...))` for declarative SCD2 without adding a new decorator (the `@sql.*` inventory remains at **17**, with no `@sql.scd2`). See [Query to Table](../usage/query/query.md) and [SCD2](../usage/query/merge.md#slowly-changing-dimension-type-2-scd2).
+
 ## sql.append
 
 ::: airsql.decorators.SQLDecorators.append

@@ -428,6 +428,8 @@ See [Data Quality Checks](../usage/query/check.md) for rule semantics, security 
       show_source: false
       members: false
 
+- **Optional write mode (`mode: modes.WriteMode | None = None`):** `SQLQueryOperator` accepts keyword-only `mode`, defaulting to `modes.Append()` (or `modes.Replace(truncate=True)` when `pre_truncate=True`). Combining `mode` with `pre_truncate=True` raises `ValueError`, and non-`WriteMode` values raise `TypeError`. The resolved mode is exposed on `op.definition.write_mode` and included in plan fingerprinting (for example, `kind='scd2'` for `modes.SCD2`). See [Query to Table](../usage/query/query.md) and [SCD2](../usage/query/merge.md#slowly-changing-dimension-type-2-scd2).
+
 ## SQLAppendOperator
 
 ::: airsql.operators.SQLAppendOperator

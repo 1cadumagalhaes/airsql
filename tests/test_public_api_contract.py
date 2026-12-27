@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -95,7 +95,10 @@ EXPECTED_SQL_DECORATORS: dict[str, tuple[tuple[str, ...], dict[str, Any]]] = {
         ('output_table', 'conflict_columns'),
         {'dataframe': None, 'pre_truncate': False, 'dry_run': False},
     ),
-    'query': ((), {'output_table': None, 'dry_run': False, 'pre_truncate': False}),
+    'query': (
+        (),
+        {'output_table': None, 'dry_run': False, 'pre_truncate': False, 'mode': None},
+    ),
     'records': ((), {'as_dict': True, 'durable': True}),
     'replace': (
         ('output_table',),
@@ -230,6 +233,72 @@ def test_scd2_operator_instantiates_offline() -> None:
     assert op.mode.business_keys == ('id',)
 
 
+def test_query_decorator_and_operator_accept_scd2_offline() -> None:
+    assert (
+        inspect.signature(operators.SQLQueryOperator).parameters['mode'].kind
+        is inspect.Parameter.KEYWORD_ONLY
+    )
+    assert (
+        inspect.signature(type(sql).query).parameters['mode'].kind
+        is inspect.Parameter.KEYWORD_ONLY
+    )
+    assert hasattr(sql, 'scd2') is False
+    decorator_names = [
+        name
+        for name in dir(sql)
+        if not name.startswith('_') and name != 'sql_files_path'
+    ]
+    assert len(decorator_names) == 17
+
+    target = Table(
+        conn_id='pg',
+        table_name='public.dim_customers',
+        db_type='postgres',
+    )
+    mode = modes.SCD2(business_keys=('id',))
+
+    op = operators.SQLQueryOperator(
+        task_id='scd2_query_op',
+        sql='SELECT 1 AS id',
+        output_table=target,
+        mode=mode,
+    )
+    assert isinstance(op.mode, modes.SCD2)
+    assert op.definition.write_mode == op.mode
+    assert op.pre_truncate is False
+
+    @sql.query(output_table=target, mode=mode)
+    def scd2_query_task() -> str:
+        return 'SELECT 1 AS id'
+
+    dec_op = cast('Any', scd2_query_task()).operator
+    assert isinstance(dec_op.mode, modes.SCD2)
+    assert dec_op.definition.write_mode == dec_op.mode
+    assert dec_op.pre_truncate is False
+
+    guard_code = (
+        'import json, sys; '
+        'from airsql import Table, modes, operators, sql; '
+        "t = Table(conn_id='pg', table_name='public.dim_customers', db_type='postgres'); "
+        "m = modes.SCD2(business_keys=('id',)); "
+        "operators.SQLQueryOperator(task_id='q', sql='SELECT 1', output_table=t, mode=m)\n"
+        "def _f(): return 'SELECT 1'\n"
+        'sql.query(output_table=t, mode=m)(_f)(); '
+        f'targets = {FORBIDDEN_EAGER_IMPORTS!r}; '
+        'loaded = [x for x in targets if x in sys.modules or any(k.startswith(x + ".") for k in sys.modules)]; '
+        'print(json.dumps(loaded))'
+    )
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, '-c', guard_code],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == []
+
+
 def test_core_models_table_and_file_contracts() -> None:
     table_fields = Table.model_fields
     assert table_fields['conn_id'].is_required()
@@ -265,7 +334,11 @@ def test_core_models_table_and_file_contracts() -> None:
             {'dry_run_flag': False},
         ),
         ('SQLCheckOperator', (), {'retries': 1}),
-        ('SQLQueryOperator', (), {'pre_truncate': False, 'dry_run_flag': False}),
+        (
+            'SQLQueryOperator',
+            (),
+            {'pre_truncate': False, 'dry_run_flag': False, 'mode': None},
+        ),
         ('SQLAppendOperator', (), {'dry_run_flag': False}),
         (
             'SQLReplaceOperator',
@@ -694,8 +767,13 @@ def test_audit_script_fresh_subprocess_json_and_summary() -> None:
         if item['area'] == 'scd2_invocation_surface'
     ]
     assert len(scd2_notes) == 1
-    assert 'modes.SCD2' in scd2_notes[0]['detail']
-    assert 'no @sql.scd2 decorator' in scd2_notes[0]['detail']
+    scd2_detail = scd2_notes[0]['detail']
+    assert 'modes.SCD2' in scd2_detail
+    assert 'no @sql.scd2 decorator' in scd2_detail
+    assert '@sql.query(output_table=..., mode=modes.SCD2(...))' in scd2_detail
+    assert 'SQLQueryOperator(..., mode=modes.SCD2(...))' in scd2_detail
+    assert 'SQLToTableOperator' in scd2_detail
+    assert 'backend.execute_sql_to_table' in scd2_detail
 
     summary_proc = subprocess.run(  # noqa: S603
         [sys.executable, str(AUDIT_SCRIPT), '--format', 'summary'],

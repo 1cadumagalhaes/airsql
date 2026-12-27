@@ -16,11 +16,12 @@ Este checklist acompanha todos os gates obrigatórios entre o AirSQL `0.26.0`, a
 
 ## 2. Gate de Qualificação End-to-End e Benchmarks (`#74`)
 
-Acompanhado externamente na issue do GitHub **`#74`**: <https://github.com/1cadumagalhaes/airsql/issues/74>.
+Acompanhado externamente na issue do GitHub **`#74`**: <https://github.com/1cadumagalhaes/airsql/issues/74> e documentado em [Qualificação de Release (1.0)](architecture/release-qualification.md).
 
-- [ ] Suíte completa de qualificação end-to-end e relatório de benchmarks da `#74` integrados e verdes na `main`.
-- [ ] Zero regressões `P0` / `P1` abertas em PostgreSQL, BigQuery, GCS, transferências cross-engine, publish/replace com staging, SCD2, aprovações HITL, interoperabilidade dbt/SQLMesh e I/O assíncrono limitado de metadados.
-- [ ] URL do artefato de qualificação ou SHA de commit registrado na thread da issue `#74` e referenciado nas notas de release da `1.0.0`.
+- [x] Suíte de contratos offline e relatório de qualificação e benchmarks em PostgreSQL 16 da `#74` integrados e verdes na `main` (PR `#137` / commit `7458fd3`: `25` testes de contrato offline + `15` testes de integração em PG16 real, além do benchmark isolado em PostgreSQL `16.16` `benchmarks/results/release_qualification.json`, SHA-256 `9bf15d02772990fe0845a8c6918325753b4933c132eb5f3497c897d65ec3e14c`).
+- [ ] Gate de verificação em nuvem ao vivo (`UNVERIFIED_LIVE_CLOUD`) executado contra credenciais/recursos reais (ou explicitamente dispensado por *waiver* do release manager na aprovação GA) para `BigQuery`, `GCS`, `BigQuery EXTERNAL_QUERY`, `AlloyDB FDW`, `BigQuery External/BigLake tables`, `BigQuery Storage Read API` e `Trino`.
+- [ ] Zero regressões `P0` / `P1` abertas confirmadas para GA em contratos offline, PostgreSQL 16 e matriz *live-cloud* restante (`BigQuery`, `GCS`, transferências cross-engine, publish/replace com staging, SCD2, aprovações HITL, interoperabilidade dbt/SQLMesh e I/O assíncrono limitado de metadados).
+- [ ] URL do artefato de qualificação ou SHA de commit registrado na thread da issue `#74` e referenciado nas notas de release da `1.0.0` (`7458fd3` / `benchmarks/results/release_qualification.json` registrados localmente; vínculo final nas notas de release pendente da tag `1.0.0`).
 
 ## 3. Gate de Matriz de Compatibilidade e DAGs de Exemplo na CI
 
@@ -116,6 +117,7 @@ pip install "airsql==0.26.0"
 ## Páginas Relacionadas
 
 - [Congelamento da API Pública (1.0.0)](reference/public-api-freeze.md) — superfície congelada, exceções, retries e extras
+- [Qualificação de Release (1.0)](architecture/release-qualification.md) — suíte de qualificação em PG16, contratos (`1edd245`), benchmarks e matriz *live-cloud*
 - [Matriz de Compatibilidade](compatibility.md) — versões verificadas e reproduções de incompatibilidade
 - [Migrando do AirSQL 0.x para 1.0](migrations/airsql-0x-to-1x.md) — guia detalhado de upgrade e rollback
 - [Guia de Interoperabilidade](guides/interoperability.md) — limites de dbt, SQLMesh, `dlt` e execução cross-engine

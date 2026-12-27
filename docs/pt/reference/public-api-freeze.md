@@ -78,7 +78,7 @@ Eager optional imports detected: []
 `airsql.sql` expõe **17 métodos decorator** e **3 decorators reutilizáveis de regras de qualidade** em `sql.check.*`.
 
 !!! important "Não existe decorator `@sql.scd2`"
-    Intencionalmente **não existe decorator `@sql.scd2`** (`has_scd2_decorator=False` em `audit_public_api.py`). O gerenciamento declarativo de histórico Slowly Changing Dimension Type 2 é invocado via `SQLToTableOperator(..., mode=modes.SCD2(...))` ou `backend.execute_sql_to_table(..., mode=modes.SCD2(...))`.
+    Intencionalmente **não existe decorator `@sql.scd2`** (`has_scd2_decorator=False` em `audit_public_api.py`). O gerenciamento declarativo de histórico Slowly Changing Dimension Type 2 é invocado via `@sql.query(output_table=..., mode=modes.SCD2(...))`, `SQLQueryOperator(..., mode=modes.SCD2(...))`, `SQLToTableOperator(..., mode=modes.SCD2(...))` ou `backend.execute_sql_to_table(..., mode=modes.SCD2(...))`.
 
 ### 4.1 Superfície de Decorators (17 Métodos)
 
@@ -98,7 +98,7 @@ Todo decorator, exceto `@sql.load_dataframe` e `@sql.merge_dataframe`, retorna u
 | `@sql.load_dataframe` | `(output_table, timestamp_column=None, if_exists='append', dataframe=None, dry_run=False, *, deferrable=False, durable=True, poll_interval=4.0, cancel_on_kill=True, job_timeout_ms=None, asset_partition_key=None, **extra_kwargs)` | `DataFrameLoadOperator` |
 | `@sql.merge` | `(output_table, conflict_columns, update_columns=None, source_conn=None, sql_file=None, pre_truncate=False, dry_run=False, update_where=None, source_table=None, *, deferrable=False, durable=True, poll_interval=4.0, cancel_on_kill=True, sources=None, execution_engine=None, authored_dialect=None, execution_dialect=None, asset_partition_key=None, **template_vars)` | `XComArg` |
 | `@sql.merge_dataframe` | `(output_table, conflict_columns, update_columns=None, timestamp_column=None, dataframe=None, dry_run=False, update_where=None, pre_truncate=False, *, deferrable=False, durable=True, poll_interval=4.0, cancel_on_kill=True, job_timeout_ms=None, asset_partition_key=None, **extra_kwargs)` | `DataFrameMergeOperator` |
-| `@sql.query` | `(output_table=None, source_conn=None, sql_file=None, dry_run=False, pre_truncate=False, source_table=None, *, deferrable=False, durable=True, poll_interval=4.0, cancel_on_kill=True, sources=None, execution_engine=None, authored_dialect=None, execution_dialect=None, asset_partition_key=None, **template_vars)` | `XComArg` |
+| `@sql.query` | `(output_table=None, source_conn=None, sql_file=None, dry_run=False, pre_truncate=False, source_table=None, *, mode=None, deferrable=False, durable=True, poll_interval=4.0, cancel_on_kill=True, sources=None, execution_engine=None, authored_dialect=None, execution_dialect=None, asset_partition_key=None, **template_vars)` | `XComArg` |
 | `@sql.records` | `(source_conn=None, sql_file=None, *, as_dict=True, source_table=None, deferrable=False, durable=True, poll_interval=4.0, cancel_on_kill=True, sources=None, execution_engine=None, authored_dialect=None, execution_dialect=None, **template_vars)` | `XComArg` |
 | `@sql.replace` | `(output_table, source_conn=None, sql_file=None, method='replace', dry_run=False, source_table=None, *, writer_lock='serialize', allow_empty_snapshot=True, deferrable=False, durable=True, poll_interval=4.0, cancel_on_kill=True, sources=None, execution_engine=None, authored_dialect=None, execution_dialect=None, asset_partition_key=None, checks=None, post_publish_checks=None, publication_strategy='auto', staging_schema=None, staging_dataset=None, validation_timeout=None, approval_token=None, approval_secret_key=None, staged_validation=None, **template_vars)` | `XComArg` |
 | `@sql.scalar` | `(source_conn=None, sql_file=None, source_table=None, *, deferrable=False, durable=True, poll_interval=4.0, cancel_on_kill=True, sources=None, execution_engine=None, authored_dialect=None, execution_dialect=None, **template_vars)` | `XComArg` |
@@ -125,6 +125,7 @@ Todos os módulos auditados por `scripts/audit_public_api.py` aparecem abaixo co
 - **Principais construtores:**
   - `BaseSQLOperator(..., deferrable=False, durable=True, poll_interval=4.0, cancel_on_kill=True, sources=None, execution_engine=None, authored_dialect=None, execution_dialect=None, ...)`
   - `SQLToTableOperator(sql=None, output_table=None, source_conn=None, mode=None, dry_run_flag=False, timestamp_column=None, ..., batch_size=50000, publication_strategy='auto', asset_partition_key=None, checks=None, post_publish_checks=None, approval_token=None, staged_validation=None, cursor=None, cursor_store=None, ...)`
+  - `SQLQueryOperator(..., pre_truncate=False, dry_run_flag=False, *, mode=None, ...)`
   - `SQLReplaceOperator(..., replace_mode=None, replace_writer_lock='serialize', allow_empty_snapshot=True, ...)`
   - `SQLCheckOperator(..., retries=1, timeout_seconds=None, file_sources=None, file_check_policy=None, allowed_directories=None, storage_conn_id=None, ...)`
   - `DataFrameLoadOperator(dataframe, output_table, timestamp_column=None, if_exists='append', dry_run_flag=False, ...)`
@@ -249,7 +250,7 @@ Todas as **8 garantias de retry e idempotência** registradas por `scripts/audit
 | `bare_airsql_dependencies` | `scheduled_for_1_0_0` | Os padrões de compatibilidade `0.20.x` (`postgres`, `google`, `pandas`, `pyarrow`, `sqlalchemy`, `psycopg`, `db-dtypes`) passam para trás de extras opcionais na `1.0.0` para que o `airsql` puro permaneça núcleo mínimo (`apache-airflow-providers-common-sql>=1.31.0`, `pydantic>=2.12.5`, `minijinja>=3.1.0`). |
 | `asset_uri_scheme` | `superseded` | URIs legadas `airsql://<dialect>/...` foram substituídas por URIs canônicas `airsql://database/<conn_id>/<fq_table>`. |
 | `decorator_return_values` | `superseded` | Retornos *eager* pré-`0.20` de decorators foram substituídos por `XComArg` do Airflow (exceto `load_dataframe` e `merge_dataframe`, que retornam `DataFrameLoadOperator` / `DataFrameMergeOperator`). |
-| `scd2_invocation_surface` | `explicit_contract` | `modes.SCD2` não tem decorator `@sql.scd2`; invoque via `SQLToTableOperator(..., mode=modes.SCD2(...))` ou `backend.execute_sql_to_table(...)`. |
+| `scd2_invocation_surface` | `explicit_contract` | `modes.SCD2` não tem decorator `@sql.scd2`; invoque via `@sql.query(output_table=..., mode=modes.SCD2(...))`, `SQLQueryOperator(..., mode=modes.SCD2(...))`, `SQLToTableOperator(..., mode=modes.SCD2(...))` ou `backend.execute_sql_to_table(...)`. |
 
 ## 9. Pisos de Dependências Suportados e Extras Opcionais (12 Extras)
 

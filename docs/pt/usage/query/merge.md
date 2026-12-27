@@ -213,18 +213,50 @@ def process_batch():
 
 O modo declarativo `modes.SCD2` mantém histórico completo de dimensões usando
 SQL nativo e transacional no warehouse de destino, sem trazer dados para o
-worker Python. Use `modes.SCD2` diretamente com `SQLToTableOperator` ou com o
-método `execute_sql_to_table` de `PostgresBackend` e `BigQueryBackend`.
+worker Python. Você pode invocá-lo via `@sql.query(output_table=..., mode=modes.SCD2(...))`,
+`SQLQueryOperator(..., mode=modes.SCD2(...))`, `SQLToTableOperator(..., mode=modes.SCD2(...))`
+ou diretamente pelo método `execute_sql_to_table` de `PostgresBackend` e
+`BigQueryBackend`.
 
-> **Nota:** o decorator `@sql.query` não expõe nem repassa o parâmetro `mode`.
-> Para materialização SCD2 em DAGs Airflow, utilize `SQLToTableOperator(..., mode=modes.SCD2(...))`
-> ou `execute_sql_to_table(...)` em `PostgresBackend` / `BigQueryBackend`.
+> **Nota:** intencionalmente **não existe decorator `@sql.scd2`**. Invoque
+> `modes.SCD2(...)` por meio de `@sql.query(output_table=..., mode=modes.SCD2(...))`,
+> `SQLQueryOperator(..., mode=modes.SCD2(...))`,
+> `SQLToTableOperator(..., mode=modes.SCD2(...))` ou `execute_sql_to_table(...)`
+> em `PostgresBackend` / `BigQueryBackend`.
 > `PostgresBackend.write_dataframe` e `BigQueryBackend.write_dataframe` rejeitam
 > `modes.SCD2` com `TypeError`, enquanto `TrinoBackend` e `DuckDBBackend` falham
 > de forma fechada (*fail-closed*) com `ValueError` tanto em
 > `execute_sql_to_table` quanto em `write_dataframe`.
 
-### Uso com `SQLToTableOperator`
+### Uso com `@sql.query`
+
+```python
+from airsql import Table, modes, sql
+
+
+@sql.query(
+    output_table=Table(
+        conn_id='postgres_conn',
+        table_name='warehouse.dim_customers',
+        db_type='postgres',
+    ),
+    source_conn='postgres_conn',
+    mode=modes.SCD2(
+        business_keys=('customer_id',),
+        tracked_columns=('full_name', 'plan_tier'),
+        effective_at_column='updated_at',
+        duplicate_key_policy='deduplicate_latest',
+        late_arrival_policy='error',
+    ),
+)
+def sync_dim_customers():
+    return """
+    SELECT customer_id, full_name, plan_tier, updated_at
+    FROM staging.customers
+    """
+```
+
+### Uso com `SQLToTableOperator` (ou `SQLQueryOperator`)
 
 ```python
 from datetime import UTC, datetime
