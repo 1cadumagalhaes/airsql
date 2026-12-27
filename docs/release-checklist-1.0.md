@@ -16,11 +16,12 @@ This checklist tracks every mandatory gate between AirSQL `0.26.0`, the `1.0.0rc
 
 ## 2. End-to-End Qualification & Benchmarks Gate (`#74`)
 
-Tracked externally in GitHub issue **`#74`**: <https://github.com/1cadumagalhaes/airsql/issues/74>.
+Tracked externally in GitHub issue **`#74`**: <https://github.com/1cadumagalhaes/airsql/issues/74> and documented in [Release Qualification (1.0)](architecture/release-qualification.md).
 
-- [ ] Full end-to-end qualification suite and benchmark report from `#74` are merged and green on `main`.
-- [ ] Zero unresolved `P0` / `P1` regressions across PostgreSQL, BigQuery, GCS, cross-engine transfers, staged publish/replace, SCD2, HITL approvals, dbt/SQLMesh interop, and bounded async metadata I/O.
-- [ ] Qualification artifact URL or commit SHA recorded in the `#74` issue thread and linked from the `1.0.0` release notes.
+- [x] Offline contract suite and live PostgreSQL 16 qualification & benchmark report from `#74` are merged and green on `main` (PR `#137` / commit `7458fd3`: `25` offline contract tests + `15` live PG16 integration tests, plus isolated PostgreSQL `16.16` benchmark `benchmarks/results/release_qualification.json`, SHA-256 `9bf15d02772990fe0845a8c6918325753b4933c132eb5f3497c897d65ec3e14c`).
+- [ ] Live-cloud `UNVERIFIED_LIVE_CLOUD` verification gate executed against real credentials/resources (or explicitly waived by the release manager at GA sign-off) across `BigQuery`, `GCS`, `BigQuery EXTERNAL_QUERY`, `AlloyDB FDW`, `BigQuery External/BigLake tables`, `BigQuery Storage Read API`, and `Trino`.
+- [ ] Zero unresolved `P0` / `P1` regressions across offline contracts, PostgreSQL 16, and the remaining live-cloud matrix (`BigQuery`, `GCS`, cross-engine transfers, staged publish/replace, SCD2, HITL approvals, dbt/SQLMesh interop, and bounded async metadata I/O) confirmed for GA.
+- [ ] Qualification artifact URL or commit SHA recorded in the `#74` issue thread and linked from the `1.0.0` release notes (`7458fd3` / `benchmarks/results/release_qualification.json` recorded locally; final GA release-notes link pending `1.0.0` tag).
 
 ## 3. Compatibility Matrix & Example DAG CI Gate
 
@@ -116,6 +117,7 @@ pip install "airsql==0.26.0"
 ## Related Pages
 
 - [Public API Freeze (1.0.0)](reference/public-api-freeze.md) — frozen surface, exceptions, retries, and extras
+- [Release Qualification (1.0)](architecture/release-qualification.md) — PG16 qualification suite, `1edd245` contracts, benchmarks, and live-cloud matrix
 - [Compatibility Matrix](compatibility.md) — verified versions and incompatibility reproductions
 - [Migrating from AirSQL 0.x to 1.0](migrations/airsql-0x-to-1x.md) — detailed upgrade and rollback guide
 - [Interoperability Guide](guides/interoperability.md) — dbt, SQLMesh, `dlt`, and cross-engine boundaries

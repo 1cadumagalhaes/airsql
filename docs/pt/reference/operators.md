@@ -430,6 +430,8 @@ Quando `sources={...}` é informado em um `SQLToTableOperator` (por exemplo `SQL
       show_source: false
       members: false
 
+- **Modo de escrita opcional (`mode: modes.WriteMode | None = None`):** `SQLQueryOperator` aceita o parâmetro *keyword-only* `mode`, assumindo `modes.Append()` por padrão (ou `modes.Replace(truncate=True)` quando `pre_truncate=True`). Combinar `mode` com `pre_truncate=True` levanta `ValueError`, e valores que não sejam `WriteMode` levantam `TypeError`. O modo resolvido fica exposto em `op.definition.write_mode` e participa do fingerprinting de plano (por exemplo, `kind='scd2'` para `modes.SCD2`). Veja [Consulta para Tabela](../usage/query/query.md) e [SCD2](../usage/query/merge.md#slowly-changing-dimension-tipo-2-scd2).
+
 ## SQLAppendOperator
 
 ::: airsql.operators.SQLAppendOperator

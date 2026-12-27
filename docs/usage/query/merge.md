@@ -217,23 +217,53 @@ def process_batch():
 
 ## Slowly Changing Dimension Type 2 (SCD2)
 
-Use `SQLToTableOperator(..., mode=modes.SCD2(...))` — or call
+Use `@sql.query(output_table=..., mode=modes.SCD2(...))`,
+`SQLQueryOperator(..., mode=modes.SCD2(...))`,
+`SQLToTableOperator(..., mode=modes.SCD2(...))`, or call
 `PostgresBackend.execute_sql_to_table(..., mode=modes.SCD2(...))` or
-`BigQueryBackend.execute_sql_to_table(..., mode=modes.SCD2(...))` directly — to
+`BigQueryBackend.execute_sql_to_table(..., mode=modes.SCD2(...))` directly to
 maintain Slowly Changing Dimension Type 2 history declaratively without writing
 custom `MERGE` scripts.
 
-> **Operator & backend entrypoints**
+> **Operator, decorator & backend entrypoints**
 >
-> Pass `mode=modes.SCD2(...)` to `SQLToTableOperator` or directly to
+> There is intentionally **no `@sql.scd2` decorator**; invoke `modes.SCD2(...)`
+> via `@sql.query(output_table=..., mode=modes.SCD2(...))`,
+> `SQLQueryOperator(..., mode=modes.SCD2(...))`,
+> `SQLToTableOperator(..., mode=modes.SCD2(...))`, or directly via
 > `execute_sql_to_table(...)` on `PostgresBackend` / `BigQueryBackend`.
-> `@sql.query` (`SQLQueryOperator`) does not accept a `mode` parameter in this
-> release. `PostgresBackend.write_dataframe` and
+> `PostgresBackend.write_dataframe` and
 > `BigQueryBackend.write_dataframe` reject `modes.SCD2` with `TypeError`, while
 > `TrinoBackend` and `DuckDBBackend` fail closed with `ValueError` on both
 > `execute_sql_to_table` and `write_dataframe`.
 
 ### Declarative Usage
+
+With `@sql.query(..., mode=modes.SCD2(...))`:
+
+```python
+from airsql import Table, modes, sql
+
+
+@sql.query(
+    output_table=Table(conn_id='postgres_conn', table_name='analytics.dim_customers'),
+    source_conn='postgres_conn',
+    mode=modes.SCD2(
+        business_keys=('customer_id',),
+        tracked_columns=('segment', 'email'),
+        effective_at_column='updated_at',
+        duplicate_key_policy='deduplicate_latest',
+        late_arrival_policy='error',
+    ),
+)
+def build_dim_customers():
+    return """
+    SELECT customer_id, segment, email, updated_at
+    FROM staging.customers
+    """
+```
+
+Or with `SQLToTableOperator` (or `SQLQueryOperator`):
 
 ```python
 from datetime import UTC, datetime
