@@ -1448,6 +1448,7 @@ class SQLDecorators:
         pre_truncate: bool = False,
         source_table: 'Table | Sequence[Table] | None' = None,
         *,
+        mode: 'modes.WriteMode | None' = None,
         deferrable: bool = False,
         durable: bool = True,
         poll_interval: float = 4.0,
@@ -1461,6 +1462,7 @@ class SQLDecorators:
     ) -> 'TaskDecorator':
         if output_table is None:
             raise ValueError('output_table is required for @sql.query')
+        _ops._resolve_query_mode(mode, pre_truncate=pre_truncate)
         return self._sql_task(
             _SQLQueryDecoratedOperator,
             template_vars,
@@ -1471,6 +1473,7 @@ class SQLDecorators:
             fixed=_with_exec_opts(
                 {
                     'pre_truncate': pre_truncate,
+                    'mode': mode,
                     'asset_partition_key': asset_partition_key,
                 },
                 deferrable=deferrable,

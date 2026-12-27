@@ -14,13 +14,14 @@ from google.api_core.exceptions import NotFound
 from google.cloud import bigquery as bq
 from psycopg import sql as pg_sql
 
-from airsql import modes
+from airsql import modes, sql
 from airsql.backends.bigquery import BigQueryBackend, _mode_fingerprint
 from airsql.backends.duckdb import DuckDBBackend
 from airsql.backends.postgres import PostgresBackend
 from airsql.backends.trino import TrinoBackend, validate_trino_write_mode
 from airsql.enums import PartitionType
-from airsql.operators import SQLToTableOperator
+from airsql.operators import SQLQueryOperator, SQLToTableOperator
+from airsql.planner.fingerprint import PlanComponent, fingerprint_from_definition
 from airsql.scd2 import (
     SCD2DuplicateKeyError,
     SCD2LateArrivalError,
@@ -787,6 +788,88 @@ class TestPostgresSCD2:
             op.execute(cast('Any', ctx))
         assert conn.commits == 1
         assert any(s.startswith('CREATE TABLE') for s, _ in conn.executed)
+
+    @pytest.mark.parametrize('via', ['operator', 'decorator'])
+    def test_sql_query_operator_and_decorator_dispatch_scd2_to_postgres(
+        self,
+        via: str,
+        monkeypatch: pytest.MonkeyPatch,
+        conn_registry: dict[str, str],
+    ) -> None:
+        _ = conn_registry
+        conn = FakePGConn(
+            query_handler=_pg_query_handler(
+                raw_meta=[('id', 'integer'), ('name', 'text')],
+                target_exists=False,
+                rowcounts={'INSERT INTO': 2},
+            )
+        )
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, conn),
+        )
+        mode = modes.SCD2(
+            business_keys=('id',),
+            effective_at='2026-01-01T00:00:00Z',
+        )
+        target = _pg_target()
+        ref_op = SQLToTableOperator(
+            task_id='ref_dim_customer',
+            sql="SELECT 1 AS id, 'alice' AS name",
+            output_table=target,
+            source_conn='postgres_conn',
+            mode=mode,
+        )
+
+        def _build(*, dry_run: bool) -> Any:
+            if via == 'operator':
+                return SQLQueryOperator(
+                    task_id=f'query_scd2_{dry_run}',
+                    sql="SELECT 1 AS id, 'alice' AS name",
+                    output_table=target,
+                    source_conn='postgres_conn',
+                    mode=mode,
+                    dry_run_flag=dry_run,
+                )
+
+            @sql.query(
+                output_table=target,
+                source_conn='postgres_conn',
+                mode=mode,
+                dry_run=dry_run,
+            )
+            def build_dim() -> str:
+                return "SELECT 1 AS id, 'alice' AS name"
+
+            return cast('Any', build_dim()).operator
+
+        op = _build(dry_run=False)
+        assert fingerprint_from_definition(op.definition).component_digest(
+            PlanComponent.WRITE_MODE
+        ) == fingerprint_from_definition(ref_op.definition).component_digest(
+            PlanComponent.WRITE_MODE
+        )
+        with task_context() as ctx:
+            op.execute(cast('Any', ctx))
+        assert conn.commits == 1
+        assert any(s.startswith('CREATE TABLE') for s, _ in conn.executed)
+
+        dry_conn = FakePGConn(
+            query_handler=_pg_query_handler(
+                raw_meta=[('id', 'integer'), ('name', 'text')],
+                target_exists=False,
+            )
+        )
+        monkeypatch.setattr(
+            PostgresBackend,
+            '_get_hook',
+            lambda self: FakePostgresHook(self.conn_id, dry_conn),
+        )
+        dry_op = _build(dry_run=True)
+        with task_context() as ctx:
+            dry_op.execute(cast('Any', ctx))
+        assert dry_conn.commits == 0
 
 
 class TestBigQuerySCD2:

@@ -43,6 +43,13 @@ from airsql.operators import (
     _SQLExportOperator,
     _validate_postgres_cross_conn_candidate,
 )
+from airsql.planner.capabilities import EngineKind
+from airsql.planner.fingerprint import (
+    PlanComponent,
+    SensitiveParameterPolicy,
+    _canonicalize_write_mode_component,
+    fingerprint_from_definition,
+)
 from airsql.planner.routing import ExecutionStrategyKind
 from airsql.schema import SchemaContract, SchemaContractError
 from airsql.staging import StagedCheck, StagedValidationConfig
@@ -283,6 +290,108 @@ class TestCompatibilityAndDataFrameOperators:
             pre_truncate=True,
         )
         assert merge_op.mode == modes.Merge(('id',), ('name',), True, None)
+
+    def test_sql_query_explicit_mode_validation_rendering_and_fingerprint(
+        self,
+    ) -> None:
+        dst = Table(
+            conn_id='postgres_conn', table_name='public.dst', db_type='postgres'
+        )
+        assert (
+            SQLQueryOperator(task_id='q_default', sql='SELECT 1', output_table=dst).mode
+            == modes.Append()
+        )
+        assert SQLQueryOperator(
+            task_id='q_trunc', sql='SELECT 1', output_table=dst, pre_truncate=True
+        ).mode == modes.Replace(truncate=True)
+
+        scd2_mode = modes.SCD2(business_keys=('id',))
+        scd2_op = SQLQueryOperator(
+            task_id='q_scd2', sql='SELECT 1 AS id', output_table=dst, mode=scd2_mode
+        )
+        assert scd2_op.mode == scd2_mode
+        assert scd2_op.pre_truncate is False
+        assert scd2_op.definition.write_mode == scd2_mode
+        fp = fingerprint_from_definition(scd2_op.definition)
+        ref_fp = fingerprint_from_definition(
+            SQLToTableOperator(
+                task_id='ref_scd2',
+                sql='SELECT 1 AS id',
+                output_table=dst,
+                mode=scd2_mode,
+            ).definition
+        )
+        assert fp.component_digest(PlanComponent.WRITE_MODE) == ref_fp.component_digest(
+            PlanComponent.WRITE_MODE
+        )
+        canonical = _canonicalize_write_mode_component(
+            scd2_op.mode,
+            engine=EngineKind.POSTGRES,
+            sensitive_policy=SensitiveParameterPolicy.HASH,
+        )
+        assert canonical['kind'] == 'scd2'
+
+        di_op = SQLQueryOperator(
+            task_id='q_di',
+            sql='SELECT 1 AS id',
+            output_table=dst,
+            mode=modes.DeleteInsert(where="dt = '{{ ds }}'"),
+        )
+        di_op.render_template_fields({'ds': '2026-01-15'})
+        assert di_op.mode == modes.DeleteInsert(where="dt = '2026-01-15'")
+
+        assert SQLQueryOperator(
+            task_id='q_rep_trunc',
+            sql='SELECT 1',
+            output_table=dst,
+            mode=modes.Replace(truncate=True),
+        ).mode == modes.Replace(truncate=True)
+        assert SQLQueryOperator(
+            task_id='q_rep_rs',
+            sql='SELECT 1',
+            output_table=dst,
+            mode=modes.Replace(reader_safe=True),
+        ).mode == modes.Replace(reader_safe=True)
+
+        merge_op = SQLQueryOperator(
+            task_id='q_merge',
+            sql='SELECT 1 AS id',
+            output_table=dst,
+            mode=modes.Merge(
+                conflict_columns=('id',),
+                update_where="updated_at >= '{{ ds }}'",
+            ),
+        )
+        merge_op.render_template_fields({'ds': '2026-02-01'})
+        assert merge_op.mode == modes.Merge(
+            conflict_columns=('id',),
+            update_where="updated_at >= '2026-02-01'",
+        )
+
+        with pytest.raises(
+            ValueError, match="Cannot combine 'mode' with 'pre_truncate=True'"
+        ):
+            SQLQueryOperator(
+                task_id='q_conflict',
+                sql='SELECT 1',
+                output_table=dst,
+                pre_truncate=True,
+                mode=modes.SCD2(business_keys=('id',)),
+            )
+
+        for bad_mode in ('scd2', 123, modes.LoadAppend(), modes.SCD2):
+            with pytest.raises(TypeError, match='mode must be a WriteMode instance'):
+                SQLQueryOperator(
+                    task_id='q_bad',
+                    sql='SELECT 1',
+                    output_table=dst,
+                    mode=cast('Any', bad_mode),
+                )
+
+        with pytest.raises(TypeError):
+            cast('Any', SQLQueryOperator)(
+                'SELECT 1', dst, None, False, False, modes.Append()
+            )
 
     def test_dataframe_load_and_merge_operators(
         self,
